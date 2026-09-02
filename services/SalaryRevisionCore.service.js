@@ -1,0 +1,256 @@
+/**
+ * SalaryRevisionCore.service.js
+ *
+ * The one place that turns "HR wants this employee on ₹X" into a salary structure the
+ * payroll engine will actually price at ₹X.
+ *
+ * Three callers write SalaryRevision rows — the single Revise dialog, Bulk Salary Revision,
+ * and Appraisal approval. They used to each do their own arithmetic, and the arithmetic is
+ * the whole problem: a salary structure is not a list of rupee figures, it is a list of
+ * *instructions* (Flat rupees, % of a base, a formula with caps) whose rupee output depends
+ * on per-line flags. Summing the numbers a form posted answers a different question than
+ * "what will payroll pay", and the two silently disagreed. Everything here goes through
+ * calculateSalaryStructure — the same function the monthly run uses — so the CTC recorded on
+ * a revision is the CTC that gets paid.
+ */
+import { SalarySet } from "../models/SalarySet.model.js"
+import { calculateSalaryStructure } from "../utils/salaryEngine.js"
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
+
+/**
+ * Copy one salary line WITH the flags that decide how its `value` is read.
+ *
+ * `formulaOverride` and `valueIsAmount` are not decoration — they change the arithmetic
+ * (utils/salaryEngine.js reads both). A snapshot taken without them reverts an employee to a
+ * structure that looks identical field-for-field and prices differently, which is the worst
+ * kind of wrong: nothing errors, the numbers just move.
+ */
+export const copySalaryLine = (s) => ({
+    set: s.set?._id || s.set,
+    value: Number(s.value) || 0,
+    amount: Number(s.amount ?? s.value) || 0,
+    formulaOverride: !!s.formulaOverride,
+    valueIsAmount: !!s.valueIsAmount,
+})
+
+/** Load the SalarySet master docs for a set of lines, keyed by id string. */
+export const loadSetDocs = async (lineArrays) => {
+    const ids = new Set()
+    for (const arr of lineArrays) {
+        for (const l of arr || []) {
+            const id = l?.set?._id || l?.set || l?.id
+            if (id) ids.add(String(id))
+        }
+    }
+    if (!ids.size) return new Map()
+    const docs = await SalarySet.find({ _id: { $in: [...ids] } }).lean()
+    return new Map(docs.map(d => [String(d._id), d]))
+}
+
+/**
+ * Normalize submitted revision lines into lines the salary engine will read correctly.
+ *
+ * The two flags get DIFFERENT treatment, and the difference is the whole point:
+ *
+ * `formulaOverride` — CARRIED FORWARD from the line being replaced. It describes the
+ *   EMPLOYEE ("this role gets no HRA — pin it to ₹0"), set in the Create/Update Salary
+ *   dialog, and it outlives any one revision. The revision grid neither showed nor posted
+ *   it, so copying the submitted line verbatim dropped the override and the next payroll run
+ *   re-derived the component from its formula — a raise nobody granted, with nothing logged.
+ *   HandleUpdateSalary already guards its own round-trip this way; this is that guard for the
+ *   revision path.
+ *
+ * `valueIsAmount` — INFERRED from the master, never carried forward. It describes THIS
+ *   SUBMISSION's units, not the employee, and the revision grid is denominated in rupees: it
+ *   pre-fills from `amount` and posts rupees back, for a Percentage component too, because
+ *   "put this person's HRA at ₹9,600" is the point of the screen. Inheriting the prior line's
+ *   `false` — from a row that genuinely stored 50 meaning 50% — would read the new ₹9,600 as
+ *   9,600%, freshly producing the exact defect scripts/migrateLegacyPercentageValues.js
+ *   exists to repair. Carrying it forward buys nothing either: the engine only consults this
+ *   flag on Percentage components, so a Flat or Formula line's stored value is irrelevant.
+ *
+ * An explicit flag from a caller is always honoured, for both. That is what lets the dialog's
+ * per-row Override checkbox turn an override OFF — it sends `formulaOverride: false` rather
+ * than omitting the key — and what lets a caller that really does mean percentages say so.
+ *
+ * NOTE: this is for lines being WRITTEN. A snapshot of an existing structure must be copied
+ * verbatim with copySalaryLine — it is already engine output, and inferring over it would
+ * re-interpret a genuine percentage as rupees on the way into the rollback snapshot.
+ */
+export const resolveRevisionLines = (submitted, currentLines, setDocsById) => {
+    const priorById = new Map(
+        (currentLines || []).map(l => [String(l.set?._id || l.set), l])
+    )
+    return (submitted || []).map(raw => {
+        const line = copySalaryLine(raw)
+        const id = String(line.set)
+        const cfg = setDocsById.get(id)
+        const stated = (k) => raw && Object.prototype.hasOwnProperty.call(raw, k)
+
+        if (!stated('formulaOverride')) {
+            const prior = priorById.get(id)
+            line.formulaOverride = prior ? !!prior.formulaOverride : false
+        }
+        if (!stated('valueIsAmount')) {
+            line.valueIsAmount = cfg?.calcType === 'Percentage'
+        }
+        return line
+    })
+}
+
+/**
+ * Price a structure through the payroll engine at full attendance.
+ *
+ * `treatAllAsAbsolute` mirrors HandleUpdateSalary: with no Flat component in the structure
+ * there is no base for a percentage to be OF, so the entered figures can only be rupees.
+ * Returns the ENGINE's resolved lines (`usedSets`) — those, not the submitted ones, are what
+ * a revision should store, because they carry the flags the engine stamped.
+ */
+export const priceStructure = (lines, setDocsById, totalSalary = 0) => {
+    // Normalize `set` to a plain id string first.
+    //
+    // Callers hand us lines from three places — a request body, a Mongoose subdocument array,
+    // and a `.populate('salarySets.set')` read — and in the third `line.set` is an OBJECT.
+    // `calculateSalaryStructure` keys its maps on `String(line.set)`, which for an object is
+    // the string "[object Object]": every line collapses onto one key, matches no config, and
+    // the whole structure prices to ₹0. Normalizing here means no caller has to know which of
+    // the three shapes it happens to hold.
+    const keyOf = (l) => String(l?.set?._id || l?.set || l?.id || "")
+    const normalized = (lines || []).map(l => ({ ...(l?.toObject?.() ?? l), set: keyOf(l) }))
+
+    const configs = normalized
+        .map(l => setDocsById.get(l.set))
+        .filter(Boolean)
+    if (!configs.length) {
+        return { ctc: 0, basicpay: 0, bonuses: 0, deductions: 0, netpay: 0, usedSets: [], components: [], warnings: [] }
+    }
+
+    // Components the engine cannot price, collected rather than swallowed.
+    //
+    // `calculateSalaryStructure` dispatches on calcType: Pass 1 needs exactly 'Flat', Pass 2/3
+    // need 'Percentage' or 'Formula'. A component whose master carries some OTHER value — or
+    // none at all — matches no branch and its amount stays ₹0. That is not hypothetical: two
+    // live SalarySet masters lost `calcType` outright in July 2026 and every employee holding
+    // them priced to ₹0 gross, silently (see Docs/SALARY_CALCULATION_HOW_IT_WORKS.md §14).
+    // A revision is exactly where that must not pass unnoticed — it is the moment somebody is
+    // deciding what a person will be paid.
+    //
+    // A deactivated master is reported too, for the opposite reason: it IS still priced here
+    // (the line is on the employee's record and dropping it would cut their pay without
+    // saying so) while HandleCreateSalary/HandleUpdateSalary filter `isActive: true` and would
+    // drop it. HR should be told which of the two they are looking at.
+    const PRICEABLE = new Set(['Flat', 'Percentage', 'Formula'])
+    const warnings = []
+    for (const line of normalized) {
+        const cfg = setDocsById.get(line.set)
+        if (!cfg) {
+            warnings.push({ set: line.set, name: 'Unknown component', code: 'MISSING_MASTER',
+                message: 'This component no longer exists in the salary-set catalog and prices as ₹0.' })
+            continue
+        }
+        if (!PRICEABLE.has(cfg.calcType)) {
+            warnings.push({ set: String(cfg._id), name: cfg.name || 'Unnamed', code: 'BAD_CALCTYPE',
+                message: `"${cfg.name}" has no usable calculation type (${cfg.calcType || 'not set'}) — the engine prices it as ₹0. Fix the component on the Salary Sets page before revising.` })
+        }
+        if (cfg.isActive === false) {
+            warnings.push({ set: String(cfg._id), name: cfg.name || 'Unnamed', code: 'INACTIVE',
+                message: `"${cfg.name}" is deactivated. It is still priced here because it is on the employee's record, but editing their salary directly would drop it.` })
+        }
+    }
+
+    const hasFlat = configs.some(c => c.calcType === 'Flat')
+    const { basicpay, bonuses, deductions, usedSets } = calculateSalaryStructure(
+        normalized, configs, { totalSalary: Number(totalSalary) || 0, treatAllAsAbsolute: !hasFlat }
+    )
+    const ctc = round2(basicpay + bonuses)
+    const components = (usedSets || []).map(u => {
+        const cfg = setDocsById.get(String(u.set))
+        return {
+            set: String(u.set),
+            name: cfg?.name || 'Unknown',
+            type: cfg?.type || 'Earning',
+            calcType: cfg?.calcType || 'Flat',
+            baseType: cfg?.baseType || 'Components',
+            value: round2(u.value),
+            amount: round2(u.amount),
+            formulaOverride: !!u.formulaOverride,
+            valueIsAmount: !!u.valueIsAmount,
+            // Whether HR typing in this row changes anything. A Formula line with no override
+            // is driven entirely by formulaConfig — the grid must say so rather than accept a
+            // number it will throw away.
+            editable: !!(u.formulaOverride || cfg?.calcType === 'Flat' || u.valueIsAmount),
+        }
+    })
+    // basicpay / bonuses / deductions / netpay carry the SAME meaning HandleCreateSalary and
+    // HandleUpdateSalary give them — flat earnings, other earnings, deduction total, and
+    // gross minus deductions — so a record written from a revision is indistinguishable in
+    // shape from one written by the Salary dialog.
+    return {
+        ctc,
+        basicpay: round2(basicpay),
+        bonuses: round2(bonuses),
+        deductions: round2(deductions),
+        netpay: round2(basicpay + bonuses - deductions),
+        usedSets, components, warnings,
+    }
+}
+
+/**
+ * Which lines a hike should actually move.
+ *
+ * Only lines the engine reads as an ENTERED figure are scaled — Flat, an explicit
+ * `valueIsAmount`, or a manual `formulaOverride`. A "% of Basic" HRA or a formula-driven
+ * component is deliberately left alone: it recomputes off the base that just moved and would
+ * otherwise be raised twice. This is what makes a 10% hike land at 10% on a structure that
+ * mixes entered and derived components.
+ */
+const isDriverLine = (line, cfg) =>
+    !!line.formulaOverride || !!line.valueIsAmount || cfg?.calcType === 'Flat'
+
+/**
+ * Scale a structure toward a target CTC and report what it ACTUALLY prices at.
+ *
+ * The returned `ctc` is the engine's answer, not the target. They differ whenever a formula
+ * component hits a min/max cap or a condition flips, and reporting the target instead would
+ * be a number nobody will ever be paid. The bulk grid shows this figure so HR sees the truth
+ * before submitting, and can pin an exact amount by editing the row.
+ */
+export const scaleStructureToCTC = (currentLines, setDocsById, oldCTC, targetCTC, oldTotalSalary = 0) => {
+    const ratio = oldCTC > 0 ? (Number(targetCTC) || 0) / oldCTC : 0
+    const scaled = (currentLines || []).map(raw => {
+        const line = copySalaryLine(raw)
+        const cfg = setDocsById.get(String(line.set))
+        if (cfg?.type === 'Earning' && isDriverLine(line, cfg) && ratio > 0) {
+            line.value = round2(line.value * ratio)
+            line.amount = round2(line.amount * ratio)
+        }
+        return line
+    })
+    // A '% of Total Salary' structure is priced against this figure, so it has to move with
+    // the hike — leaving it behind would hold every such component at the pre-hike rupees
+    // while the Flat components rose, which reads as a partially-applied hike.
+    const newTotalSalary = oldTotalSalary > 0 && ratio > 0
+        ? round2(oldTotalSalary * ratio)
+        : oldTotalSalary
+    const priced = priceStructure(scaled, setDocsById, newTotalSalary)
+    return { lines: priced.usedSets.length ? priced.usedSets : scaled, newTotalSalary, ...priced }
+}
+
+/** Sum the stored rupee amounts of a snapshot's Earning lines (already engine output). */
+export const sumEarningAmounts = (lines, setDocsById) =>
+    round2((lines || []).reduce((sum, l) => {
+        const cfg = setDocsById.get(String(l.set?._id || l.set))
+        return cfg?.type === 'Earning' ? sum + Number(l.amount ?? l.value ?? 0) : sum
+    }, 0))
+
+/** Resolve a requested hike into a target CTC. */
+export const targetCTCFromHike = (oldCTC, hike) => {
+    const value = Number(hike?.value) || 0
+    if (!value) return oldCTC
+    if (hike?.mode === 'percent') return round2(oldCTC * (1 + value / 100))
+    if (hike?.mode === 'amount') return round2(oldCTC + value)
+    return oldCTC
+}
+
+export { round2 }

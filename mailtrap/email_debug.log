@@ -1,0 +1,32 @@
+[2026-02-18T06:24:53.408Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "info@sainttechnologies.in"
+[2026-02-18T06:24:54.737Z] Success: API Response MessageID: <202602180624.73584768028@smtp-relay.mailin.fr>
+[2026-02-18T06:28:48.345Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "kuexasalon@gmail.com"
+[2026-02-18T06:28:49.574Z] Success: API Response MessageID: <202602180628.55101314844@smtp-relay.mailin.fr>
+[2026-02-18T06:49:53.650Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "kuexasalon@gmail.com"
+[2026-02-18T06:49:57.005Z] Success: API Response MessageID: <202602180649.93570119504@smtp-relay.mailin.fr>
+[2026-02-18T06:51:14.703Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Password Reset Successfully" using sender "kuexasalon@gmail.com"
+[2026-02-18T06:51:15.930Z] Success: API Response MessageID: <202602180651.33950470742@smtp-relay.mailin.fr>
+[2026-02-18T06:56:46.749Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "kuexasalon@gmail.com"
+[2026-02-18T06:56:48.097Z] Success: API Response MessageID: <202602180656.99683553500@smtp-relay.mailin.fr>
+[2026-02-18T06:59:41.348Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "kuexasalon@gmail.com"
+[2026-02-18T06:59:42.478Z] Success: API Response MessageID: <202602180659.62352853129@smtp-relay.mailin.fr>
+[2026-02-19T10:04:59.739Z] Attempting to send email via API to hemantarora557@gmail.com with subject "Reset Your Password" using sender "kuexasalon@gmail.com"
+[2026-02-19T10:05:02.750Z] Success: API Response MessageID: <202602191005.62843069085@smtp-relay.mailin.fr>
+[2026-02-20T05:43:58.176Z] Attempting to send email via API to sonamaccountant@wmark.com with subject "Verify your email" using sender "kuexasalon@gmail.com"
+[2026-02-20T05:43:59.335Z] Success: API Response MessageID: <202602200543.12563347161@smtp-relay.mailin.fr>
+[2026-02-20T05:46:51.109Z] Attempting to send email via API to salmaaccount@wmark.com with subject "Verify your email" using sender "kuexasalon@gmail.com"
+[2026-02-20T05:46:51.913Z] Success: API Response MessageID: <202602200546.36019284630@smtp-relay.mailin.fr>
+[2026-08-03T10:16:46.474Z] [BREVO MOCK - Missing API Key] Would send email to arorahemant75@gmail.com: Subject: Job Offer — Senior Software Developer at Demo Company
+[2026-08-03T10:36:47.338Z] [BREVO MOCK - Missing API Key] Would send email to arorahemant75@gmail.com: Subject: Job Offer — Senior Software Developer at Demo Company
+[2026-08-03T10:39:26.532Z] Attempting to send email via API to arorahemant75@gmail.com with subject "Job Offer — Senior Software Developer at Demo Company" using sender "kuexasalon@gmail.com"
+[2026-08-03T10:39:27.239Z] Success: API Response MessageID: <202608031039.66282612358@smtp-relay.mailin.fr>
+[2026-08-03T11:44:26.237Z] Attempting to send email via API to arorahemant75@gmail.com with subject "Job Offer — Senior Software Developer at Demo Company" using sender "kuexasalon@gmail.com"
+[2026-08-03T11:44:27.149Z] Error: Failed to send email via API: {"message":"We have detected you are using an unrecognised IP address 157.85.27.82. If you performed this action make sure to add the new IP address in this link: https://app.brevo.com/security/authorised_ips","code":"unauthorized"}
+[2026-08-03T11:46:20.945Z] Attempting to send email via API to arorahemant75@gmail.com with subject "Job Offer — Senior Software Developer at Demo Company" using sender "kuexasalon@gmail.com"
+[2026-08-03T11:46:21.526Z] Success: API Response MessageID: <202608031146.26067797363@smtp-relay.mailin.fr>
+[2026-08-03T11:57:32.205Z] Attempting to send email via API to arorahemant75@gmail.com with subject "Job Offer — Senior Software Developer at Demo Company" using sender "kuexasalon@gmail.com"
+[2026-08-03T11:57:32.929Z] Success: API Response MessageID: <202608031157.89624050541@smtp-relay.mailin.fr>
+[2026-08-14T10:27:07.816Z] Attempting to send email via API to sid.gupta@biggpocket.com with subject "Password Reset Successfully" using sender "kuexasalon@gmail.com"
+[2026-08-14T10:27:08.554Z] Success: API Response MessageID: <202608141027.12926853290@smtp-relay.mailin.fr>
+[2026-09-02T05:30:21.426Z] Attempting to send email via API to arvindkumarallup7080@gmail.com with subject "Verify your email" using sender "kuexasalon@gmail.com"
+[2026-09-02T05:30:22.096Z] Success: API Response MessageID: <202609020530.41553010137@smtp-relay.mailin.fr>

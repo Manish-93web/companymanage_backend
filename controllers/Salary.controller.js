@@ -1,0 +1,742 @@
+import mongoose from "mongoose"
+import { Employee } from "../models/Employee.model.js"
+import { HumanResources } from "../models/HR.model.js"
+import { Salary } from "../models/Salary.model.js"
+import { SalarySet } from "../models/SalarySet.model.js"
+import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
+import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js"
+import { computeSalaryListMeta, SALARY_LINE_DISPLAY_FIELDS } from "../utils/salaryListMeta.js"
+import { calculateSalaryStructure } from "../utils/salaryEngine.js"
+import { logAction, logSalaryAction } from "../utils/logger.js"
+import { breakupFromComponents } from "../services/CtcBreakup.service.js"
+import { guardOrgScope } from "../utils/orgScopeGuard.js"
+
+// Reuses the SAME statutory pricing the offer/appointment-letter annexure uses
+// (services/CtcBreakup.service.js), fed with the amounts the salary engine already
+// computed per component — so the Salaries page and a letter annexure can never disagree
+// about what an employee's CTC is. Best-effort: returns null rather than blocking a
+// create/update when the org's statutory config can't be resolved (e.g. no priced
+// components, or a component outside the org's usable scope).
+//
+// Returns the FULL gross→CTC bridge: `statutoryDeductions` are ONLY the employee-side
+// statutory lines (PF/ESI/PT/LWF/TDS) — the record's own structural Deduction components
+// are filtered out by name so callers can list both without ever showing one twice.
+
+// The employee-level statutory flags the CTC pricing needs (PF opt-out, PF basis override,
+// ESI exemption, tax regime). Without these the Salaries page priced every record on org
+// defaults alone — an opted-out employee still showed a PF deduction on their salary record.
+export const employeeStatutoryFlags = async (employeeOrId) => {
+    if (!employeeOrId) return null;
+    if (typeof employeeOrId === 'object' && employeeOrId.pfOptOut !== undefined) return employeeOrId;
+    const id = employeeOrId?._id || employeeOrId;
+    return Employee.findById(id).select('pfOptOut pfContributionBasis pfEmployerContributionBasis esiManualExempt tdsManualExempt taxRegimePreference').lean();
+};
+
+export const computeSalaryCtc = async (organizationID, usedSets, employeeFlags = null) => {
+    if (!organizationID || !Array.isArray(usedSets) || !usedSets.length) return null
+    const components = usedSets
+        .filter(u => u.set && Number(u.amount) > 0)
+        .map(u => ({ salarySetId: u.set._id || u.set, monthly: Number(u.amount) }))
+    if (!components.length) return null
+    try {
+        const result = await breakupFromComponents({ organizationID, components, employeeFlags })
+        if (!result.ok) return null
+        const structuralDeductionNames = new Set(
+            (await SalarySet.find({ _id: { $in: components.map(c => c.salarySetId) }, type: 'Deduction' })
+                .select('name').lean()).map(s => s.name)
+        )
+        return {
+            ctcMonthly: result.ctcMonthly,
+            ctcAnnual: result.ctcAnnual,
+            grossMonthly: result.grossMonthly,
+            employerContributions: result.employerContributions,
+            statutoryDeductions: (result.deductions || [])
+                .filter(d => !structuralDeductionNames.has(d.label))
+                .map(d => ({ label: d.label, monthly: d.monthly })),
+            netMonthly: result.netMonthly,
+            taxRegime: result.taxRegime,
+        }
+    } catch {
+        return null
+    }
+}
+
+export const HandleCreateSalary = async (req, res) => {
+    try {
+        const { employeeID, currency, salarySets, salaryCalculationID } = req.body
+
+        if (!employeeID || !currency || !Array.isArray(salarySets)) {
+            return res.status(400).json({ success: false, message: "employeeID, currency and salarySets are required" })
+        }
+
+        const employee = await Employee.findById(employeeID)
+
+        if (!employee || employee.status !== 'Active') {
+            return res.status(403).json({ success: false, message: "Salary creation denied: Employee is not active" })
+        }
+        if (!(await guardOrgScope(req, res, employee.organizationID))) return
+
+        // Determine Organization ID: Use req.ORGID (for HR) or fallback to employee's organization (for Admin)
+        const orgID = req.ORGID || employee.organizationID
+
+        if (!orgID) {
+            return res.status(400).json({ success: false, message: "Organization ID could not be determined" })
+        }
+
+        const totalSalary = req.body.totalSalary ? Number(req.body.totalSalary) : 0
+
+        let calculatedResult = { basicpay: 0, bonuses: 0, deductions: 0, netpay: 0, usedSets: [] };
+
+        if (Array.isArray(salarySets) && salarySets.length > 0) {
+            const ids = salarySets.map(s => s.id);
+            const sets = await SalarySet.find({ _id: { $in: ids }, isActive: true });
+
+            const hasFlat = sets.some(s => s.calcType === 'Flat');
+            // `totalSalary`, NOT `totalSalaryLegacy`. The dialog used to multiply percentages
+            // by the total in the browser and post rupees; it now posts the percentage and the
+            // server resolves it against this total for any component whose master is
+            // `baseType: 'TotalSalary'`. Passing the legacy flag here would read those raw
+            // percentages as rupee amounts — an HRA of "40" would be saved as ₹40.
+            calculatedResult = calculateSalaryStructure(salarySets, sets, {
+                totalSalary,
+                treatAllAsAbsolute: !hasFlat && !totalSalary
+            });
+        }
+        
+        const { basicpay: computedBasicPay, bonuses, deductions, usedSets } = calculatedResult;
+
+        if (computedBasicPay === 0) {
+            // Log warning but allow proceeding dynamically if they don't use 'Basic Pay'
+            // console.warn("Legacy strict Basic Pay check bypassed by dynamic formula engine.");
+        }
+
+        // --- INTEGRATION WITH SALARY CALCULATION ---
+        let overtimePay = 0;
+        let absentDeduction = 0;
+        let calculationRef = null;
+
+        if (salaryCalculationID) {
+            const { SalaryCalculation } = await import("../models/SalaryCalculation.model.js"); // Dynamic import to avoid circular dependency if any
+            const calculation = await SalaryCalculation.findOne({ _id: salaryCalculationID, employee: employeeID });
+            
+            if (calculation) {
+                calculationRef = calculation._id;
+                overtimePay = calculation.overtimePay || 0;
+                absentDeduction = calculation.deduction || 0;
+                
+                // Add to total
+                bonuses += overtimePay;
+                deductions += absentDeduction;
+            }
+        }
+        // -------------------------------------------
+
+        const netpay = (computedBasicPay + bonuses) - deductions
+        const ctc = await computeSalaryCtc(orgID, usedSets, await employeeStatutoryFlags(employeeID))
+
+        const salarycheck = await Salary.findOne({
+            employee: employeeID,
+            basicpay: computedBasicPay,
+            bonuses: bonuses,
+            deductions: deductions,
+            netpay: netpay,
+            currency: currency,
+            organizationID: orgID
+        })
+
+        if (salarycheck) {
+            return res.status(400).json({ success: false, message: "Particular salary record already exists for this employee" })
+        }
+
+        const salary = await Salary.create({
+            employee: employeeID,
+            basicpay: computedBasicPay,
+            bonuses: bonuses,
+            deductions: deductions,
+            netpay: netpay,
+            totalSalary: totalSalary,
+            ctcMonthly: ctc?.ctcMonthly,
+            ctcAnnual: ctc?.ctcAnnual,
+            statutoryDeductions: ctc?.statutoryDeductions || [],
+            currency: currency,
+            salarySets: usedSets,
+            salaryCalculation: calculationRef,
+            organizationID: employee.organizationID
+        })
+
+        employee.salary.push(salary._id)
+        await employee.save()
+
+        logAction(req, "CREATE", "Salary", salary._id, "Salary", {}, {
+            employee: employeeID, netpay, basicpay: computedBasicPay
+        }, `Salary record created for employee ${employeeID}`)
+        logSalaryAction(
+            req, "CREATE", "Salary", salary._id, "Salary",
+            {}, { employee: employeeID, netpay, basicpay: computedBasicPay },
+            `Salary record created for employee ${employeeID}`,
+            {},
+            {
+                employeeID,
+                salaryID:    salary._id,
+                eventType:   "SALARY_CREATED",
+                source:      "Manual",
+                newBasicPay: computedBasicPay,
+                newNetPay:   netpay,
+            }
+        )
+
+        return res.status(200).json({ success: true, message: "Salary created successfully", data: salary })
+
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
+    }
+}
+
+export const HandleAllSalary = async (req, res) => {
+    try {
+        const { organizationID, hrID, employeeID, status, search = "" } = req.query;
+        const { page, limit } = req.query;
+
+        // Resolve org scope.
+        //   Org-scoped caller (HR / permitted employee): own tree ∪ explicit multi-org grant.
+        //     An `organizationID` query param NARROWS within that set — it can never widen it,
+        //     so the picker is safe to expose to non-Admins. Needed now that a scoped user can
+        //     legitimately span several companies and wants to view one at a time.
+        //   Admin (no req.ORGID): organizationID selects the org + its descendants.
+        //   `hrID` narrows to that HR's own org EXACTLY (no descendant expansion) — mirrors
+        //   HandleGetAllSalariesForAdmin's own hrID param and its own organizationID-before-
+        //   hrID precedence, added so the Admin-only duplicate can retire onto this endpoint.
+        let orgScope = null;
+        if (req.ORGID && req.ORGID !== "all") {
+            const scoped = await resolveScopedOrgIds(req);
+            if (organizationID && organizationID !== "all") {
+                // Intersect the request with what they may see; an out-of-scope id yields an
+                // empty set (matches nothing) rather than silently falling back to everything.
+                const requested = new Set([
+                    organizationID.toString(),
+                    ...(await fetchDescendantOrganizationIds(organizationID)).map(String),
+                ]);
+                orgScope = { $in: [...scoped].filter(id => requested.has(id)) };
+            } else if (hrID && hrID !== "all") {
+                // Fail closed: an out-of-scope HR pick yields an empty set, same treatment
+                // as an out-of-scope organizationID pick above.
+                const hr = await HumanResources.findById(hrID).select("organizationID");
+                const hrOrgID = hr?.organizationID?.toString();
+                orgScope = hrOrgID && scoped.has(hrOrgID) ? hrOrgID : { $in: [] };
+            } else {
+                orgScope = { $in: [...scoped] };
+            }
+        } else if (organizationID && organizationID !== "all") {
+            const descendants = await fetchDescendantOrganizationIds(organizationID);
+            orgScope = { $in: [organizationID, ...descendants] };
+        } else if (hrID && hrID !== "all") {
+            const hr = await HumanResources.findById(hrID).select("organizationID");
+            if (hr?.organizationID) orgScope = hr.organizationID;
+        }
+
+        const displayPopulate = (q) => q
+            .populate({
+                path: "employee",
+                select: "firstname lastname department designation organizationID empCode status",
+                populate: [
+                    { path: "department", select: "name" },
+                    { path: "designation", select: "name" },
+                    { path: "organizationID", select: "name" }
+                ]
+            })
+            .populate({ path: 'salarySets.set', select: SALARY_LINE_DISPLAY_FIELDS })
+            .populate("organizationID", "name")
+            .sort({ createdAt: -1 });
+
+        // ── Single-employee mode (Salary Revision dialog) — no pagination / meta ──
+        if (employeeID) {
+            const query = { employee: employeeID };
+            if (orgScope) query.organizationID = orgScope;
+            const salary = await displayPopulate(Salary.find(query));
+            return res.status(200).json({ success: true, message: "All salary records retrieved successfully", data: salary });
+        }
+
+        // ── List mode: restrict to Active employees (+ optional name/code search) ──
+        const empFilter = { status: 'Active' };
+        if (orgScope) empFilter.organizationID = orgScope;
+        if (search) {
+            const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const rx = new RegExp(escaped, "i");
+            empFilter.$or = [
+                { firstname: rx }, { lastname: rx }, { empCode: rx },
+                { $expr: { $regexMatch: { input: { $concat: [{ $ifNull: ["$firstname", ""] }, " ", { $ifNull: ["$lastname", ""] }] }, regex: escaped, options: "i" } } },
+            ];
+        }
+        const activeEmployees = await Employee.find(empFilter).select('_id');
+        const activeEmployeeIds = activeEmployees.map(e => e._id);
+
+        const baseQuery = { employee: { $in: activeEmployeeIds } };
+        if (orgScope) baseQuery.organizationID = orgScope;
+
+        // Aggregates over the whole org/search-filtered set — lean, no employee populate.
+        const leanSalaries = await Salary.find(baseQuery)
+            .select('status basicpay bonuses netpay totalSalary ctcMonthly ctcAnnual currency salarySets')
+            .populate({ path: 'salarySets.set', select: 'name type' })
+            .lean();
+        const meta = computeSalaryListMeta(leanSalaries, status);
+
+        const displayQuery = { ...baseQuery };
+        if (status && status !== "all") displayQuery.status = status;
+        const total = status && status !== "all" ? (meta.counts[status] || 0) : meta.counts.all;
+
+        let salaryQuery = displayPopulate(Salary.find(displayQuery));
+        let pagination = { total, page: 1, limit: total || 1, pages: 1 };
+        if (page && limit) {
+            const pageNum = Math.max(1, parseInt(page, 10) || 1);
+            const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+            salaryQuery = salaryQuery.skip((pageNum - 1) * limitNum).limit(limitNum);
+            pagination = { total, page: pageNum, limit: limitNum, pages: Math.ceil(total / limitNum) || 1 };
+        }
+        const salary = await salaryQuery;
+
+        return res.status(200).json({
+            success: true,
+            message: "All salary records retrieved successfully",
+            data: salary,
+            pagination,
+            counts: meta.counts,
+            totals: meta.totals,
+            components: meta.components,
+        });
+
+    } catch (error) {
+        return res.status(500).json({ success: false, error: error.message, message: "Internal Server Error" });
+    }
+}
+
+export const HandleSalary = async (req, res) => {
+    try {
+        const { salaryID } = req.params
+        const query = { _id: salaryID }
+        
+        if (req.ORGID && req.ORGID !== "all") {
+            // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            query.organizationID = { $in: allowedOrgIDs }
+        }
+
+        const salary = await Salary.findOne(query)
+            .populate({
+                path: "employee",
+                select: "firstname lastname department designation organizationID empCode",
+                populate: [
+                    { path: "department", select: "name" },
+                    { path: "designation", select: "name" },
+                    { path: "organizationID", select: "name" }
+                ]
+            })
+            .populate({ path: 'salarySets.set', select: SALARY_LINE_DISPLAY_FIELDS })
+
+        if (!salary) {
+            return res.status(404).json({ success: false, message: "Salary record not found" })
+        }
+
+        return res.status(200).json({ success: true, message: "salary found", data: salary })
+    } catch (error) {
+        return res.status(500).json({ success: false, error: error, message: "Internal Server Error" })
+    }
+}
+
+// ─── GET /api/v1/salary/:salaryID/ctc ──────────────────────────────────────────
+/**
+ * The FULL gross→CTC bridge for one saved Salary record: employer contributions (PF/EDLI/
+ * admin/ESI/LWF) and the statutory deductions payroll will take from the employee (PF/ESI/
+ * PT/LWF/TDS). The Breakdown modal shows this so "CTC 31,143 but Net Pay 29,193" is
+ * self-explanatory rather than a mystery gap — the record's netpay is gross minus only
+ * STRUCTURAL deduction sets; the statutory employee share is applied live at payroll.
+ *
+ * Priced from the record's own saved `salarySets[].amount` (already fully resolved), by the
+ * same services/CtcBreakup.service.js the letter annexure uses. Also backfills ctcMonthly/
+ * ctcAnnual onto records that predate CTC pricing (Bulk Onboard / bulk-import / legacy).
+ */
+export const HandleSalaryCtcForRecord = async (req, res) => {
+    try {
+        const { salaryID } = req.params
+        const query = { _id: salaryID }
+        if (req.ORGID && req.ORGID !== "all") {
+            // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            query.organizationID = { $in: allowedOrgIDs }
+        }
+
+        const salary = await Salary.findOne(query)
+        if (!salary) {
+            return res.status(404).json({ success: false, message: "Salary record not found" })
+        }
+
+        const ctc = await computeSalaryCtc(salary.organizationID, salary.salarySets, await employeeStatutoryFlags(salary.employee))
+
+        if (!ctc) {
+            // Not priceable — serve whatever is stored (may be null) rather than erroring.
+            const stored = salary.ctcMonthly != null && salary.ctcAnnual != null
+                ? { ctcMonthly: salary.ctcMonthly, ctcAnnual: salary.ctcAnnual, statutoryDeductions: salary.statutoryDeductions || [] }
+                : null
+            return res.status(200).json({ success: true, data: stored })
+        }
+
+        // Backfill records saved before CTC pricing existed, AND re-sync a stored snapshot
+        // that no longer matches what the same inputs price today — e.g. the employee was
+        // marked PF opt-out after their salary was saved, so the stored statutory lines still
+        // carry a PF deduction. The snapshot is derived data, so the fresh value always wins.
+        const storedStatSig = JSON.stringify((salary.statutoryDeductions || []).map(d => [d.label, Math.round(d.monthly || 0)]))
+        const freshStatSig  = JSON.stringify((ctc.statutoryDeductions || []).map(d => [d.label, Math.round(d.monthly || 0)]))
+        if (salary.ctcMonthly == null || salary.ctcAnnual == null
+            || Math.round(salary.ctcMonthly) !== Math.round(ctc.ctcMonthly)
+            || storedStatSig !== freshStatSig) {
+            salary.ctcMonthly = ctc.ctcMonthly
+            salary.ctcAnnual = ctc.ctcAnnual
+            salary.statutoryDeductions = ctc.statutoryDeductions
+            await salary.save()
+        }
+
+        return res.status(200).json({ success: true, data: ctc })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message })
+    }
+}
+
+export const HandleUpdateSalary = async (req, res) => {
+    const { salaryID, currency, status, salarySets } = req.body
+    try {
+        const fetchQuery = { _id: salaryID }
+        if (req.ORGID && req.ORGID !== "all") {
+            // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            fetchQuery.organizationID = { $in: allowedOrgIDs }
+        }
+        const existingSalary = await Salary.findOne(fetchQuery)
+
+        if (!existingSalary) {
+            return res.status(404).send({ success: false, message: "Salary record not found" })
+        }
+
+        const orgID = existingSalary.organizationID // Use existing record's org context
+
+        // The Total Salary the structure is priced against. Absent from the body (an older
+        // client, or an edit that only touches status/currency) means "leave it alone" — NOT
+        // zero. This handler used to overwrite the field with the computed gross on every
+        // save, so the figure HR actually typed survived exactly until the first edit.
+        const totalSalary = req.body.totalSalary !== undefined && req.body.totalSalary !== null && req.body.totalSalary !== ""
+            ? Number(req.body.totalSalary) || 0
+            : (Number(existingSalary.totalSalary) || 0)
+
+        let calculatedResult = { basicpay: 0, bonuses: 0, deductions: 0, netpay: 0, usedSets: [] };
+
+        if (Array.isArray(salarySets) && salarySets.length > 0) {
+            const ids = salarySets.map(s => s.id);
+            const sets = await SalarySet.find({ _id: { $in: ids }, isActive: true });
+
+            // Carry each line's `valueIsAmount` forward from the record being updated rather
+            // than trusting the client to send it back. The flag says "this line's stored
+            // value is rupees, not a percentage" — a legacy record whose dialog round-trips
+            // without it would have those rupees re-read as a percentage on save, which is
+            // precisely the 25x mispricing this flag exists to stop.
+            const legacyAmountSets = new Set(
+                (existingSalary.salarySets || [])
+                    .filter(l => l.valueIsAmount)
+                    .map(l => String(l.set))
+            );
+            const enginePayload = salarySets.map(s => (
+                legacyAmountSets.has(String(s.id ?? s.set)) ? { ...s, valueIsAmount: true } : s
+            ));
+
+            // If no Flat-type sets exist, all inputs are absolute amounts (not percentages of a
+            // base). Left exactly as it was — a '% of Total Salary' component is immune to this
+            // flag by construction (see the branch order in calculateSalaryStructure), so
+            // narrowing it would only change how pre-baseType records recompute.
+            const hasFlat = sets.some(s => s.calcType === 'Flat');
+            calculatedResult = calculateSalaryStructure(enginePayload, sets, {
+                totalSalary,
+                treatAllAsAbsolute: !hasFlat
+            });
+        }
+
+        const { basicpay: computedBasicPay, bonuses, deductions, usedSets } = calculatedResult;
+
+        if (computedBasicPay === 0 && bonuses === 0) {
+            return res.status(400).json({ success: false, message: "No salary earnings could be computed from the provided salarySets" });
+        }
+        const netpay = (computedBasicPay + bonuses) - deductions
+        const ctc = await computeSalaryCtc(orgID, usedSets, await employeeStatutoryFlags(existingSalary?.employee))
+
+        const salary = await Salary.findByIdAndUpdate(salaryID, {
+            basicpay: computedBasicPay,
+            bonuses: bonuses,
+            deductions: deductions,
+            netpay: netpay,
+            totalSalary: totalSalary,
+            ctcMonthly: ctc?.ctcMonthly,
+            ctcAnnual: ctc?.ctcAnnual,
+            statutoryDeductions: ctc?.statutoryDeductions || [],
+            currency: currency,
+            status: status,
+            salarySets: usedSets
+        }, { new: true })
+
+        if (!salary) {
+            return res.status(404).send({ success: false, message: "Salary record does not found" })
+        }
+
+        logAction(req, "UPDATE", "Salary", salaryID, "Salary", existingSalary.toObject(), {
+            basicpay: computedBasicPay, bonuses, deductions, netpay, currency, status
+        }, `Salary record updated`)
+        logSalaryAction(
+            req, "UPDATE", "Salary", salaryID, "Salary",
+            existingSalary.toObject(), { basicpay: computedBasicPay, bonuses, deductions, netpay, currency, status },
+            `Salary record updated`,
+            {},
+            {
+                employeeID:  existingSalary.employee,
+                salaryID,
+                eventType:   "SALARY_UPDATED",
+                source:      "Manual",
+                oldBasicPay: existingSalary.basicpay,
+                newBasicPay: computedBasicPay,
+                oldNetPay:   existingSalary.netpay,
+                newNetPay:   netpay,
+            }
+        )
+
+        return res.status(200).json({ success: true, message: "Salary updated successfully", data: salary })
+
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Something went wrong", error: error })
+    }
+}
+
+// ─── POST /api/v1/salary/ctc-preview ──────────────────────────────────────────
+/**
+ * Live CTC preview for the Create/Update Salary dialogs: as HR types amounts into salary-set
+ * components, this returns Total CTC Monthly / Annually. Takes the SAME `salarySets: [{id,
+ * value}]` shape the create/update endpoints take (not raw monthly amounts) and runs it
+ * through the identical `calculateSalaryStructure` pass those endpoints use — Formula- and
+ * Percentage-type components resolve their real amount here exactly as they would on save,
+ * rather than the frontend trying to reimplement that resolution. The resulting per-component
+ * amounts are then priced the same way `services/CtcBreakup.service.js` prices an offer/
+ * appointment letter annexure, so the two can never disagree. Read-only — nothing is saved.
+ */
+export const HandleSalaryCtcPreview = async (req, res) => {
+    try {
+        const { salarySets = [], employeeID = null, organizationID = null, totalSalary = 0 } = req.body
+
+        let orgID = organizationID || req.ORGID
+        if (employeeID && mongoose.Types.ObjectId.isValid(employeeID)) {
+            const emp = await Employee.findById(employeeID).select('organizationID').lean()
+            if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' })
+            orgID = emp.organizationID
+        }
+        if (!orgID || !mongoose.Types.ObjectId.isValid(orgID)) {
+            return res.status(400).json({ success: false, message: 'Choose an employee first — statutory deductions differ per company.' })
+        }
+        if (!(await guardOrgScope(req, res, orgID))) return
+
+        let usedSets = []
+        if (Array.isArray(salarySets) && salarySets.length > 0) {
+            const ids = salarySets.map(s => s.id)
+            const sets = await SalarySet.find({ _id: { $in: ids }, isActive: true })
+            const hasFlat = sets.some(s => s.calcType === 'Flat')
+            const totalSalaryNum = Number(totalSalary) || 0
+            // Same options as HandleCreateSalary, deliberately. This endpoint's whole purpose
+            // is that the CTC shown while typing equals the CTC of the record that gets saved,
+            // so any divergence in how the two price the structure defeats it.
+            usedSets = calculateSalaryStructure(salarySets, sets, {
+                totalSalary: totalSalaryNum,
+                treatAllAsAbsolute: !hasFlat && !totalSalaryNum
+            }).usedSets
+        }
+
+        // Live preview prices the SAME employee payroll will, flags and all — so the dialog's
+        // CTC panel matches the saved record instead of quietly using org defaults.
+        const ctc = await computeSalaryCtc(orgID, usedSets, await employeeStatutoryFlags(employeeID))
+
+        // Nothing priceable yet (form is mid-typing) is a 200 with ok:false, not an error.
+        return res.status(200).json({
+            success: true,
+            message: ctc ? 'CTC computed' : 'Enter at least one component amount to price the CTC.',
+            data: ctc ? { ok: true, ...ctc } : { ok: false, reason: 'Enter at least one component amount to price the CTC.' }
+        })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message })
+    }
+}
+
+// ─── POST /api/v1/salary/preview-breakup ──────────────────────────────────────
+/**
+ * Resolve a salary structure to rupees WITHOUT saving it, and reconcile it against the Total
+ * Salary that was entered.
+ *
+ * This is the server-side replacement for the arithmetic the Create Salary dialog used to do
+ * in the browser. That hack could only ever multiply — it knew nothing about Formula
+ * components, conditions, min/max limits or base components — so what the dialog showed and
+ * what the engine later computed were two different calculations that happened to agree on
+ * simple structures. Here the preview IS the engine: same function, same options, same
+ * per-line flags as `HandleCreateSalary` and `HandleUpdateSalary` will use on save.
+ *
+ * Body: { organizationID?, employeeID?, totalSalary, salarySets: [{ id, value, formulaOverride? }] }
+ * Returns per-component resolved amounts plus the reconciliation the UI warns on.
+ */
+export const HandleSalaryBreakupPreview = async (req, res) => {
+    try {
+        const { salarySets = [], employeeID = null, organizationID = null } = req.body
+        const totalSalary = Number(req.body.totalSalary) || 0
+
+        let orgID = organizationID || req.ORGID
+        if (employeeID && mongoose.Types.ObjectId.isValid(employeeID)) {
+            const emp = await Employee.findById(employeeID).select('organizationID').lean()
+            if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' })
+            orgID = emp.organizationID
+        }
+        if (!orgID || !mongoose.Types.ObjectId.isValid(orgID)) {
+            return res.status(400).json({ success: false, message: 'Choose an organization or employee first.' })
+        }
+        if (!(await guardOrgScope(req, res, orgID))) return
+
+        if (!Array.isArray(salarySets) || salarySets.length === 0) {
+            return res.status(200).json({
+                success: true,
+                message: 'Nothing to price yet.',
+                data: { ok: false, components: [], reconciliation: null }
+            })
+        }
+
+        const ids = salarySets.map(s => s.id ?? s.set).filter(Boolean)
+        const sets = await SalarySet.find({ _id: { $in: ids }, isActive: true })
+        if (!sets.length) {
+            return res.status(200).json({
+                success: true,
+                message: 'None of the selected components are active.',
+                data: { ok: false, components: [], reconciliation: null }
+            })
+        }
+        const configByID = new Map(sets.map(s => [String(s._id), s]))
+
+        const hasFlat = sets.some(s => s.calcType === 'Flat')
+        const { usedSets, basicpay, bonuses, deductions, netpay } = calculateSalaryStructure(
+            salarySets, sets, { totalSalary, treatAllAsAbsolute: !hasFlat }
+        )
+
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100
+        const components = usedSets.map(u => {
+            const cfg = configByID.get(String(u.set))
+            return {
+                id: String(u.set),
+                name: cfg?.name || '',
+                type: cfg?.type || 'Earning',
+                calcType: cfg?.calcType || 'Flat',
+                baseType: cfg?.baseType || 'Components',
+                category: cfg?.category || 'Other',
+                value: round2(u.value),
+                amount: round2(u.amount),
+                formulaOverride: !!u.formulaOverride,
+                // What the value MEANS in the UI, so the dialog can label the input and pick a
+                // suffix without re-deriving the engine's branch order.
+                unit: (cfg?.calcType === 'Percentage' && !u.formulaOverride && !u.valueIsAmount) ? 'percent' : 'amount',
+            }
+        })
+
+        // ── Reconciliation ──
+        // Only components priced OFF the total can over- or under-allocate it; a Flat amount or
+        // a % of Basic is not competing for the same pot, so counting them here would show a
+        // permanent bogus shortfall on every ordinary structure.
+        //
+        // Reconciled in RUPEES, not by summing percentages. An overridden component is pinned to
+        // an amount and has no meaningful percentage, so a percent-sum both under-counts what it
+        // consumes and reports "90% allocated" on a structure that in fact allocates the total
+        // exactly. The percentage below is derived FROM the amounts, so the two figures the
+        // dialog shows side by side can never contradict each other.
+        const totalBased = components.filter(c => c.baseType === 'TotalSalary' && c.type === 'Earning')
+        const allocatedAmount = round2(totalBased.reduce((s, c) => s + c.amount, 0))
+        const allocatedPercent = totalSalary > 0 ? round2((allocatedAmount / totalSalary) * 100) : 0
+
+        const grossEarnings = round2(basicpay + bonuses)
+        const reconciliation = totalSalary > 0 ? {
+            totalSalary: round2(totalSalary),
+            totalBasedComponents: totalBased.length,
+            overriddenComponents: totalBased.filter(c => c.formulaOverride).length,
+            allocatedPercent,
+            allocatedAmount,
+            unallocatedAmount: round2(totalSalary - allocatedAmount),
+            grossEarnings,
+            // Free-form allocation is allowed by design (agreed with the client: no balancing
+            // component). This only flags it — the dialog turns the flag into a warning and a
+            // confirm step, and the save goes through either way. Tolerance is one rupee, not
+            // one paisa: percentages that genuinely sum to 100 still leave rounding dust on a
+            // total that does not divide evenly, and warning about ₹0.01 trains people to
+            // click through the warning that matters.
+            balanced: totalBased.length === 0 || Math.abs(totalSalary - allocatedAmount) < 1,
+        } : null
+
+        return res.status(200).json({
+            success: true,
+            message: 'Breakup computed',
+            data: {
+                ok: true,
+                components,
+                reconciliation,
+                totals: {
+                    basicpay: round2(basicpay),
+                    bonuses: round2(bonuses),
+                    grossEarnings,
+                    deductions: round2(deductions),
+                    netpay: round2(netpay),
+                },
+            }
+        })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message })
+    }
+}
+
+export const HandleDeleteSalary = async (req, res) => {
+    try {
+        const { salaryID } = req.params
+
+        const query = { _id: salaryID }
+        if (req.ORGID && req.ORGID !== "all") {
+            // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            query.organizationID = { $in: allowedOrgIDs };
+        }
+
+        const salary = await Salary.findOne(query)
+
+        if (!salary) {
+            return res.status(404).json({ success: false, message: "Salary record not found" })
+        }
+
+        const employee = await Employee.findById(salary.employee)
+        if (employee) {
+            employee.salary.splice(employee.salary.indexOf(salaryID), 1)
+            await employee.save()
+        }
+
+        logAction(req, "DELETE", "Salary", salaryID, "Salary", salary.toObject(), {}, `Salary record deleted`)
+        logSalaryAction(
+            req, "DELETE", "Salary", salaryID, "Salary",
+            salary.toObject(), {},
+            `Salary record deleted`,
+            {},
+            {
+                employeeID:  salary.employee,
+                salaryID,
+                eventType:   "SALARY_DELETED",
+                source:      "Manual",
+                oldBasicPay: salary.basicpay,
+                oldNetPay:   salary.netpay,
+            }
+        )
+
+        await salary.deleteOne()
+
+        return res.status(200).json({ success: true, message: "Salary deleted successfully" })
+
+    } catch (error) {
+        // console.log(error)
+        return res.status(500).json({ success: false, error: error, message: "Error deleting" })
+    }
+}

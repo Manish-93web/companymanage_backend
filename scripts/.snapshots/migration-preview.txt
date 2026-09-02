@@ -1,0 +1,260 @@
+DRY RUN — nothing will be written. Re-run with --apply.
+
+── ems_saint ──
+   already consistent: 235   |   no breakdown / no gross: 1
+   ⚠ 1 record(s) reference a deleted SalarySet master
+   TO STAMP: 116
+     6994065c5ad8c837de5b8231  stored ₹24000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699406a05ad8c837de5b8297  stored ₹468659  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699407686988ab18b11799b2  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699407ba6988ab18b1179a52  stored ₹54000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699407d56988ab18b1179a8d  stored ₹35500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699407ef6988ab18b1179ad0  stored ₹28000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408046988ab18b1179b1b  stored ₹21500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994081d6988ab18b1179b6e  stored ₹32600  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408366988ab18b1179bc9  stored ₹80000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994084d6988ab18b1179c2c  stored ₹62000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408686988ab18b1179c97  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994087c6988ab18b1179d0a  stored ₹37500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408936988ab18b1179d85  stored ₹42500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408a66988ab18b1179e08  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408c56988ab18b1179e93  stored ₹40000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408db6988ab18b1179f26  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699408ee6988ab18b1179fc1  stored ₹65000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699409126988ab18b117a064  stored ₹21000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699409276988ab18b117a110  stored ₹30000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994093a6988ab18b117a1c3  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994094e6988ab18b117a27e  stored ₹65000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699409636988ab18b117a341  stored ₹20000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699409756988ab18b117a40c  stored ₹18000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699409876988ab18b117a4df  stored ₹28000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6994099c6988ab18b117a5c9  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     699c1c985e273ab81f7717b5  stored ₹30000  (engine would compute ₹0)
+        lines: Direct Allowances, HRA, Basic Pay
+     69a28966195f79eef6828029  stored ₹16000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     69a65e3950582ae9d5e27e49  stored ₹55000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Direct Allowances
+     69b8f548cdaa4ed37f9ade96  stored ₹51500  (engine would compute ₹0)
+        lines: Basic Pay, Direct Allowances, HRA
+     69c10c320378421aaf3726fd  stored ₹10000  (engine would compute ₹255000)
+        lines: HRA, Direct Allowances
+     69c2661971d3523e5602b7ba  stored ₹5000  (engine would compute ₹65000)
+        lines: HRA, Direct Allowances
+     6a01bb83334863576d121f45  stored ₹57769.5  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f46  stored ₹25500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f47  stored ₹40000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f48  stored ₹16500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f49  stored ₹26400  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4a  stored ₹57500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4b  stored ₹135000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4c  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4d  stored ₹40000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4e  stored ₹100000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f4f  stored ₹70150  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f50  stored ₹66124.5  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f51  stored ₹45000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f52  stored ₹70000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f53  stored ₹77000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f54  stored ₹52000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f55  stored ₹25000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f56  stored ₹82000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f57  stored ₹53000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f58  stored ₹45000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f59  stored ₹55000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5a  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5b  stored ₹60000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5c  stored ₹70000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5d  stored ₹30000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5e  stored ₹28000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f5f  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f60  stored ₹25000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f61  stored ₹65000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f62  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f63  stored ₹63250  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f64  stored ₹54300  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f65  stored ₹40000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f66  stored ₹32500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f67  stored ₹55000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f68  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f69  stored ₹45000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6a  stored ₹42000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6b  stored ₹74000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6c  stored ₹37000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6d  stored ₹15000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6e  stored ₹62000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f6f  stored ₹62000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f70  stored ₹72000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f71  stored ₹170000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f72  stored ₹87000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01bb83334863576d121f73  stored ₹82800  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f74  stored ₹75000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f75  stored ₹40000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f76  stored ₹55000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f77  stored ₹125000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f78  stored ₹79000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f79  stored ₹100000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7a  stored ₹45000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7b  stored ₹30000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7c  stored ₹22000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7d  stored ₹20000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7e  stored ₹30000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f7f  stored ₹65000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f80  stored ₹55000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f81  stored ₹85000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f82  stored ₹25000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a01c10d334863576d121f83  stored ₹35000  (engine would compute ₹0)
+        lines: HRA, Basic Pay, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a02fcc0334863576d121f89  stored ₹46090  (engine would compute ₹0)
+        lines: Basic Pay, Direct Allowances, HRA
+     6a05a9ef2b6e6839cd7e7860  stored ₹50000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a05aa612b6e6839cd7e7b05  stored ₹15000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122001  stored ₹45000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122002  stored ₹23000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122003  stored ₹36500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122004  stored ₹115000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122005  stored ₹110000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122006  stored ₹125000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122007  stored ₹85500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122008  stored ₹100000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122009  stored ₹70000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200a  stored ₹70000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200b  stored ₹47500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200c  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200d  stored ₹35000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200e  stored ₹55000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d12200f  stored ₹45000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122010  stored ₹55000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122011  stored ₹58000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a0ed62e334863576d122012  stored ₹43000  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+     6a101e7d20314d2707b312a5  stored ₹18500  (engine would compute ₹0)
+        lines: Basic Pay, HRA, Dearnes Allowance, Conveyance, Medical Allowance, Other Allowance
+   UNRESOLVED (left untouched): 9
+     695cb85b32c523666ff4ffe8  stored ₹57500 — no Percentage earning lines to explain the difference
+     695e086312a5d15ee02148f4  stored ₹117600 — no Percentage earning lines to explain the difference
+     6960d4a787b39c6f4fe8b742  stored ₹60500 — no Percentage earning lines to explain the difference
+     698f141748ca7a1e62a9ea1a  stored ₹1000 — neither reading reproduces the stored gross
+     69a536f0cdb4116c5aeeadc4  stored ₹275000 — no Percentage earning lines to explain the difference
+     69a537a3cdb4116c5aeeb8c5  stored ₹42000 — no Percentage earning lines to explain the difference
+     69a538edcdb4116c5aeeba23  stored ₹80000 — no Percentage earning lines to explain the difference
+     69a550b8cdb4116c5aefc57f  stored ₹79200 — no Percentage earning lines to explain the difference
+     69a550d8cdb4116c5aefc5c1  stored ₹51750 — no Percentage earning lines to explain the difference
+   SalarySet masters used ONLY the legacy way (6) —
+   these are '% of Total Salary' components in everything but the setting:
+     Basic Pay  (110 record(s))  6a01b59f902443401b3b72da
+     HRA  (110 record(s))  6a01b5da902443401b3b72e2
+     Dearnes Allowance  (110 record(s))  6a01b5f4902443401b3b72ea
+     Conveyance  (110 record(s))  6a01b612902443401b3b72f2
+     Medical Allowance  (110 record(s))  6a01b628902443401b3b72fa
+     Other Allowance  (110 record(s))  6a01b657902443401b3b7306
+   → not changed. Re-run with --adopt-masters to flip them, or set it per component in the Salary Sets page.
+
+Would stamp 116 record(s); 9 unresolved.
+Re-run with --apply once the list above looks right.

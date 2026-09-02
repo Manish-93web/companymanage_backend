@@ -1,0 +1,15 @@
+{
+  "name": "saint-hrms-tenant-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-URL tenant-routing gateway for SAINT HRMS dedicated-DB tenants (Strategy B).",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "http-proxy": "^1.18.1",
+    "mongodb": "^6.3.0"
+  }
+}

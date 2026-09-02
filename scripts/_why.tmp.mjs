@@ -1,0 +1,14 @@
+import dotenv from 'dotenv'; dotenv.config();
+import mongoose from 'mongoose';
+await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI);
+const db = mongoose.connection.db;
+console.log('DB:', db.databaseName);
+const lt = db.collection('lettertypes');
+console.log('system letter types:', await lt.countDocuments({ organizationID: null }));
+console.log('org letter types   :', await lt.countDocuments({ organizationID: { $ne: null } }));
+const sample = await lt.find({ organizationID: null }).project({key:1,createdAt:1,updatedAt:1}).sort({createdAt:1}).limit(3).toArray();
+for (const r of sample) console.log('  ', r.key, '| created', r.createdAt, '| updated', r.updatedAt);
+console.log('system designs     :', await db.collection('templates').countDocuments({ letterTypeID:{$ne:null}, isSystemDefault:true }));
+const d = await db.collection('templates').find({ letterTypeID:{$ne:null}, isSystemDefault:true }).project({name:1,createdAt:1}).sort({createdAt:1}).limit(2).toArray();
+for (const r of d) console.log('  design:', r.name, '| created', r.createdAt);
+await mongoose.disconnect(); process.exit(0);

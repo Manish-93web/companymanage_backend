@@ -1,0 +1,31 @@
+import express from 'express'
+import { HandleCreateSalary, HandleAllSalary, HandleSalary, HandleUpdateSalary, HandleDeleteSalary, HandleSalaryCtcPreview, HandleSalaryCtcForRecord, HandleSalaryBreakupPreview } from '../controllers/Salary.controller.js'
+import { VerifyHRorAdminToken } from '../middlewares/Auth.middleware.js'
+import { authorize } from '../middlewares/authorizePermission.js'
+const router = express.Router()
+
+// RBAC-gated (was RoleAuthorization HR-list): admits Admin/HR by legacy fallback AND
+// any Employee holding the payroll permission (e.g. an "Accounts Executive" employee).
+router.post("/create-salary", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleCreateSalary)
+
+// Live CTC pricing while the Create/Update Salary dialog is being filled in — read-only.
+router.post("/ctc-preview", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleSalaryCtcPreview)
+
+// Resolves the structure to rupees and reconciles it against the entered Total Salary, using
+// the very engine that will run on save. Read-only. Declared before the "/:salaryID" GET for
+// the same reason /notice/channels is — a literal path segment must not be reachable as an id.
+router.post("/preview-breakup", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleSalaryBreakupPreview)
+
+router.get("/all", VerifyHRorAdminToken, authorize("PAYROLL_VIEW"), HandleAllSalary)
+
+// CTC for one record — serves the stored value, or lazily prices + backfills it for
+// records saved before CTC pricing existed (Bulk Onboard / bulk-import / pre-feature).
+router.get("/:salaryID/ctc", VerifyHRorAdminToken, authorize("PAYROLL_VIEW"), HandleSalaryCtcForRecord)
+
+router.get("/:salaryID", VerifyHRorAdminToken, authorize("PAYROLL_VIEW"), HandleSalary)
+
+router.patch("/update-salary", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleUpdateSalary)
+
+router.delete("/delete-salary/:salaryID", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleDeleteSalary)
+
+export default router
