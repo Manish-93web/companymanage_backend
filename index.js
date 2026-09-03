@@ -2,6 +2,7 @@ import express from 'express';
 import multer from 'multer';   // for `instanceof multer.MulterError` in the error handler
 import http from 'http';
 import dns from 'node:dns';
+import { execSync } from 'node:child_process';
 import { Server as SocketIOServer } from 'socket.io';
 import { registerLiveLocationHandlers } from './sockets/liveLocation.js';
 import jwt from 'jsonwebtoken';
@@ -90,9 +91,23 @@ dotenv.config()
 
 // Node's bundled c-ares resolver occasionally fails to enumerate a machine's real DNS
 // servers on Windows (falls back to an unreachable 127.0.0.1), which breaks the SRV
-// lookup that `mongodb+srv://` URIs depend on ("querySrv ECONNREFUSED"). Pointing it at
-// public resolvers sidesteps that — harmless on Linux, where the OS resolver already works.
-dns.setServers(['8.8.8.8', '1.1.1.1']);
+// lookup that `mongodb+srv://` URIs depend on ("querySrv ECONNREFUSED"/ETIMEOUT).
+// A hardcoded public resolver is NOT a safe fallback here: a dev laptop moves between
+// networks, and some (corporate networks, VPNs) block external resolvers like 8.8.8.8
+// outright while their own resolver works fine. So instead of guessing an IP, ask
+// Windows what its actual current resolver is (nslookup's own "Server:"/"Address:"
+// header reports it regardless of whether the lookup itself succeeds) and use that.
+// Scoped to Windows + the exact broken-loopback signal, so this never runs on the
+// Linux production host, where the OS resolver already works correctly.
+if (process.platform === 'win32' && dns.getServers().every((s) => s === '127.0.0.1')) {
+    try {
+        const out = execSync('nslookup 127.0.0.1', { timeout: 3000, windowsHide: true }).toString();
+        const match = out.match(/Address:\s*([\d.]+)/);
+        if (match) dns.setServers([match[1]]);
+    } catch {
+        // Best-effort — if this fails, the Mongo connection error below still surfaces.
+    }
+}
 
 const app = express();
 // Required so express-rate-limit reads real client IP from X-Forwarded-For (nginx/proxy in production)

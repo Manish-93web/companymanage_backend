@@ -2243,14 +2243,14 @@ const processBulkReviseJob = async (jobId, rows, triggeredByReq) => {
         // Periodic flush so the progress bar moves during long batches.
         if ((i + 1) % 5 === 0) {
             await SalaryJob.findByIdAndUpdate(jobId, {
-                processed: updated, skipped, failed, errors: errors.slice(0, 200)
+                processed: updated, skipped, failed, errorLog: errors.slice(0, 200)
             }).catch(() => { });
         }
     }
 
     const status = failed === 0 ? 'Completed' : (updated > 0 ? 'PartialSuccess' : 'Failed');
     await SalaryJob.findByIdAndUpdate(jobId, {
-        status, processed: updated, skipped, failed, errors: errors.slice(0, 200), completedAt: new Date()
+        status, processed: updated, skipped, failed, errorLog: errors.slice(0, 200), completedAt: new Date()
     }).catch(() => { });
     console.log(`[BULK-REVISE][${jobId}] Done. Updated: ${updated}, Skipped: ${skipped}, Failed: ${failed}`);
 };
@@ -3426,7 +3426,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
                     processed: totalProcessed,
                     failed: totalFailed,
                     skipped: totalSkipped,
-                    errors: allErrors.slice(-50) // keep last 50 errors max
+                    errorLog: allErrors.slice(-50) // keep last 50 errors max
                 });
 
                 // Small yield between batches to not starve the event loop
@@ -3450,7 +3450,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
         processed: totalProcessed,
         failed: totalFailed,
         skipped: totalSkipped,
-        errors: allErrors.slice(-50),
+        errorLog: allErrors.slice(-50),
         completedAt: new Date()
     });
 
@@ -3626,7 +3626,7 @@ export const HandleGetBulkJobStatus = async (req, res) => {
                 failed: job.failed,
                 skipped: job.skipped || 0,
                 progressPercent,
-                errors: job.errors || [],
+                errors: job.errorLog || [],
                 startedAt: job.startedAt,
                 completedAt: job.completedAt
             }

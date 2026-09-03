@@ -30,3 +30,5 @@
 [2026-08-14T10:27:08.554Z] Success: API Response MessageID: <202608141027.12926853290@smtp-relay.mailin.fr>
 [2026-09-02T05:30:21.426Z] Attempting to send email via API to arvindkumarallup7080@gmail.com with subject "Verify your email" using sender "kuexasalon@gmail.com"
 [2026-09-02T05:30:22.096Z] Success: API Response MessageID: <202609020530.41553010137@smtp-relay.mailin.fr>
+[2026-09-03T09:51:24.268Z] Attempting to send email via API to mkmanish@gmail.com with subject "Verify your email" using sender "mkmanishkumar7366@gmail.com"
+[2026-09-03T09:51:24.948Z] Error: Failed to send email via API: {"message":"We have detected you are using an unrecognised IP address 103.173.93.119. If you performed this action make sure to add the new IP address in this link: https://app.brevo.com/security/authorised_ips","code":"unauthorized"}

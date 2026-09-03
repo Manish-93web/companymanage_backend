@@ -41,8 +41,9 @@ const SalaryJobSchema = new Schema({
     // go through Arrears instead. Not a failure — separated so the UI can say so.
     skipped: { type: Number, default: 0 },
 
-    // Error log for failed employees
-    errors: [{
+    // Error log for failed employees. Named errorLog, not errors — `errors` is a
+    // reserved Mongoose document pathname and collides with its internal validation state.
+    errorLog: [{
         employeeID: mongoose.Schema.Types.ObjectId,
         employeeName: String,
         reason: String

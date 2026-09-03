@@ -8,8 +8,7 @@ const WorkingHoursSchema = new mongoose.Schema({
     organizationID: {
         type: mongoose.Schema.Types.ObjectId,
         ref: "Organization",
-        required: true,
-        index: true
+        required: true
     },
     standardWorkingHours: {
         type: Number,
