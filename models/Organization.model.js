@@ -535,7 +535,7 @@ const OrganizationSchema = new Schema({
 
     // Per-org UI branding overrides. Empty string = inherit from parent org;
     // if no ancestor sets it either, frontend falls back to app default.
-    // brandLogo: URL/data-URI shown in Topbar instead of "HRMS by Kuexa" text.
+    // brandLogo: URL/data-URI shown in Topbar instead of "HRMS by Digital BrandAI" text.
     brandLogo: {
         type: String,
         default: "",

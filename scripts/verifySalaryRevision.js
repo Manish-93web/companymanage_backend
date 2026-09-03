@@ -393,7 +393,7 @@ console.log('\n── 7. Static: frontend agrees with the API ──────
             'the dialog takes its header names from that export rather than re-typing them')
         assert(bulk && bulk.includes('buildSalaryRevisionWorkbook'),
             'and delegates sheet construction to it')
-        assert(sheet && sheet.includes('writeBrandingHeader') && sheet.includes('writeKuexaFooter'),
+        assert(sheet && sheet.includes('writeBrandingHeader') && sheet.includes('writeBrandFooter'),
             'the sheet carries the shared branding header and footer')
         assert(bulk && bulk.includes('saveWorkbook'), 'and saves via the shared saveWorkbook')
         assert(bulk && bulk.includes('findHeaderRow') && bulk.includes('readNumericCell'),
