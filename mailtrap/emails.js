@@ -139,6 +139,28 @@ export const SendCareerOtpEmail = async (email, otp, companyName = "", orgID = n
     }
 };
 
+// Admin/HR mobile login — self-service device verification OTP (see
+// utils/deviceBinding.js for why this is OTP rather than a human-approval queue).
+export const SendDeviceVerificationOtpEmail = async (email, otp, orgID = null) => {
+    try {
+        return await sendBrevoEmail({
+            to: email,
+            subject: "Verify this device to sign in",
+            htmlContent: `
+                <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto">
+                    <h2 style="color:#4f46e5">New device sign-in</h2>
+                    <p>Use this code to verify this device for your account:</p>
+                    <p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:16px 0">${otp}</p>
+                    <p style="color:#666;font-size:13px">This code expires in 10 minutes. If you didn't try to sign in, you can ignore this email — the device will not be verified without it.</p>
+                </div>`,
+            orgID,
+        });
+    } catch (error) {
+        console.error("Error preparing Device Verification OTP email:", error.message);
+        return false;
+    }
+};
+
 // Career portal — interview invite to a candidate (external).
 export const SendInterviewInviteEmail = async (email, { candidateName, jobTitle, companyName, when, mode, location, meetingLink }, orgID = null) => {
     try {

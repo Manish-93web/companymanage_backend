@@ -9,6 +9,7 @@ import { GenerateJwtTokenAndSetCookiesHR } from "../utils/generatejwttokenandset
 import { GenerateJwtTokenAndSetCookiesEmployee } from "../utils/generatejwttokenandsetcookies.js"
 import { logAction } from "../utils/logger.js"
 import { resolveAttendancePolicy, isAppPunchAllowed, resolveAttendanceGeoContext } from "../utils/attendancePolicy.js"
+import { checkDeviceApproval, checkOrIssueDeviceOtp, verifyDeviceOtp } from "../utils/deviceBinding.js"
 
 // Role priority for determining primaryRole when multiple matches found
 const ROLE_PRIORITY = { Admin: 4, HR: 3, Manager: 2, Employee: 1 }
@@ -20,6 +21,37 @@ const getHighestRole = (roles) => {
             ? normalizedRole
             : highest
     }, roles[0])
+}
+
+// Shared by HandleUnifiedLogin and HandleVerifyDeviceOtp — mints an Admin/HR session once
+// the password (and, for mobile, device) checks have already passed.
+const mintAdminSession = (req, res, admin, loginTenantCode) => {
+    const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
+    admin.lastlogin = new Date()
+    admin.save().catch(() => {})
+    logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
+        `Unified login — Admin matched: ${admin.email}`,
+        { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
+    )
+    return {
+        token,
+        data: { firstname: admin.firstname, lastname: admin.lastname, email: admin.email, role: "Admin" }
+    }
+}
+
+const mintHRSession = async (req, res, hr, loginTenantCode) => {
+    const token = GenerateJwtTokenAndSetCookiesHR(res, hr._id, hr.role, hr.organizationID._id, loginTenantCode)
+    hr.lastlogin = new Date()
+    hr.save().catch(() => {})
+    const hasChildren = await OrganizationHierarchy.exists({ parentOrganizationID: hr.organizationID._id })
+    logAction(req, "LOGIN", "Authentication", hr._id, "HumanResources", {}, {},
+        `Unified login — HR matched: ${hr.email}`,
+        { organizationID: hr.organizationID?._id, performedBy: hr._id, performedByName: `${hr.firstname} ${hr.lastname}`.trim(), role: `HR-${hr.role}`, outcome: "success" }
+    )
+    return {
+        token,
+        data: { ...hr.toObject(), hasChildren: !!hasChildren, type: "HRLogin" }
+    }
 }
 
 export const HandleUnifiedLogin = async (req, res) => {
@@ -41,8 +73,12 @@ export const HandleUnifiedLogin = async (req, res) => {
             })
         }
 
-        // For non-web requests, full device info is mandatory (parity with /employee/login)
-        if (!isWebRequest && (!device.deviceModel || !device.deviceName || !device.osVersion)) {
+        // Full device info is mandatory whenever the client declares itself mobile OR sent
+        // a partial device object (parity with /employee/login). Checking isMobileClient
+        // too — not just isWebRequest/device-presence as before — closes a gap where
+        // isMobile:true with NO device object at all would fall through as "web" here and
+        // later crash the Admin/HR device-OTP check below on an undefined `device`.
+        if ((isMobileClient || !isWebRequest) && (!device || !device.deviceId || !device.deviceModel || !device.deviceName || !device.osVersion)) {
             return res.status(400).json({
                 success: false,
                 message: "Device information is required (deviceId, deviceModel, deviceName, osVersion)",
@@ -57,37 +93,23 @@ export const HandleUnifiedLogin = async (req, res) => {
         const foundRoles = []
         const responseTokens = {}
         const responseData = {}
-        // Credentials that matched Admin/HR but were withheld because this is a mobile
-        // client. Used to tell "wrong password" apart from "right password, wrong surface".
-        const blockedPrivilegedRoles = []
-
         // ─── 1. Search Admin collection (email only) ──────────────────────────
         try {
             const admin = await Admin.findOne({ email: loginIdentifier })
             if (admin) {
                 const isMatch = await bcrypt.compare(password, admin.password)
-                if (isMatch && isMobileClient) {
-                    // Mobile app has no Admin surface yet — withhold the token. If this
-                    // person also has an Employee profile they still get in below.
-                    blockedPrivilegedRoles.push("Admin")
-                } else if (isMatch) {
-                    const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
-                    admin.lastlogin = new Date()
-                    admin.save().catch(() => {})
-
+                if (isMatch) {
+                    // Mobile: an unverified/new device gets an emailed OTP challenge
+                    // instead of a token (see utils/deviceBinding.js) — Admin has no
+                    // superior to approve it the way Employee/Manager devices are.
+                    if (isMobileClient) {
+                        const challenge = await checkOrIssueDeviceOtp({ userType: "Admin", userDoc: admin, device, email: admin.email })
+                        if (challenge) return res.status(challenge.status).json(challenge.body)
+                    }
+                    const { token, data } = mintAdminSession(req, res, admin, loginTenantCode)
                     foundRoles.push("Admin")
                     responseTokens.AdminToken = token
-                    responseData.AdminData = {
-                        firstname: admin.firstname,
-                        lastname: admin.lastname,
-                        email: admin.email,
-                        role: "Admin"
-                    }
-
-                    logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
-                        `Unified login — Admin matched: ${admin.email}`,
-                        { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
-                    )
+                    responseData.AdminData = data
                 }
             }
         } catch (_) { /* Admin search failed silently — continue */ }
@@ -109,31 +131,18 @@ export const HandleUnifiedLogin = async (req, res) => {
 
             if (hr) {
                 const isMatch = await bcrypt.compare(password, hr.password)
-                if (isMatch && isMobileClient) {
-                    // Same as Admin — no HR surface on mobile yet. An HR who also has an
-                    // Employee profile falls through to the Employee branch below.
-                    blockedPrivilegedRoles.push("HR")
-                } else if (isMatch) {
-                    const token = GenerateJwtTokenAndSetCookiesHR(res, hr._id, hr.role, hr.organizationID._id, loginTenantCode)
-                    hr.lastlogin = new Date()
-                    hr.save().catch(() => {})
-
-                    const hasChildren = await OrganizationHierarchy.exists({
-                        parentOrganizationID: hr.organizationID._id
-                    })
-
+                if (isMatch) {
+                    // Mobile: same self-service OTP device flow as Admin (see
+                    // utils/deviceBinding.js) — an HR who also has an Employee profile
+                    // still falls through to the Employee branch below either way.
+                    if (isMobileClient) {
+                        const challenge = await checkOrIssueDeviceOtp({ userType: "HumanResources", userDoc: hr, device, email: hr.email })
+                        if (challenge) return res.status(challenge.status).json(challenge.body)
+                    }
+                    const { token, data } = await mintHRSession(req, res, hr, loginTenantCode)
                     foundRoles.push("HR")
                     responseTokens.HRtoken = token
-                    responseData.HRData = {
-                        ...hr.toObject(),
-                        hasChildren: !!hasChildren,
-                        type: "HRLogin"
-                    }
-
-                    logAction(req, "LOGIN", "Authentication", hr._id, "HumanResources", {}, {},
-                        `Unified login — HR matched: ${hr.email}`,
-                        { organizationID: hr.organizationID?._id, performedBy: hr._id, performedByName: `${hr.firstname} ${hr.lastname}`.trim(), role: `HR-${hr.role}`, outcome: "success" }
-                    )
+                    responseData.HRData = data
                 }
             }
         } catch (_) { /* HR search failed silently — continue */ }
@@ -173,48 +182,8 @@ export const HandleUnifiedLogin = async (req, res) => {
                     // check (that gap let unregistered devices log in as long as the
                     // employee's display role happened to be HR/Admin).
                     if (!isWebRequest && (empAuthRole === "Employee" || empAuthRole === "Manager")) {
-                        const { deviceId, deviceModel, deviceName, osVersion } = device
-                        const { GenerateRequest } = await import("../models/GenerateRequest.model.js")
-                        if (employee.device && employee.device.deviceId) {
-                            if (employee.device.deviceId !== deviceId) {
-                                const pendingRequest = await GenerateRequest.findOne({
-                                    requesttitle: "Device Change Request",
-                                    employee: employee._id,
-                                    status: "Pending"
-                                })
-                                return res.status(403).json({
-                                    success: false,
-                                    type: "UnifiedLogin",
-                                    isDifferentDevice: true,
-                                    isDeviceChangePending: !!pendingRequest,
-                                    message: pendingRequest
-                                        ? "Device change request already pending. Please wait for approval."
-                                        : "A different device was detected. Please request access for this new device."
-                                })
-                            }
-                        } else {
-                            // No device registered — auto-create approval request (existing flow)
-                            const existingRequest = await GenerateRequest.findOne({
-                                requesttitle: "Device Approval",
-                                employee: employee._id,
-                                status: "Pending"
-                            })
-                            if (!existingRequest) {
-                                await GenerateRequest.create({
-                                    requesttitle: "Device Approval",
-                                    requestconent: `DeviceId: ${deviceId}, Model: ${deviceModel}, Name: ${deviceName}, OS: ${osVersion}`,
-                                    employee: employee._id,
-                                    department: employee.department,
-                                    organizationID: employee.organizationID?._id || employee.organizationID,
-                                    category: "Device"
-                                })
-                            }
-                            return res.status(403).json({
-                                success: false,
-                                type: "UnifiedLogin",
-                                message: "Device not registered. Approval request sent to Admin/Manager/HR. Please wait for approval."
-                            })
-                        }
+                        const result = await checkDeviceApproval({ employee, device })
+                        if (result) return res.status(result.status).json(result.body)
                     }
 
                     // On mobile the app only renders the Employee/Manager surface, so an
@@ -293,19 +262,6 @@ export const HandleUnifiedLogin = async (req, res) => {
             }
         } catch (_) { /* Employee search failed silently — continue */ }
 
-        // ─── Mobile: credentials were valid but only for a privileged role ────
-        // The password was right — this is an authorization refusal, not an auth
-        // failure, so it must never be reported as "Invalid credentials".
-        if (foundRoles.length === 0 && blockedPrivilegedRoles.length > 0) {
-            return res.status(403).json({
-                success: false,
-                type: "UnifiedLogin",
-                isMobileRestricted: true,
-                blockedRoles: blockedPrivilegedRoles,
-                message: `You are the ${blockedPrivilegedRoles.join("/")}. Please login via Web.`
-            })
-        }
-
         // ─── No match found in any collection ─────────────────────────────────
         if (foundRoles.length === 0) {
             logAction(req, "LOGIN_FAILED", "Authentication", null, "System", {}, {},
@@ -346,6 +302,69 @@ export const HandleUnifiedLogin = async (req, res) => {
             ...responseData
         })
 
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: "Internal Server Error",
+            error: error.message,
+            type: "UnifiedLogin"
+        })
+    }
+}
+
+// ─── POST /api/auth/verify-device-otp ──────────────────────────────────────────
+// Completes the Admin/HR mobile device-verification flow (see utils/deviceBinding.js —
+// HandleUnifiedLogin issues the OTP challenge, this validates it). On success, mints the
+// same token/response shape a normal login would.
+export const HandleVerifyDeviceOtp = async (req, res) => {
+    const { identifier, otp, device } = req.body
+    if (!identifier || !otp || !device?.deviceId) {
+        return res.status(400).json({ success: false, message: "identifier, otp, and device are required" })
+    }
+
+    const loginIdentifier = identifier.toString().trim()
+    const loginTenantCode = (req.headers['x-tenant-code'] || '').toString().toUpperCase().trim() || null
+
+    try {
+        const admin = await Admin.findOne({ email: loginIdentifier })
+        const userType = admin ? "Admin" : "HumanResources"
+        const userDoc = admin || await HumanResources.findOne({
+            $or: [{ email: loginIdentifier }, { contactnumber: loginIdentifier }],
+            status: { $ne: "Inactive" }
+        }).populate({ path: "organizationID", populate: { path: "orgType" } })
+
+        if (!userDoc) {
+            return res.status(400).json({ success: false, message: "Account not found." })
+        }
+
+        const result = await verifyDeviceOtp({ userType, userDoc, otp, device })
+        if (!result.ok) return res.status(result.status).json(result.body)
+
+        if (userType === "Admin") {
+            const { token, data } = mintAdminSession(req, res, userDoc, loginTenantCode)
+            return res.status(200).json({
+                success: true,
+                message: "Device verified. Login successful.",
+                type: "UnifiedLogin",
+                primaryRole: "Admin",
+                availableRoles: ["Admin", "HR", "Manager", "Employee"],
+                tenantCode: loginTenantCode,
+                AdminToken: token,
+                AdminData: data
+            })
+        }
+
+        const { token, data } = await mintHRSession(req, res, userDoc, loginTenantCode)
+        return res.status(200).json({
+            success: true,
+            message: "Device verified. Login successful.",
+            type: "UnifiedLogin",
+            primaryRole: "HR",
+            availableRoles: ["HR"],
+            tenantCode: loginTenantCode,
+            HRtoken: token,
+            HRData: data
+        })
     } catch (error) {
         return res.status(500).json({
             success: false,
