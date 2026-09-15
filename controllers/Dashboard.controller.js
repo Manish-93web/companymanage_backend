@@ -24,7 +24,7 @@ const SUBSCRIPTION_WARN_DAYS = 7
  */
 export const HandleSubscriptionStatus = async (req, res) => {
     try {
-        // SAINT super-admin has no single org context — nothing to warn about.
+        // Digital BrandAI super-admin has no single org context — nothing to warn about.
         if (req.AdminId || !req.ORGID) {
             return res.status(200).json({ success: true, data: { isAdmin: true, show: false } })
         }

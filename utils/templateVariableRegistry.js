@@ -255,7 +255,7 @@ export const TEMPLATE_VARIABLE_REGISTRY = [
         label: 'Company Name',
         key: 'company_name',
         description: 'Name of the employing organisation',
-        example: 'SAINT Technologies Pvt Ltd',
+        example: 'Digital BrandAI Pvt Ltd',
         type: 'string',
     },
     {
@@ -271,7 +271,7 @@ export const TEMPLATE_VARIABLE_REGISTRY = [
         label: 'Company Email',
         key: 'company_email',
         description: 'Official organisation email',
-        example: 'hr@sainttech.com',
+        example: 'hr@digitalbrandai.com',
         type: 'string',
     },
     {
@@ -297,7 +297,7 @@ export const TEMPLATE_VARIABLE_REGISTRY = [
         label: 'HR Email',
         key: 'hr_email',
         description: 'Email of the HR who generated the document',
-        example: 'priya.sharma@sainttech.com',
+        example: 'priya.sharma@digitalbrandai.com',
         type: 'string',
     },
 

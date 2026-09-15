@@ -113,7 +113,7 @@ function shell({ scheme, formNo, citation, formTitle, subtitle, headerHtml = '',
   ${headerHtml}
   ${bodyHtml}
   ${footerHtml}
-  <div class="notice">Computer-generated facsimile via SAINT HRMS — layout follows the official prescribed form; verify before submission.</div>
+  <div class="notice">Computer-generated facsimile via Digital BrandAI HRMS — layout follows the official prescribed form; verify before submission.</div>
 </div></body></html>`;
 }
 

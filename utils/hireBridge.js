@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  Hire-bridge — convert a HIRED JobApplication into a SAINT Employee + onboarding.
+//  Hire-bridge — convert a HIRED JobApplication into a Digital BrandAI Employee + onboarding.
 //  THE core recruitment↔HRMS integration. Strictly gated:
 //    1. Tenant must be entitled to BOTH `recruitmentEnabled` AND `hrmsEnabled`.
 //    2. Org toggle featuresConfig.recruitmentConfig.autoConvertHiredToEmployee = true.

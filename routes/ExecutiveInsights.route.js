@@ -86,7 +86,7 @@ router.get("/portfolio-status-detail", VerifyHRorAdminToken, allowedRoles, Handl
 // and the Tier D Favouritism/Neglect scores computed from the org's own configurable weights.
 router.get("/manager-behaviour", VerifyHRorAdminToken, allowedRoles, HandleManagerBehaviour);
 
-// Scoring weights, resolved exact-org → nearest ancestor → SAINT defaults. Same
+// Scoring weights, resolved exact-org → nearest ancestor → Digital BrandAI defaults. Same
 // EXEC_INSIGHTS_VIEW gate as everything else here: an Owner who can see the scores is the
 // same person entitled to set what they mean for their own org tree.
 router.get("/score-config", VerifyHRorAdminToken, allowedRoles, HandleGetScoreConfig);

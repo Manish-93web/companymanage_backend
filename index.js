@@ -164,8 +164,6 @@ const allowedOrigins = [
   process.env.CLIENT_LOCAL_URL,
   process.env.CLIENT_LIVE_URL,
   process.env.API_LIVE_URL,
-  "https://hrms.kuexa.com",
-  "https://sainthrmsapi.kuexa.com"
 ].filter(Boolean).map(url => url.trim().replace(/\/$/, ""));
 
 app.use(
@@ -238,7 +236,7 @@ app.use(globalTenantGuard)
 app.use("/api/v1/admin", AdminRouter)
 app.use("/api/v1/tenant", TenantRouter)
 
-// Subscription plans — dynamic plan catalog: features, quotas, onboard defaults (SAINT super-admin only)
+// Subscription plans — dynamic plan catalog: features, quotas, onboard defaults (Digital BrandAI super-admin only)
 app.use("/api/v1/plan", PlanRouter)
 
 app.use("/api/v1/dashboard", DashboardRouter)
@@ -539,7 +537,7 @@ app.use("/api/v1/attendance-heatmap", AttendanceHeatmapRouter)
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(employeeSwaggerSpec))
 
 app.get("/", (req, res) => {
-  res.send("✅ Saint HRMS API is LIVE!");
+  res.send("✅ Digital BrandAI HRMS API is LIVE!");
 });
 // Multer rejections are CLIENT errors, but they reach here as plain errors with no
 // `status`, so `err.status || 500` reported every one of them as an Internal Server Error —

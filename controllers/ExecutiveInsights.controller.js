@@ -1819,7 +1819,7 @@ const MIN_DECISIONS_FOR_COMPARISON = 3;
 
 /**
  * Resolve the scoring weights for an org: its own config, else the nearest ancestor's, else
- * SAINT's documented defaults. Same exact-org → ancestor → default chain LeaveType and
+ * Digital BrandAI's documented defaults. Same exact-org → ancestor → default chain LeaveType and
  * StatutoryConfig already use, so a child company inherits the group's policy for free and a
  * brand-new org still gets working numbers instead of a disabled screen.
  *
@@ -2338,7 +2338,7 @@ export const HandleManagerBehaviour = async (req, res) => {
 /**
  * GET /api/v1/executive-insights/score-config?organizationID=
  *
- * The resolved weights for an org plus WHERE they came from, and the SAINT defaults
+ * The resolved weights for an org plus WHERE they came from, and the Digital BrandAI defaults
  * alongside — the settings screen needs both to show "you have changed this from the
  * default" honestly.
  */

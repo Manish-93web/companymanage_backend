@@ -39,7 +39,7 @@ const seedTenantMastersAndOwner = async (dbName, clusterUri, ownerEmail) => {
 
         // Dedicated tenant: the Owner is the top admin of this ISOLATED database, so the
         // seeded default roles must be org-scoped + editable (not global system roles that
-        // only a SAINT admin could touch) — otherwise the Owner hits "You can only edit
+        // only a Digital BrandAI admin could touch) — otherwise the Owner hits "You can only edit
         // roles within your own organization." Re-scope every default role to the tenant's
         // root org and mark it non-system. The protected 'Owner' super-role stays global +
         // system so it can't be accidentally nerfed. Owner's assignment is by roleID, so

@@ -1303,12 +1303,12 @@ export const buildMockContext = () => ({
     bank_account_number: '12345678901',
     bank_name:           'HDFC Bank',
     experience_years:    '2 years 3 months',
-    company_name:        'SAINT Technologies Pvt Ltd',
+    company_name:        'Digital BrandAI Pvt Ltd',
     company_address:     '123 Tech Park, Bangalore, KA 560001',
-    company_email:       'hr@sainttech.com',
+    company_email:       'hr@digitalbrandai.com',
     gst_number:          '29ABCDE1234F1Z5',
     hr_name:             'Priya Sharma',
-    hr_email:            'priya.sharma@sainttech.com',
+    hr_email:            'priya.sharma@digitalbrandai.com',
     // Mock figures are internally consistent: 65,000 gross − 2,488 deductions = 62,512 net
     // (+ 5,000 reimbursement = 67,512 total). Keep them adding up — the statement templates
     // print the component rows AND the totals side by side, so any mismatch is visible.
@@ -1574,7 +1574,7 @@ export const LETTER_BRANDING_KEYS = [
  * THE BUG THIS FIXES. Every preview in the module (the block builder's live preview and the
  * gallery's per-letter render) rendered `buildMockContext()` and nothing else, so a company
  * that had designed its own letterhead previewed somebody else's: the mock's hardcoded
- * "SAINT Technologies Pvt Ltd", "1st Floor, Prestige Tech Park, Bengaluru 560103", and a
+ * "Digital BrandAI Pvt Ltd", "1st Floor, Prestige Tech Park, Bengaluru 560103", and a
  * pair of invented signatories. The one question a preview exists to answer — "is this what
  * we will send?" — was answered with a letter no tenant would ever issue, and a real
  * letterhead misconfiguration was invisible until an actual letter had been numbered and

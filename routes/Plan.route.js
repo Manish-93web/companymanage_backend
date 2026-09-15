@@ -7,7 +7,7 @@ import { VerifyAdminToken } from '../middlewares/Auth.middleware.js';
 
 const router = express.Router();
 
-// SAINT super-admin only — the subscription plan catalog (features, quotas, tiers).
+// Digital BrandAI super-admin only — the subscription plan catalog (features, quotas, tiers).
 router.use(VerifyAdminToken);
 
 router.get('/registry', HandleGetPlanRegistry);

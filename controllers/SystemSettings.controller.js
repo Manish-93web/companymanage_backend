@@ -15,7 +15,7 @@ import { fetchEntireTreeIds } from "../utils/hierarchy.js";
 
 // ── RBAC ORG-SCOPE GUARD (DRY) ───────────────────────────────────────────────
 // An Owner/HR may only manage roles & assignments within their own org tree
-// (own org + descendants). SAINT Admin is unrestricted.
+// (own org + descendants). Digital BrandAI Admin is unrestricted.
 //   getManageableOrgIds → null = unrestricted (Admin); [] = no org; else [orgId, ...descendants]
 //   inScope(scopeIds, orgId) → true if Admin (null) or orgId is within the tree
 const getManageableOrgIds = async (req) => {
@@ -286,7 +286,7 @@ export const HandleUpdateRole = async (req, res) => {
         }
 
         if (targetId === id && oldRole.isSystemRole && !req.AdminId) {
-            return res.status(403).json({ success: false, message: "System roles can only be edited by a SAINT administrator." });
+            return res.status(403).json({ success: false, message: "System roles can only be edited by a Digital BrandAI administrator." });
         }
 
         const role = await Role.findByIdAndUpdate(targetId, {

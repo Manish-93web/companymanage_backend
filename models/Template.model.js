@@ -113,7 +113,7 @@ const TemplateSchema = new Schema({
      * the old text forever and the improvement reaches nobody. But a row a super-admin has
      * customised must never be reverted on deploy.
      *
-     * Why not `updatedBy`: the Template controller sets it from `req.HRid`, so a SAINT
+     * Why not `updatedBy`: the Template controller sets it from `req.HRid`, so a Digital BrandAI
      * super-admin's edit (which carries `req.AdminId`) leaves it null — the row would look
      * untouched and their work would be overwritten.
      * Why not `version === 1`: a seeder-driven upgrade has to bump the version to bust the

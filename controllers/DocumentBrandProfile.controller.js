@@ -468,7 +468,7 @@ export const HandleCreateBrandProfile = async (req, res) => {
         if (wantsSystem && !isSuperAdmin(req)) {
             return res.status(403).json({
                 success: false,
-                message: 'Only a SAINT super-admin can create a system-default brand profile.',
+                message: 'Only a Digital BrandAI super-admin can create a system-default brand profile.',
             });
         }
 

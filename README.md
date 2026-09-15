@@ -1,4 +1,4 @@
-# SAINT HRMS — Backend
+# Digital BrandAI HRMS — Backend
 
 Node.js + Express + MongoDB API powering the SAINT HRMS platform: a multi-tenant, organization-tree-aware HRMS built for Indian compliance (PF / ESI / PT / TDS), salary processing, leave & attendance, appraisals, document generation, and approval workflows.
 
@@ -131,4 +131,4 @@ npm run migrate:legacy-transfers    # migrate pre-refactor transfer records
 
 ## License
 
-MIT © SAINT
+MIT © Digital BrandAI

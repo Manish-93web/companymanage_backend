@@ -15,7 +15,7 @@ const NotificationConfigSchema = new Schema({
         unique: true
     },
 
-    // Phase 1 categories — BOTH of these are the PRODUCT feed (SAINT → every tenant:
+    // Phase 1 categories — BOTH of these are the PRODUCT feed (Digital BrandAI → every tenant:
     // release notes, feature notifications), managed from the Announcements tab in
     // AdminSidebarConfigPage and written as AppNotification.category "whats_new".
     // They are NOT company notices; see `notices` below.
@@ -24,7 +24,7 @@ const NotificationConfigSchema = new Schema({
 
     // ── Company notices (models/Notice.model.js) ──────────────────────────────
     // One company telling its OWN staff about a holiday, a policy or an event. Kept apart
-    // from `announcements` on purpose: an org that mutes SAINT's release notes has not
+    // from `announcements` on purpose: an org that mutes Digital BrandAI's release notes has not
     // asked to mute its own HR broadcasts, and one switch doing both would be invisible in
     // either UI. Read via TYPE_CONFIG_MAP.noticePublished in utils/NotificationService.js.
     // Defaults ON — a notice the author explicitly published and targeted is not a digest

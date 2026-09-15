@@ -348,7 +348,7 @@ export const HandleEmployeeByEmployee = async (req, res) => {
                 firstname: req.Role === "Admin" ? "System" : "HR",
                 lastname: req.Role === "Admin" ? "Administrator" : "Representative",
                 empCode: req.Role === "Admin" ? "ADMIN-001" : "HR-001",
-                email: "preview@kuexa.com",
+                email: "preview@digitalbrandai.com",
                 contactnumber: "0000000000",
                 role: "Employee",     // Must be "Employee" for the dashboard to render correctly
                 department: { _id: "000000000000000000000001", name: "Administration", description: "Admin Preview Department" },

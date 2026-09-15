@@ -51,7 +51,7 @@ const TYPE_CONFIG_MAP = {
     deputationRepatriated: "deputationUpdate",
     // HR notices (models/Notice.model.js). Points at its OWN config key, NOT the existing
     // `announcements` one, even though that key was already declared and inert. The
-    // Announcements tab in AdminSidebarConfigPage is the product "What's New" feed — SAINT
+    // Announcements tab in AdminSidebarConfigPage is the product "What's New" feed — Digital BrandAI
     // telling every tenant about a new release — while a notice is one company telling its
     // own staff about a holiday. Sharing the key would mean an org that mutes release notes
     // also mutes its own HR announcements, with nothing in either UI to explain why.

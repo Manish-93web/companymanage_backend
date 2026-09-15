@@ -4,7 +4,7 @@ import { tenantModel } from '../utils/modelRegistry.js';
 // ─────────────────────────────────────────────────────────────────────────────
 //  Job application — links a Candidate to a Job and drives the ATS pipeline:
 //    applied → shortlisted → interview → offer → hired / rejected
-//  Ported from RecruitHub's JobApplication, rewired to SAINT org-scoping + actors.
+//  Ported from RecruitHub's JobApplication, rewired to Digital BrandAI org-scoping + actors.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const APPLICATION_STATUSES = ['applied', 'shortlisted', 'interview', 'offer', 'hired', 'rejected'];

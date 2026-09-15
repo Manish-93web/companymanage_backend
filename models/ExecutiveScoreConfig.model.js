@@ -8,9 +8,9 @@ import { tenantModel } from "../utils/modelRegistry.js";
  * labelled outcomes, because no such labels exist in this product. That is exactly why the
  * weights live in a config document rather than as constants: what counts as "favouritism"
  * is a judgement each organization is entitled to make differently, and the numbers below
- * are SAINT's opening position, not a truth.
+ * are Digital BrandAI's opening position, not a truth.
  *
- * Resolution is exact-org → nearest ancestor → the SAINT defaults in this file, matching the
+ * Resolution is exact-org → nearest ancestor → the Digital BrandAI defaults in this file, matching the
  * hierarchy-fallback convention the rest of the codebase uses (LeaveType, StatutoryConfig).
  * An org that never opens the settings screen therefore still gets working, documented
  * defaults — nothing is disabled for want of configuration.
@@ -74,7 +74,7 @@ const ExecutiveScoreConfigSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 /**
- * SAINT's opening position. Kept as a plain object (not just schema defaults) because it is
+ * Digital BrandAI's opening position. Kept as a plain object (not just schema defaults) because it is
  * ALSO the fallback used when an org and all its ancestors have no config document at all —
  * in that case there is no document whose defaults could apply.
  */

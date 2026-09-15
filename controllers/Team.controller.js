@@ -865,7 +865,7 @@ export const HandleImportTeamsFromExcel = async (req, res) => {
         }
 
         // ─── Phase 2: commit with manual rollback on failure ────────────────
-        // SAINT Mongo connection is not guaranteed to be a replica set, so we
+        // Digital BrandAI Mongo connection is not guaranteed to be a replica set, so we
         // can't use a transaction. Instead we track every mutation and undo
         // them if anything throws — preserving All-or-None semantics.
         const actor = getActorRef(req);

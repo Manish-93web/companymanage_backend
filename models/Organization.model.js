@@ -766,7 +766,7 @@ const OrganizationSchema = new Schema({
     },
 
     // ── Suspension Policy ─────────────────────────────────────────────────
-    // Configured by SAINT super-admin per client.
+    // Configured by Digital BrandAI super-admin per client.
     // BlockAll      → all APIs blocked when org is Suspended/Expired
     // BlockHRAdmin  → only HR/Admin APIs blocked; employees can view own data
     // WarnOnly      → APIs pass but response includes orgWarning flag
@@ -779,7 +779,7 @@ const OrganizationSchema = new Schema({
     // ── Hierarchy Depth Limit ─────────────────────────────────────────────
     // Set on the root org — defines how many levels of child orgs are allowed.
     // null = unlimited. Example: 3 means root(0) → child(1) → grandchild(2) → great-grandchild(3) only.
-    // SAINT super-admin can increase this via the subscription update endpoint.
+    // Digital BrandAI super-admin can increase this via the subscription update endpoint.
     maxHierarchyDepth: {
         type: Number,
         default: null,

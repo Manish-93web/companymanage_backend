@@ -22,7 +22,7 @@
  *   - CLONE (`POST /clone/:letterTypeID`) copies the system row into the caller's org,
  *     resetting `numbering.counter`/`counterCycle` to a fresh series. From then on the
  *     org row wins over the system row of the same `key` in the list endpoint.
- *   - Only a SAINT super-admin (req.AdminId, no req.ORGID) may create/edit system rows.
+ *   - Only a Digital BrandAI super-admin (req.AdminId, no req.ORGID) may create/edit system rows.
  * ─────────────────────────────────────────────────────────────────────────────
  *
  * Other invariants enforced here:
@@ -399,7 +399,7 @@ const systemDefaultBlock = (res, doc, verb) =>
         data: { letterTypeID: doc._id, key: doc.key },
     });
 
-// May the caller act on system-default rows? Only the SAINT super-admin.
+// May the caller act on system-default rows? Only the Digital BrandAI super-admin.
 const isSuperAdmin = (req) => !!req.AdminId && !req.ORGID;
 
 /**
@@ -567,7 +567,7 @@ export const HandleCreateLetterType = async (req, res) => {
         if (wantsSystem && !isSuperAdmin(req)) {
             return res.status(403).json({
                 success: false,
-                message: 'Only a SAINT super-admin can create a system-default letter type.',
+                message: 'Only a Digital BrandAI super-admin can create a system-default letter type.',
             });
         }
 
