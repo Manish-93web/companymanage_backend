@@ -2,8 +2,8 @@
 //  Tenant Directory  —  control-plane login-identifier → dedicated-tenant index
 // ─────────────────────────────────────────────────────────────────────────────
 //  Implements the "home-realm discovery / tenant catalog" pattern so a SINGLE
-//  public domain (hrms.kuexa.com) can route a login to the correct dedicated
-//  database WITHOUT a per-tenant subdomain.
+//  public domain (e.g. http://localhost:5173 in dev) can route a login to the
+//  correct dedicated database WITHOUT a per-tenant subdomain.
 //
 //  Resolution order at login (see Tenant.controller HandleResolveTenantByIdentifier):
 //    1. identifier (email OR mobile) → this index → unique tenant ? auto-route

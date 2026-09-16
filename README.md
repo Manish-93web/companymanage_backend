@@ -62,7 +62,7 @@ JWT_TOKEN_EXPIRATION=7d
 
 # CORS — allowed frontends
 CLIENT_LOCAL_URL=http://localhost:5173
-CLIENT_LIVE_URL=https://hrms.kuexa.com
+CLIENT_LIVE_URL=http://localhost:5173
 API_LIVE_URL=https://sainthrmsapi.kuexa.com
 
 # Email (Brevo)

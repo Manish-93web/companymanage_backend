@@ -5,7 +5,7 @@ import { Schema } from "mongoose"
  * TenantDirectory — control-plane "login identifier → which dedicated tenant" index.
  *
  * Lives in the shared control-plane DB (ems_saint). It exists ONLY to answer the
- * login-time question on a single public domain (e.g. hrms.kuexa.com):
+ * login-time question on a single public domain (e.g. http://localhost:5173 in dev):
  *   "this person typed an email or mobile number — whose dedicated database should
  *    I route them to?"
  *
