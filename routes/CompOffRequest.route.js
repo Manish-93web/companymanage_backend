@@ -3,6 +3,7 @@ import {
     HandleAllCompOffRequests,
     HandleUpdateCompOffStatus,
     HandleCreateCompOffRequest,
+    HandleUpdateCompOffRequestDetails,
     HandleProcessCompOffExpiry,
     HandleEmployeeGetMyCompOffRequests,
     HandleEmployeeCreateCompOffRequest,
@@ -29,11 +30,14 @@ router.patch('/cancel/:id', VerifyHRorAdminToken, RoleAuthorization("Employee", 
 // Get all requests (HR/Admin/Manager)
 router.get('/', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Employee", "Manager", "HR"), HandleAllCompOffRequests);
 
-// Create request manually (HR/Admin)
-router.post('/', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleCreateCompOffRequest);
+// Create request manually (HR/Admin/Manager — Manager restricted to primary subordinates)
+router.post('/', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleCreateCompOffRequest);
 
 // Update status (Approve/Reject)
 router.put('/update-status', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Employee", "Manager", "HR"), HandleUpdateCompOffStatus);
+
+// Edit a Pending request's details (HR/Admin/Manager — same scope as create)
+router.put('/:id', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleUpdateCompOffRequestDetails);
 
 // HR/Admin: process expiry — lapse all overdue approved comp-off entries
 router.post('/process-expiry', VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_REGULARIZE", "HR-HR", "HR-Admin", "Admin"), HandleProcessCompOffExpiry);

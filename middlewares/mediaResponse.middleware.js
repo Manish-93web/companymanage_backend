@@ -1,9 +1,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 //  mediaResponse.middleware.js  —  rewrite public-media blob refs → signed URLs
 // ─────────────────────────────────────────────────────────────────────────────
-//  Image fields (selfies on attendance/visit logs, org logos) are stored as disk
-//  refs ("/uploads/…"). On the way OUT we rewrite every public-media ref into a
-//  short-lived signed /api/v1/media URL
+//  Image fields (selfies on attendance/visit logs, org logos) are stored as blob
+//  refs ("azure:…"). A browser <img> can't load a private blob, so on the way OUT
+//  we rewrite every public-media ref into a short-lived signed /api/v1/media URL
 //  (utils/mediaUrl.toMediaUrl). Because these fields ride along implicitly inside
 //  spread/lean/populated documents across ~28 endpoints, doing this at res.json
 //  time — rather than hand-editing each site — is the only way to catch them all

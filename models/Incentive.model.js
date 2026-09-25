@@ -48,6 +48,9 @@ const IncentiveSchema = new Schema({
     // payslip). Per-entry (not per-type) so the same type can have some entries paid through
     // payroll and others already settled another way (cash, a prior off-cycle payment, etc.).
     includeInSalaryCalc: { type: Boolean, default: true },
+    // When includeInSalaryCalc was last flipped to false — i.e. the date HR actually marked this
+    // entry "Already Paid" (which can differ from the payroll/salary date). Null while in payroll.
+    alreadyPaidAt: { type: Date, default: null },
     // Type name (matched against IncentiveType collection by name).
     // Free String for backward compat with old records that have no type.
     incentiveTypeName: {

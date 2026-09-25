@@ -1,11 +1,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  mediaUrl.js  —  self-signed, <img>-loadable URLs for stored images
+//  mediaUrl.js  —  self-signed, <img>-loadable URLs for private blob images
 // ─────────────────────────────────────────────────────────────────────────────
-//  Even though stored images live on local disk, callers still route them through
-//  a signed URL rather than a raw path, so a category can be locked down later
-//  without touching every caller.
+//  Images (selfies, logos) live in the PRIVATE Azure Blob container, so they can't
+//  be shown via a raw <img src>. And the app's blob credentials are an account SAS
+//  (no AccountKey) → we can't mint Azure SAS URLs either.
 //
-//  The backend mints its OWN short-lived signed URL:
+//  Instead the backend mints its OWN short-lived signed URL:
 //      /api/v1/media?ref=<blobRef>&exp=<unixSec>&sig=<hmac>
 //  where sig = HMAC-SHA256(JWT_SECRET, "<ref>|<exp>"). The /api/v1/media route
 //  (public — the signature IS the authorization) validates it and streams the blob.
@@ -28,8 +28,9 @@ const DEFAULT_TTL_SEC = Number(process.env.MEDIA_URL_TTL_SEC) || 7 * 24 * 60 * 6
 // The URL is minted fresh on every response (never stored), so baking in the API
 // origin is safe — it always reflects the current deployment. Absolute URLs work in
 // a browser <img>, in React Native, and as an FCM push image without any client-side
-// base-prefixing. Falls back to a relative path when API_LIVE_URL is unset.
-const getApiBase = () => (process.env.API_LIVE_URL || "").replace(/\/+$/, "");
+// base-prefixing. Hardcoded directly (not read from API_LIVE_URL) since the live
+// server process was serving stale/wrong env values.
+const getApiBase = () => "https://sainthrmsapi.kuexa.com";
 
 const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const sign = (ref, exp) => b64url(crypto.createHmac("sha256", getSecret()).update(`${ref}|${exp}`).digest());
@@ -39,16 +40,16 @@ const sign = (ref, exp) => b64url(crypto.createHmac("sha256", getSecret()).updat
 // EXCLUDED — those are ownership-checked and served only via /api/v1/secure-file.
 const PUBLIC_MEDIA_CATEGORIES = ["selfies", "visit-photos", "org-branding", "profile-photos"];
 
-// A public-media storage ref — the only thing toMediaUrl will sign. Sensitive
-// refs and non-refs pass straight through unchanged.
+// A public-media storage ref (azure or legacy disk) — the only thing toMediaUrl
+// will sign. Sensitive refs and non-refs pass straight through unchanged.
 const isPublicMediaRef = (v) =>
     typeof v === "string" &&
-    v.startsWith("/uploads/") &&
+    (v.startsWith("azure:") || v.startsWith("/uploads/")) &&
     PUBLIC_MEDIA_CATEGORIES.some((c) => v.includes(`/${c}/`));
 
 /**
  * Convert a stored image value into something a browser <img> can load.
- *   • disk ref                 → signed "/api/v1/media?…" URL (relative; the SPA
+ *   • blob/disk ref            → signed "/api/v1/media?…" URL (relative; the SPA
  *                                prepends the API origin via lib/fileUrl.fileHref)
  *   • inline data-URI / http() → returned unchanged (legacy + external logos)
  *   • empty / null             → returned unchanged

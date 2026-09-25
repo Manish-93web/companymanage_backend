@@ -82,7 +82,7 @@ app.use("/api/v1/designation", _DesignationRoute["default"]); // Employee Swagge
 
 app.use('/api-docs/employee', _swaggerUiExpress["default"].serve, _swaggerUiExpress["default"].setup(_swaggerEmployee.employeeSwaggerSpec));
 app.get("/", function (req, res) {
-  res.send("✅ Saint HRMS API is LIVE!");
+  res.send("✅ DigitalBrandAI HRMS API is LIVE!");
 });
 app.listen(PORT, function _callee() {
   return regeneratorRuntime.async(function _callee$(_context) {

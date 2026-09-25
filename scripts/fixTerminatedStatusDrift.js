@@ -26,7 +26,7 @@
  * can't be blocked by (or accidentally revalidate/touch) any other latent drift on these
  * records.
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/fixTerminatedStatusDrift.js            # dry run
  *   node scripts/fixTerminatedStatusDrift.js --apply    # writes
  */

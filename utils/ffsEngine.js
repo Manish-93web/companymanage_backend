@@ -16,6 +16,7 @@ import { FullFinalSettlement } from '../models/FullFinalSettlement.model.js';
 import { Resignation } from '../models/Resignation.model.js';
 import { Salary } from '../models/Salary.model.js';
 import { Loan } from '../models/Loan.model.js';
+import { AssetAssignment } from '../models/AssetAssignment.model.js';
 import { LeaveType } from '../models/LeaveType.model.js';
 import { SalaryCalculation } from '../models/SalaryCalculation.model.js';
 import { StatutoryConfig } from '../models/StatutoryConfig.model.js';
@@ -52,6 +53,59 @@ const fyForDate = (d) => {
 };
 
 /**
+ * Pending asset recoveries (§A4.3) for one employee, as F&F deduction lines — a PROPOSAL
+ * until approved, never an auto-deduction. Scoped by employeeID only, same as the Loan query
+ * in computeFFSLines below: the asset was issued to this PERSON, regardless of which org
+ * billed it at the time.
+ *
+ * Exported (not inlined in computeFFSLines) so Asset.controller.js's recovery waive/reinstate
+ * endpoint can RE-RUN this exact logic to resync a Draft/On-Hold F&F's "Asset Recovery" lines
+ * after the set of pending recoveries changes — the alternative (leaving the F&F's own
+ * deduction lines as a stale snapshot from whenever it was last calculated) would let a waived
+ * recovery keep silently reducing the employee's net payable.
+ */
+export const buildAssetRecoveryDeductionLines = async (employeeID) => {
+    const pendingAssetRecoveries = await AssetAssignment.find({
+        employeeID,
+        recoveryStatus: 'pending',
+    }).populate({ path: 'assetID', select: 'assetCode name' });
+
+    // One line per pending recovery (not aggregated like Loan Recovery) — each names the
+    // specific asset, since "which laptop" is exactly the traceability §A4.1 exists to provide.
+    const lines = pendingAssetRecoveries.map((recovery) => ({
+        type: 'Asset Recovery',
+        description: `${recovery.assetID?.assetCode || 'Asset'}${recovery.assetID?.name ? ` (${recovery.assetID.name})` : ''}${recovery.recoveryReason ? ` — ${recovery.recoveryReason}` : ''}`,
+        days: null,
+        amount: Math.round(recovery.recoveryAmount || 0),
+    }));
+    return { lines, assignmentIDs: pendingAssetRecoveries.map((r) => r._id) };
+};
+
+/**
+ * Resync every MUTABLE (Draft/On-Hold) F&F for one employee's "Asset Recovery" deduction
+ * lines against the CURRENT set of pending recoveries. Call this after ANY change to that
+ * employee's recovery state — a new pending recovery created (return/exchange), or an
+ * existing one waived/reinstated — so an F&F drafted before OR after that change never
+ * carries a stale line. A `Pending-Approval`/`Approved`/`Paid` F&F is left untouched here;
+ * those are locked (recalculation is refused past Draft/On-Hold) — the caller creating a NEW
+ * recovery has nothing to reconcile there (that settlement simply predates the recovery, the
+ * same as any other deduction source), while the caller REMOVING one (a waive) is responsible
+ * for its own lock check before calling this, since removing something already promised in a
+ * locked settlement is a different decision than a routine resync.
+ */
+export const resyncEmployeeMutableFFS = async (employeeID) => {
+    const mutableFFS = await FullFinalSettlement.find({ employee: employeeID, status: { $in: ['Draft', 'On-Hold'] } });
+    if (!mutableFFS.length) return [];
+    const { lines, assignmentIDs } = await buildAssetRecoveryDeductionLines(employeeID);
+    for (const f of mutableFFS) {
+        f.deductions = [...f.deductions.filter((d) => d.type !== 'Asset Recovery'), ...lines];
+        f.assetRecoveryAssignmentIDs = assignmentIDs;
+        await f.save(); // pre-save hook recomputes totalDeductions/netPayable
+    }
+    return mutableFFS;
+};
+
+/**
  * Build the earnings/deductions lines for an F&F settlement from a resignation + employee.
  * Shared by the HTTP calculate endpoint and the auto-draft-on-relieve trigger.
  */
@@ -75,6 +129,9 @@ export const computeFFSLines = async ({ resignation, employee }) => {
         status: { $in: ['Active', 'Disbursed'] }
     });
     const totalLoanPending = pendingLoans.reduce((s, l) => s + (l.remainingBalance || 0), 0);
+
+    const { lines: assetRecoveryLines, assignmentIDs: assetRecoveryAssignmentIDs } =
+        await buildAssetRecoveryDeductionLines(employee._id);
 
     const noticeDays = resignation.noticePeriodDays || 30;
 
@@ -212,6 +269,8 @@ export const computeFFSLines = async ({ resignation, employee }) => {
         });
     }
 
+    deductions.push(...assetRecoveryLines);
+
     // ── Estimated TDS ────────────────────────────────────────────────────────
     // Never fatal to the draft — a tax-config problem must not block F&F generation.
     // Composes from the existing Form-16/tax-slab engine rather than new tax law:
@@ -241,7 +300,7 @@ export const computeFFSLines = async ({ resignation, employee }) => {
         console.warn(`[F&F] Estimated TDS computation skipped for employee ${employee._id}:`, err.message);
     }
 
-    return { earnings, deductions, lastWorkingDay };
+    return { earnings, deductions, lastWorkingDay, assetRecoveryAssignmentIDs };
 };
 
 /**
@@ -281,7 +340,7 @@ export const calculateAndSaveFFS = async (resignationId, { actorId = null, actor
         );
     }
 
-    const { earnings, deductions, lastWorkingDay } = await computeFFSLines({ resignation, employee });
+    const { earnings, deductions, lastWorkingDay, assetRecoveryAssignmentIDs } = await computeFFSLines({ resignation, employee });
 
     const ffsData = {
         employee: employee._id,
@@ -291,6 +350,7 @@ export const calculateAndSaveFFS = async (resignationId, { actorId = null, actor
         status: 'Draft',
         earnings,
         deductions,
+        assetRecoveryAssignmentIDs,
         generatedBy: actorId,
         generatedByType: actorType
     };

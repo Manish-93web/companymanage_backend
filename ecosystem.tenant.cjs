@@ -28,7 +28,7 @@ const mongoUri = clusterUri.replace(/(\/\/[^/]+)\/[^?]*(\?|$)/, `$1/${dbName}$2`
 module.exports = {
   apps: [
     {
-      name: `saint-tenant-${code}`,
+      name: `digitalbrandai-tenant-${code}`,
       script: 'index.js',
       exec_mode: 'fork',
       instances: 1,

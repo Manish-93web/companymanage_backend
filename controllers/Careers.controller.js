@@ -209,7 +209,7 @@ export const HandleApply = async (req, res) => {
         const existing = await JobApplication.findOne({ job: job._id, candidateEmail: email });
         if (existing) return res.status(409).json({ success: false, message: 'You have already applied to this job.' });
 
-        // Persist the resume to disk storage and keep the ref.
+        // Persist the resume (Azure Blob in prod, disk fallback) and keep the ref.
         const buffer = req.file.buffer;
         const { ref: resumeUrl } = await saveFile({
             buffer, category: 'resumes', originalname: req.file.originalname, contentType: req.file.mimetype,

@@ -26,7 +26,7 @@
  * SAFETY: default (no flags) = DRY RUN, prints before/after, writes nothing. Pass --apply to
  * write. Uses updateOne ($set), not .save().
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/fixArvindKumarEmployeeRole.js            # dry run
  *   node scripts/fixArvindKumarEmployeeRole.js --apply    # writes
  */

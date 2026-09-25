@@ -33,6 +33,23 @@ const PermissionAssignmentSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    // ABAC (Docs/PII_SECURITY_HARDENING_PLAN.md) — explicit admin-configured grant, separate
+    // from org scope above. Empty/unset = no department/cost-center restriction on PII masking
+    // (the pre-ABAC default — a role's maskedFields applies uniformly regardless of the target
+    // employee's department/cost-center, same as before this field existed). When non-empty,
+    // resolveMaskingContext/resolveMaskedFieldsForEmployee (utils/authUtils.js) force-mask the
+    // PII fields for any target employee OUTSIDE the granted set, even if the role's own
+    // maskedFields wouldn't otherwise hide them for that caller.
+    scopeDepartmentIDs: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Department'
+    }],
+    // Employee.costCenter is a free-text String field (not a ref to a separate model), so this
+    // grant is a plain string list, matched against the target employee's own costCenter value.
+    scopeCostCenters: [{
+        type: String,
+        trim: true
+    }],
     // Direct permission overrides (rare, but useful for one-off access)
     customPermissions: [{
         type: String,

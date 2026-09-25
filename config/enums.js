@@ -250,6 +250,25 @@ export const SENSITIVE_EMPLOYEE_FIELDS = [
     'salary',
 ]
 
+// ─── Employee employment type ─────────────────────────────────────────────
+/**
+ * Employee.employmentType — the CONTRACTUAL basis someone is engaged on.
+ *
+ * Deliberately NOT the same axis as any of these, which are frequently confused with it:
+ *   - Employee.status ............ Active/Inactive — whether they are here at all.
+ *   - Employee.probationStatus ... the Probation MODULE's own lifecycle, which has its
+ *                                  own model, dates and confirmation flow. The 'Probation'
+ *                                  value below predates that module and means only "hired
+ *                                  on a probationary contract"; it is NOT kept in sync with
+ *                                  Probation.model.js and must never be read as if it were.
+ *   - payrollApplicable .......... whether payroll runs for them (an Intern can be either).
+ *
+ * Drives policy scoping (Policy.applicableTo.employmentTypes), assignment rules
+ * (AssignmentRule.criteria.employmentType) and letter-trigger conditions.
+ */
+export const EMPLOYMENT_TYPES = ['Full-time', 'Part-time', 'Contract', 'Intern', 'Probation']
+export const DEFAULT_EMPLOYMENT_TYPE = 'Full-time'
+
 // ─── Employee separation / offboarding ────────────────────────────────────
 // Employee.separationStatus. 'Relieved' is what the LWD sweep writes
 // (services/separationScheduler.js); 'Settled' follows once F&F closes.
@@ -488,6 +507,10 @@ export const ALL_ENUMS = {
         defaultPunchMode: DEFAULT_PUNCH_MODE,
         workLocationModes: WORK_LOCATION_MODES,
         defaultWorkLocationMode: DEFAULT_WORK_LOCATION_MODE
+    },
+    employee: {
+        employmentTypes: EMPLOYMENT_TYPES,
+        defaultEmploymentType: DEFAULT_EMPLOYMENT_TYPE
     },
     separation: {
         statuses: SEPARATION_STATUSES,

@@ -13,8 +13,8 @@ import { tenantModel } from '../utils/modelRegistry.js';
  *
  * Images are stored as data-URIs, deliberately — the same decision made for payslips
  * (see Docs/PAYSLIP_TEMPLATE_ENGINE_PLAN.md change log 2026-07-16): a data-URI renders
- * reliably in the client-side html2canvas PDF, whereas a stored ref needs the backend
- * proxy and comes out blank. Reuses the BrandLogoUpload component's ≤200KB constraint.
+ * reliably in the client-side html2canvas PDF, whereas a private Azure blob needs CORS +
+ * auth and comes out blank. Reuses the BrandLogoUpload component's ≤200KB constraint.
  *
  * See Docs/LETTER_TEMPLATE_ENGINE_PLAN.md §4.2.
  */
@@ -112,6 +112,15 @@ const watermarkSchema = new mongoose.Schema({
     text:         { type: String, default: '' },
     imageDataUri: { type: String, default: '' },
     opacity:      { type: Number, default: 0.08, min: 0.01, max: 1 },
+    // The image IS the company's pre-printed stationery, not a mark stamped on the middle of
+    // the page: draw it edge-to-edge at full page size instead of centred at 60% width.
+    //
+    // A designed letterhead is frequently one full-bleed artwork — a top rule, the logo, a
+    // pale monogram down the page, a shaped footer band — where every element is positioned
+    // relative to the whole sheet. Splitting that into header/footer bands cannot reproduce
+    // it: the bands are inset by the page margins (no bleed), and the footer band travels
+    // with the content flow instead of sitting at the foot of every page.
+    fullPage:     { type: Boolean, default: false },
 }, { _id: false });
 
 const pageSchema = new mongoose.Schema({

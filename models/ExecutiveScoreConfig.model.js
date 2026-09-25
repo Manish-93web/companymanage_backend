@@ -8,9 +8,9 @@ import { tenantModel } from "../utils/modelRegistry.js";
  * labelled outcomes, because no such labels exist in this product. That is exactly why the
  * weights live in a config document rather than as constants: what counts as "favouritism"
  * is a judgement each organization is entitled to make differently, and the numbers below
- * are Digital BrandAI's opening position, not a truth.
+ * are DigitalBrandAI's opening position, not a truth.
  *
- * Resolution is exact-org → nearest ancestor → the Digital BrandAI defaults in this file, matching the
+ * Resolution is exact-org → nearest ancestor → the DigitalBrandAI defaults in this file, matching the
  * hierarchy-fallback convention the rest of the codebase uses (LeaveType, StatutoryConfig).
  * An org that never opens the settings screen therefore still gets working, documented
  * defaults — nothing is disabled for want of configuration.
@@ -66,6 +66,31 @@ const ExecutiveScoreConfigSchema = new mongoose.Schema({
         maxHoldCapDays: { type: Number, default: 21, min: 1 },
     },
 
+    // Conflict Probability (Tier D) — GRIEVANCE_MODULE_PLAN.md §7.2. How likely a manager is
+    // to be a genuine conflict point, built from grievance facts (GET
+    // /executive-insights/grievance-analytics) plus one borrowed leave-fairness signal.
+    conflict: {
+        againstPerTeamSizeWeight: { type: Number, default: 3, min: 0 },
+        distinctComplainantsWeight: { type: Number, default: 2, min: 0 },
+        repeatComplainantsWeight: { type: Number, default: 2, min: 0 },
+        escalationRateWeight: { type: Number, default: 1.5, min: 0 },
+        // Default 0, not the module plan's own suggested 1 — this factor rests on
+        // `approvalHistory`, which is only ~79% covered (see `minCoveragePctForScoring`'s own
+        // comment above). GRIEVANCE_MODULE_PLAN.md §10's G5 note is explicit: ship it weighted
+        // 0 and say so, rather than backfill first.
+        leaveRejectionGapWeight: { type: Number, default: 0, min: 0 },
+        againstPerTeamSizeCap: { type: Number, default: 0.5, min: 0.01 },
+        distinctComplainantsCap: { type: Number, default: 4, min: 1 },
+        repeatComplainantsCap: { type: Number, default: 2, min: 1 },
+        escalationRateCap: { type: Number, default: 0.5, min: 0.01 },
+        leaveRejectionGapCapPts: { type: Number, default: 40, min: 1 },
+        // Below this many grievances AGAINST them, a manager is unmeasured, not "low conflict".
+        minGrievancesForConflictScore: { type: Number, default: 3, min: 1 },
+        // Off by default (§4.3) — including confidential (often POSH) cases in a manager's
+        // conflict count can re-identify who complained, in a small team.
+        includeConfidentialGrievances: { type: Boolean, default: false },
+    },
+
     // Band boundaries on the 0–100 output. Scores below `moderateBand` read as Low.
     bands: {
         moderateBand: { type: Number, default: 34, min: 0, max: 100 },
@@ -74,7 +99,7 @@ const ExecutiveScoreConfigSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 /**
- * Digital BrandAI's opening position. Kept as a plain object (not just schema defaults) because it is
+ * DigitalBrandAI's opening position. Kept as a plain object (not just schema defaults) because it is
  * ALSO the fallback used when an org and all its ancestors have no config document at all —
  * in that case there is no document whose defaults could apply.
  */
@@ -84,6 +109,13 @@ export const DEFAULT_EXECUTIVE_SCORE_CONFIG = {
     minCoveragePctForScoring: 80,
     favouritism: { approvalGapWeight: 0.6, turnaroundGapWeight: 0.4, turnaroundGapCapDays: 10 },
     neglect: { delayedShareWeight: 0.5, avgHoldWeight: 0.3, maxHoldWeight: 0.2, avgHoldCapDays: 7, maxHoldCapDays: 21 },
+    conflict: {
+        againstPerTeamSizeWeight: 3, distinctComplainantsWeight: 2, repeatComplainantsWeight: 2,
+        escalationRateWeight: 1.5, leaveRejectionGapWeight: 0,
+        againstPerTeamSizeCap: 0.5, distinctComplainantsCap: 4, repeatComplainantsCap: 2,
+        escalationRateCap: 0.5, leaveRejectionGapCapPts: 40,
+        minGrievancesForConflictScore: 3, includeConfidentialGrievances: false,
+    },
     bands: { moderateBand: 34, highBand: 67 },
 };
 

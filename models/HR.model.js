@@ -92,17 +92,7 @@ const HumanResourcesSchema = new Schema({
     createdById: {
         type: mongoose.Schema.Types.ObjectId,
         refPath: "createdByType" // Will reference "Admin" or "HumanResources" model
-    },
-    // Mobile device this account is bound to. Set only after a successful OTP challenge
-    // (utils/deviceBinding.js) — self-service-verified rather than approved by another
-    // human, unlike Employee/Manager's device binding via GenerateRequest.
-    device: {
-        deviceId: { type: String },
-        model: { type: String },
-        name: { type: String },
-        osVersion: { type: String },
-        verifiedAt: { type: Date },
-    },
+    }
 }, {
     timestamps: true
 });

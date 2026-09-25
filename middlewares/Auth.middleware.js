@@ -19,6 +19,23 @@ const attachScope = async (req, userId, userModel) => {
     }
 };
 
+// Session revocation on exit (Docs/PII_SECURITY_HARDENING_PLAN.md, Workstream B) — shared by
+// EVERY entry point below that accepts an Employee token, not just VerifyEmployeeToken.
+// VerifyHRorAdminToken / VerifyEmployeeOrHRToken / VerifyAnyAuthenticatedUser / VerifyToken each
+// independently decode EMtoken and grant access on their own — a check added to only one of them
+// would leave the other four wide open, and VerifyHRorAdminToken alone gates ~340 routes. The JWT
+// alone can't know an employee was relieved after it was issued — tokens live up to 7 days.
+// tokenVersion is bumped once, in one place (the relieve cascade — utils/separationEffects.js),
+// so any token signed before that moment now carries a stale value and fails this check instead
+// of quietly working until it expires. `?? 0` on both sides: a lean query returns the field
+// literally undefined for any employee document that predates this field, which must compare
+// equal to the schema default (0) a non-lean read (e.g. at login) would have applied.
+const isEmployeeSessionValid = async (decoded) => {
+    const { Employee } = await import('../models/Employee.model.js')
+    const employee = await Employee.findById(decoded.EMid).select('status tokenVersion').lean()
+    return !!employee && employee.status === 'Active' && (employee.tokenVersion ?? 0) === (decoded.tokenVersion ?? 0)
+}
+
 export const VerifyEmployeeToken = async (req, res, next) => {
     // Check for token in Authorization header first, then cookies (for backward compatibility)
     const authHeader = req.headers.authorization
@@ -35,6 +52,12 @@ export const VerifyEmployeeToken = async (req, res, next) => {
             res.clearCookie("EMtoken")
             return res.status(403).json({ success: false, message: "unauthenticated employee", gologin: true })
         }
+
+        if (!(await isEmployeeSessionValid(decoded))) {
+            res.clearCookie("EMtoken")
+            return res.status(401).json({ success: false, message: "Session expired. Please log in again.", gologin: true })
+        }
+
         req.EMid = decoded.EMid
         req.EMrole = decoded.EMrole
         req.Role = decoded.EMrole || decoded.AdminRole || (decoded.HRrole ? `HR-${decoded.HRrole}` : null)
@@ -127,7 +150,7 @@ export const VerifyAdminToken = (req, res, next) => {
     }
 }
 
-export const VerifyEmployeeOrHRToken = (req, res, next) => {
+export const VerifyEmployeeOrHRToken = async (req, res, next) => {
     // ... existing implementation ...
     // Check for token in Authorization header first, then cookies (for backward compatibility)
     const authHeader = req.headers.authorization
@@ -187,6 +210,11 @@ export const VerifyEmployeeOrHRToken = (req, res, next) => {
                     return next();
                 }
                 if (decoded.EMid) {
+                    // A relieved employee's still-unexpired token must not pass here either —
+                    // see isEmployeeSessionValid's comment above. Falls through to the next
+                    // candidate token (harmless — no other cookie is normally set at the same
+                    // time) rather than failing the whole request immediately.
+                    if (!(await isEmployeeSessionValid(decoded))) continue;
                     req.EMid = decoded.EMid;
                     req.EMrole = decoded.EMrole;
                     req.Role = decoded.EMrole;
@@ -246,6 +274,12 @@ export const VerifyHRorAdminToken = async (req, res, next) => {
             await attachScope(req, decoded.HRid, 'HumanResources')
             return next()
         } else if (decoded.EMid) {
+            // See isEmployeeSessionValid's comment above VerifyEmployeeToken — this function
+            // has no fallback token to try, so an invalid session fails the request directly.
+            if (!(await isEmployeeSessionValid(decoded))) {
+                res.clearCookie("EMtoken")
+                return res.status(401).json({ success: false, message: "Session expired. Please log in again.", gologin: true })
+            }
             req.EMid = decoded.EMid
             req.userId = decoded.EMid
             req.userType = "Employee"
@@ -269,7 +303,7 @@ export const VerifyHRorAdminToken = async (req, res, next) => {
 }
 
 // Verify Employee, HR, or Admin Token - allows any authenticated user
-export const VerifyAnyAuthenticatedUser = (req, res, next) => {
+export const VerifyAnyAuthenticatedUser = async (req, res, next) => {
     const authHeader = req.headers.authorization
     let token = null
 
@@ -305,6 +339,10 @@ export const VerifyAnyAuthenticatedUser = (req, res, next) => {
                 req.Role = `HR-${decoded.HRrole}`
                 return next()
             } else if (decoded.EMid) {
+                // See isEmployeeSessionValid's comment above VerifyEmployeeToken.
+                if (!(await isEmployeeSessionValid(decoded))) {
+                    return res.status(401).json({ success: false, message: "Session expired. Please log in again.", gologin: true })
+                }
                 req.EMid = decoded.EMid
                 req.userId = decoded.EMid
                 req.userType = "Employee"
@@ -344,7 +382,11 @@ export const VerifyAnyAuthenticatedUser = (req, res, next) => {
             if (employeeToken) {
                 try {
                     const decoded = jwt.verify(employeeToken, process.env.JWT_SECRET)
-                    if (decoded.EMid) {
+                    // See isEmployeeSessionValid's comment above VerifyEmployeeToken — this is
+                    // the last candidate in the chain, so an invalid session falls through to
+                    // the function's final 403 exactly like a token that failed to decode at
+                    // all would (no `return`, just don't enter the `if`).
+                    if (decoded.EMid && await isEmployeeSessionValid(decoded)) {
                         req.EMid = decoded.EMid
                         req.userId = decoded.EMid
                         req.userType = "Employee"
@@ -418,6 +460,11 @@ export const VerifyToken = async (req, res, next) => {
                 req.Role = `HR-${decoded.HRrole || 'HR'}`
                 return next()
             } else if (decoded.EMid) {
+                // See isEmployeeSessionValid's comment above VerifyEmployeeToken — payslip
+                // downloads are exactly the kind of access exit must actually cut off.
+                if (!(await isEmployeeSessionValid(decoded))) {
+                    return res.status(401).json({ success: false, message: "Session expired. Please log in again.", gologin: true })
+                }
                 req.user = {
                     _id: decoded.EMid,
                     role: "Employee"
@@ -469,7 +516,10 @@ export const VerifyToken = async (req, res, next) => {
             if (employeeToken) {
                 try {
                     const decoded = jwt.verify(employeeToken, process.env.JWT_SECRET)
-                    if (decoded.EMid) {
+                    // See isEmployeeSessionValid's comment above VerifyEmployeeToken — last
+                    // candidate in the chain, so an invalid session falls through to the
+                    // function's final 403 exactly like a token that failed to decode would.
+                    if (decoded.EMid && await isEmployeeSessionValid(decoded)) {
                         req.user = {
                             _id: decoded.EMid,
                             role: "Employee"

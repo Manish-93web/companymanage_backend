@@ -144,6 +144,13 @@ const AttendanceSchema = new Schema({
         markedAt: { type: Date, default: null },
         linkedLeaveID: { type: mongoose.Schema.Types.ObjectId, ref: 'Leave', default: null },
         linkedWFHODRequestID: { type: mongoose.Schema.Types.ObjectId, ref: 'WFHODRequest', default: null },
+        linkedCompOffRequestID: { type: mongoose.Schema.Types.ObjectId, ref: 'CompOffRequest', default: null },
+        // True when linkedCompOffRequestID was CREATED by this override itself (no employee
+        // ever submitted it) — on Clear, this gets deleted rather than reopened as Pending.
+        compOffRequestAutoCreated: { type: Boolean, default: false },
+        // Direct employee.compOffBalance delta applied by this override (e.g. -1 for a
+        // "Comp-Off Leave" override with no backing request/leave record) — reversed on Clear.
+        compOffAdjustment: { type: Number, default: null },
         halfDayPart: { type: String, enum: ['First Half', 'Second Half', null], default: null }
     }
 }, { timestamps: true });
@@ -154,5 +161,14 @@ AttendanceSchema.index({ employee: 1, date: 1 }, { unique: true });
 AttendanceSchema.index({ organizationID: 1, date: 1 });
 // Sparse index for visit report queries (only indexes docs where field exists)
 AttendanceSchema.index({ 'logs.clientLocationID': 1 }, { sparse: true });
+// PARTIAL index for the Approval Inbox's attendance queue (UnifiedApprovals.controller.js's
+// 'AttendanceApproval' module) and the Attendance Approvals page. The field defaults to
+// 'Approved' on every document, so a plain index would cover the whole collection; restricting
+// it to 'Pending' keeps it tiny — only orgs running WorkingHours.attendanceApprovalEnabled
+// ever produce those rows — while still serving the only query that reads it.
+AttendanceSchema.index(
+    { 'approvalDetails.status': 1 },
+    { partialFilterExpression: { 'approvalDetails.status': 'Pending' } }
+);
 
 export const Attendance = tenantModel("Attendance", AttendanceSchema)

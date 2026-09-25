@@ -1,5 +1,5 @@
 import express from 'express';
-import { HandleCreateReimbursement, HandleUpdateReimbursement, HandleSubmitReimbursement, HandleGetMyReimbursements, HandleDeleteReimbursement, HandleManagerApproveReject, HandleGetTeamReimbursements, HandleHRApproveReject, HandleGetAllReimbursements, HandleCreateReimbursementForEmployee } from '../controllers/Reimbursement.controller.js';
+import { HandleCreateReimbursement, HandleUpdateReimbursement, HandleSubmitReimbursement, HandleGetMyReimbursements, HandleDeleteReimbursement, HandleManagerApproveReject, HandleGetTeamReimbursements, HandleHRApproveReject, HandleGetAllReimbursements, HandleCreateReimbursementForEmployee, HandleBulkCreateReimbursements, HandleBulkApproveReject } from '../controllers/Reimbursement.controller.js';
 import { VerifyAnyAuthenticatedUser, VerifyHRorAdminToken, RoleAuthorization } from '../middlewares/Auth.middleware.js';
 import { authorize, authorizeOrRole } from '../middlewares/authorizePermission.js';
 
@@ -19,6 +19,13 @@ router.get("/team", VerifyAnyAuthenticatedUser, RoleAuthorization("Manager", "HR
 // Manager/HR/Admin — create reimbursement on behalf of an employee (skips creator's approval tier)
 // Manager keeps access by role; REIMBURSEMENT_APPROVE holders (incl. elevated employees) added.
 router.post("/create-for-employee", VerifyHRorAdminToken, authorizeOrRole("REIMBURSEMENT_APPROVE", "Manager", "HR-Manager", "HR-HR", "HR-Admin", "Admin"), HandleCreateReimbursementForEmployee);
+
+// Bulk twin of create-for-employee (Excel-import bridge) — same auth stack, same caller-role branching.
+router.post("/bulk", VerifyHRorAdminToken, authorizeOrRole("REIMBURSEMENT_APPROVE", "Manager", "HR-Manager", "HR-HR", "HR-Admin", "Admin"), HandleBulkCreateReimbursements);
+
+// Bulk twin of manager-action/hr-action ABOVE — ONE route for every caller type (scope is
+// resolved from the token inside the handler), not a separate endpoint per role.
+router.patch("/bulk-action", VerifyHRorAdminToken, authorizeOrRole("REIMBURSEMENT_APPROVE", "Manager", "HR-Manager", "HR-HR", "HR-Admin", "Admin"), HandleBulkApproveReject);
 
 // HR/Admin routes — RBAC-gated on REIMBURSEMENT_APPROVE so a permitted Employee (e.g. Accounts
 // Executive) can approve/list; Admin/HR keep access via authorize() legacy fallback.

@@ -1,6 +1,6 @@
 module.exports = {
   apps : [{
-    name   : "saint-hrms-backend",
+    name   : "digitalbrandai-hrms-backend",
     script : "./index.js",
     instances : "max",
     exec_mode : "cluster",

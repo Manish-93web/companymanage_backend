@@ -19,7 +19,7 @@
  * dialog labels a component's input "%" or "₹" — populate it in two of the three places and
  * the third one mislabels rupees as a percentage, which is how a wrong number gets typed in.
  */
-export const SALARY_LINE_DISPLAY_FIELDS = 'name type calcType baseType category'
+export const SALARY_LINE_DISPLAY_FIELDS = 'name type calcType baseType category isActive'
 
 /**
  * Which line on a salary record is the Basic component.
@@ -42,7 +42,8 @@ const normalizeName = (name) => (name || "").trim().replace(/\s+/g, " ").toLower
  * @param {Array} leanSalaries  Salary docs over the base (org + search) filter, selected as
  *                              `status basicpay bonuses netpay totalSalary ctcMonthly
  *                              ctcAnnual currency salarySets` with `salarySets.set` populated
- *                              to `{ name, type }`, lean.
+ *                              to SALARY_LINE_DISPLAY_FIELDS (isBasicLine reads `.category`
+ *                              off it), lean.
  * @param {string} statusFilter Active status tab ("" / "all" => no status filter).
  * @returns {{ counts, totals, components }}
  */

@@ -113,10 +113,10 @@ export const HandleSubmitLocationPing = async (req, res) => {
 };
 
 // GET /location-tracking/live?historicalDate=YYYY-MM-DD&startDate=&endDate=
-// HR/Manager — latest ping per active field employee.
+// HR/Manager — latest ping per active field employee, per day.
 //   - no params           → today (live mode)
 //   - historicalDate      → last ping per employee on that single date
-//   - startDate+endDate   → last ping per employee within that range
+//   - startDate+endDate   → last ping per employee for EACH day in range (one row per employee per day)
 export const HandleGetLivePositions = async (req, res) => {
     try {
         const orgAuthQuery = await getOrgAuthQuery(req);
@@ -146,7 +146,9 @@ export const HandleGetLivePositions = async (req, res) => {
             sessionDateFilter = toDateOnly(new Date());
         }
 
-        // Get the latest ping per employee within the filter
+        // Get the latest ping per employee PER DAY within the filter, so a multi-day
+        // range returns one row per employee per day instead of collapsing the whole
+        // range down to a single latest ping.
         const latestPings = await LocationTracking.aggregate([
             {
                 $match: {
@@ -157,7 +159,7 @@ export const HandleGetLivePositions = async (req, res) => {
             { $sort: { timestamp: -1 } },
             {
                 $group: {
-                    _id: "$employeeID",
+                    _id: { employeeID: "$employeeID", sessionDate: "$sessionDate" },
                     lat: { $first: "$lat" },
                     lng: { $first: "$lng" },
                     accuracy: { $first: "$accuracy" },
@@ -167,7 +169,10 @@ export const HandleGetLivePositions = async (req, res) => {
                     firstTimestamp: { $min: "$timestamp" },
                     pingCount: { $sum: 1 }
                 }
-            }
+            },
+            // Ascending so the map marker layer (which keys one marker per employeeID and
+            // overwrites its position on each row) ends up on each employee's latest day.
+            { $sort: { "_id.sessionDate": 1, timestamp: 1 } }
         ]);
 
         // Resolve zone names for pings that have a clientLocationID
@@ -181,7 +186,9 @@ export const HandleGetLivePositions = async (req, res) => {
         const empMap = new Map(fieldEmployees.map(e => [e._id.toString(), e]));
         const result = latestPings.map(ping => ({
             ...ping,
-            employee: empMap.get(ping._id.toString()) || null,
+            employeeID: ping._id.employeeID,
+            sessionDate: ping._id.sessionDate,
+            employee: empMap.get(ping._id.employeeID.toString()) || null,
             clientLocationName: ping.clientLocationID ? (zoneMap.get(ping.clientLocationID.toString()) || null) : null,
         }));
 

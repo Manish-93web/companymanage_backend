@@ -203,6 +203,26 @@ export const LETTER_TRIGGER_CATALOG = [
         supplies: ['effective_date', 'last_working_day'],
         sites: ['controllers/FullFinalSettlement.controller.js — settle'],
     },
+
+    // ── Grievance (GRIEVANCE_MODULE_PLAN.md §8 "Letter engine") ─────────────────
+    {
+        event: 'grievance.raised',
+        label: 'A grievance is raised',
+        description: 'An employee\'s grievance is submitted — the acknowledgement letter confirming it was received.',
+        origin: 'lifecycle',
+        subjectType: 'employee',
+        supplies: ['effective_date', 'grievance_no', 'category_label'],
+        sites: ['controllers/Grievance.controller.js — HandleRaiseGrievance'],
+    },
+    {
+        event: 'grievance.resolved',
+        label: 'A grievance is resolved',
+        description: 'A grievance is marked resolved — the closure letter confirming the outcome.',
+        origin: 'lifecycle',
+        subjectType: 'employee',
+        supplies: ['effective_date', 'grievance_no', 'category_label', 'resolution_note'],
+        sites: ['controllers/Grievance.controller.js — HandleUpdateGrievanceStatus'],
+    },
 ];
 
 /**

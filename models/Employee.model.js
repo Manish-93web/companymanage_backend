@@ -6,7 +6,9 @@ import {
     EXIT_REASON_CATEGORIES,
     REHIRE_ELIGIBILITY,
     PUNCH_MODE_OVERRIDE_VALUES,
-    WORK_LOCATION_MODE_OVERRIDE_VALUES
+    WORK_LOCATION_MODE_OVERRIDE_VALUES,
+    EMPLOYMENT_TYPES,
+    DEFAULT_EMPLOYMENT_TYPE
 } from "../config/enums.js";
 
 
@@ -240,10 +242,10 @@ const EmployeeSchema = new Schema({
     //  experience letters, vaccination certificate, etc.) live in the separate
     //  EmployeeDocument collection — NOT here. These are the structured fields.
     // ─────────────────────────────────────────────────────────────────────────
-    // Profile picture — stored ref ("/uploads/..."), category "profile-photos"
-    // (public-signed via utils/mediaUrl.js, same pattern as selfies/org logos).
-    // Client may send an inline base64 data-URI; storeImageIfInline() (called
-    // from the update controllers) converts it to a stored ref on write.
+    // Profile picture — stored ref (azure:<key> or legacy /uploads/...), category
+    // "profile-photos" (public-signed via utils/mediaUrl.js, same pattern as selfies/
+    // org logos). Client may send an inline base64 data-URI; storeImageIfInline()
+    // (called from the update controllers) converts it to a blob ref on write.
     profilePhoto: { type: String, default: "" },
     // Basic / personal
     salutation: { type: String, default: "" },          // Mr / Ms / Mrs / Dr / Prof
@@ -313,6 +315,11 @@ const EmployeeSchema = new Schema({
         dateOfBirth: { type: Date, default: null },
         gender: { type: String, default: "" },
         aadhaarNumber: { type: String, default: "" },
+        // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+        // Workstream A step 7) — same pattern as the top-level *Enc fields below: aadhaarNumber
+        // stays the live source of truth, this ciphertext sibling is dual-written alongside it
+        // and not yet read anywhere.
+        aadhaarNumberEnc: { type: String, default: "" },
         isNominee: { type: Boolean, default: false },
         nominationPercentage: { type: Number, default: 0, min: 0, max: 100 },
         isDependent: { type: Boolean, default: true }
@@ -334,6 +341,15 @@ const EmployeeSchema = new Schema({
         required: false,
         default: ""
     },
+    // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+    // Workstream A). `bankAccountNumber` above is the CURRENT source of truth, untouched —
+    // this ciphertext sibling is dual-written at the same choke points and not yet read
+    // anywhere. Format: "iv:authTag:ciphertext" (all hex) — see utils/piiCrypto.js.
+    bankAccountNumberEnc: {
+        type: String,
+        required: false,
+        default: ""
+    },
     bankName: {
         type: String,
         required: false,
@@ -344,12 +360,24 @@ const EmployeeSchema = new Schema({
         required: false,
         default: ""
     },
+    // See bankAccountNumberEnc's comment above — same staged-migration pattern.
+    ifscCodeEnc: {
+        type: String,
+        required: false,
+        default: ""
+    },
     bankBranch: {
         type: String,
         required: false,
         default: ""
     },
     panNumber: {
+        type: String,
+        required: false,
+        default: ""
+    },
+    // See bankAccountNumberEnc's comment above — same staged-migration pattern.
+    panNumberEnc: {
         type: String,
         required: false,
         default: ""
@@ -430,6 +458,14 @@ const EmployeeSchema = new Schema({
         required: false,
         default: ""
     },
+    // See bankAccountNumberEnc's comment above — same staged-migration pattern. No blind-index
+    // hash field yet: the plaintext aadharNumber index below stays the uniqueness source of
+    // truth until this field is actually cut over to being read from.
+    aadharNumberEnc: {
+        type: String,
+        required: false,
+        default: ""
+    },
     leaveBalance: [{
         leaveType: {
             type: mongoose.Schema.Types.ObjectId,
@@ -478,6 +514,15 @@ const EmployeeSchema = new Schema({
         type: String,
         enum: ["Active", "Inactive", "Suspend", "Block"],
         default: "Active"
+    },
+    // Bumped whenever every previously-issued session for this employee must stop working
+    // immediately — right now only on exit (utils/separationEffects.js). Signed into the JWT
+    // at login; VerifyEmployeeToken rejects any token whose value doesn't match the current
+    // one, so a relieved employee's already-issued token (up to 7 days old) stops working the
+    // moment they're relieved instead of drifting on until it naturally expires.
+    tokenVersion: {
+        type: Number,
+        default: 0
     },
     _transferInProgress: {
         type: Boolean,
@@ -789,11 +834,14 @@ const EmployeeSchema = new Schema({
         type: Boolean,
         default: false
     },
-    // Employment type — used for policy scoping
+    // Employment type — the contractual basis someone is engaged on (Intern/Contract/…).
+    // Values + the "not the same thing as status/probationStatus/payrollApplicable" warning
+    // live in config/enums.js; consumed by policy scoping, assignment rules, letter triggers
+    // and as a Report Builder dimension (Employee Facts).
     employmentType: {
         type: String,
-        enum: ['Full-time', 'Part-time', 'Contract', 'Intern', 'Probation'],
-        default: 'Full-time'
+        enum: EMPLOYMENT_TYPES,
+        default: DEFAULT_EMPLOYMENT_TYPE
     },
     // Manager-submitted probation review input (pre-HR/Admin confirmation).
     // This is the LATEST review only — it is overwritten on every submission.
@@ -880,6 +928,18 @@ const stripSensitiveEmployee = (doc, ret) => {
     delete ret.resetpasswordexpires
     delete ret.verificationtoken
     delete ret.verificationtokenexpires
+    // PII_SECURITY_HARDENING_PLAN.md Workstream A — these ciphertext mirrors have no
+    // legitimate reason to ever reach a client response; only server-side code (payslip/
+    // Form16/bank-export generators, later) should call decryptPii() on them directly off
+    // the DB document, never off a res.json()'d payload. Defense-in-depth: strips them even
+    // if some future .select() accidentally includes one.
+    delete ret.panNumberEnc
+    delete ret.aadharNumberEnc
+    delete ret.bankAccountNumberEnc
+    delete ret.ifscCodeEnc
+    // dependents[].aadhaarNumberEnc — nested array elements need their own strip loop, the
+    // top-level deletes above only reach ret's own keys.
+    ret.dependents?.forEach(d => delete d.aadhaarNumberEnc)
     return ret
 }
 EmployeeSchema.set('toJSON', { transform: stripSensitiveEmployee })

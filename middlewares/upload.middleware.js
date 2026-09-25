@@ -27,7 +27,7 @@ export const upload = multer({
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  All document/image uploads below use memoryStorage — the controller persists
-//  the buffer via utils/fileStore.js (local disk storage).
+//  the buffer via utils/fileStore.js (Azure Blob in prod, local disk fallback).
 //  Each multer instance keeps its own MIME/extension filter and size limit.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -139,7 +139,7 @@ export const letterPdfUpload = multer({
     // 15 MB. Kept as-is rather than raised: with the server-side vector renderer
     // (services/LetterPdf.service.js) a letter is ~30 KB, so anything approaching this cap
     // is a browser-rasterized upload from an old client, and raising the ceiling would just
-    // put 40 MB images of legal documents into storage.
+    // put 40 MB images of legal documents into blob storage.
     //
     // ⚠️ Exceeding it used to surface as a bare **500**: multer's LIMIT_FILE_SIZE error
     // carries no `status`, so index.js's `err.status || 500` fell through, and in dev the
@@ -149,7 +149,7 @@ export const letterPdfUpload = multer({
 });
 
 // ── Profile photo upload ────────────────────────────────────────────────────
-// Images only (JPG/PNG/WEBP/GIF), 5 MB cap. Persisted to storage category
+// Images only (JPG/PNG/WEBP/GIF), 5 MB cap. Persisted to blob category
 // "profile-photos" by the controller via utils/fileStore.saveFile.
 const imageFilter = (req, file, cb) => {
     const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];

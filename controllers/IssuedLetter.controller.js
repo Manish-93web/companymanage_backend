@@ -33,8 +33,9 @@ import { EmployeeDocument, EMPLOYEE_DOCUMENT_TYPES } from '../models/EmployeeDoc
 import { saveFile } from '../utils/fileStore.js';
 import { generateDocument, previewDocument } from '../services/DocumentGenerator.service.js';
 import { allocateReferenceNumber } from '../services/LetterNumber.service.js';
-import { breakupFromComponents } from '../services/CtcBreakup.service.js';
+import { breakupFromComponents, applyHikeToComponents } from '../services/CtcBreakup.service.js';
 import { notifyLetterIssued, notifyApproverAssigned } from '../services/LetterDelivery.service.js';
+import { subjectVisibleFilter, isVisibleToSubject, isHeldFromSubject } from '../utils/letterVisibility.js';
 import { validatePromptValues } from '../utils/letterPrompts.js';
 import { resolveLetterScopeOrgIds, buildLetterScopeFilter, buildLetterTypeScopeFilter, mergeByScopePrecedence, pickDesignForType } from '../utils/letterScope.js';
 import { guardOrgScope, isOrgInScope } from '../utils/orgScopeGuard.js';
@@ -436,9 +437,9 @@ export const issueOneLetter = async ({
     // action, instead of a letter that only becomes a PDF when somebody later remembers to
     // open the Pending tray.
     //
-    // OFF for BULK, deliberately. Rendering is cheap (~30 ms) but the file write is disk
-    // I/O, and 25 of them would add up in a request whose whole design is to stay short
-    // (see BULK_MAX_SUBJECTS). Bulk keeps the plan §6 property — every
+    // OFF for BULK, deliberately. Rendering is cheap (~30 ms) but the blob write is a
+    // network round trip, and 25 of them would add seconds to a request whose whole design
+    // is to stay short (see BULK_MAX_SUBJECTS). Bulk keeps the plan §6 property — every
     // letter fully issued with nothing in the path — and the batch is materialized
     // afterwards in ONE call to /materialize-pending.
     autoMaterialize = true,
@@ -629,6 +630,13 @@ export const issueOneLetter = async ({
         triggerEvent, triggerSourceID,
     });
 
+    // The direct-issue path (no approval required — the default policy) used to write NO
+    // audit entry at all: only the pending-approval branch above logged. Runs inside a bulk
+    // loop too (issueOneLetter is called once per subject there), so this also gives each
+    // bulk-issued letter its own row alongside the batch's existing summary log.
+    logAction(req, 'CREATE', 'IssuedLetter', issued._id, 'IssuedLetter', null, issued.toObject(),
+        `Letter issued: ${letterType.label} → ${issued.subject?.snapshotName} (${issued.referenceNumber || 'unnumbered'})`);
+
     // The ATS keeps its own view of the offer. Writing back is what makes the letter
     // visible on the candidate's offer page instead of only in HR's letter history.
     // Non-fatal: the letter IS issued and numbered at this point, so failing the request
@@ -700,6 +708,107 @@ export const HandleIssueLetter = async (req, res) => {
  * The org is taken from the SUBJECT when one is supplied, for the same reason issuance does:
  * the letter belongs to the employee's employer, and PF/ESI/PT/TDS differ per org.
  */
+/**
+ * GET /letter/employee-salary-structure?employeeID= — what this employee is paid TODAY,
+ * shaped exactly like the amounts the issue form collects.
+ *
+ * An increment letter asks for two structures, and one of them is not a question: the
+ * PREVIOUS package is a fact the system already holds. Making someone retype it per
+ * employee is both wasted work and a way to state a previous salary that never existed —
+ * and the whole letter is a comparison against that number.
+ *
+ * Same authority as issuing: whoever may put this structure ON a letter may read it.
+ */
+// Shared by the single and batch salary-structure lookups below, so "what counts as this
+// employee's current structure" is answered in exactly one place.
+const currentComponentsFromSalary = (salaryDoc) => (salaryDoc?.salarySets || [])
+    .filter(s => s?.set && Number(s.amount) > 0)
+    .map(s => ({ salarySetId: String(s.set), monthly: Number(s.amount) }));
+
+export const HandleEmployeeSalaryStructure = async (req, res) => {
+    try {
+        const { employeeID } = req.query;
+        if (!employeeID || !mongoose.Types.ObjectId.isValid(employeeID)) {
+            return bad(res, 'A valid employeeID is required');
+        }
+        const emp = await Employee.findById(employeeID).select('organizationID').lean();
+        if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+        if (!(await guardOrgScope(req, res, emp.organizationID))) return;
+
+        const { Salary } = await import('../models/Salary.model.js');
+        const current = await Salary.findOne({ employee: employeeID })
+            .sort({ year: -1, month: -1 })
+            .select('salarySets year month')
+            .lean();
+
+        const components = currentComponentsFromSalary(current);
+
+        return res.status(200).json({
+            success: true,
+            message: components.length ? 'Current salary structure' : 'No salary structure on record for this employee',
+            data: { components, asOf: current ? { year: current.year, month: current.month } : null },
+            type: 'EmployeeSalaryStructure',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
+    }
+};
+
+/**
+ * The SAME lookup as above, for many employees in one request — built for the Bulk Issue
+ * hike grid, which otherwise fires one request per selected employee (53 on a real
+ * BiggPocket round). A missing/out-of-scope employee is reported IN ITS OWN ROW rather
+ * than failing the request — this is a read, and one bad id must not block pricing the
+ * other 52 (same "report per row, never fail the whole batch" rule as Release/Bulk Issue).
+ */
+export const HandleBatchEmployeeSalaryStructure = async (req, res) => {
+    try {
+        const raw = req.query.employeeIDs;
+        const ids = [...new Set(
+            (Array.isArray(raw) ? raw : String(raw || '').split(','))
+                .map(s => String(s).trim())
+                .filter(id => mongoose.Types.ObjectId.isValid(id)),
+        )];
+        if (!ids.length) return bad(res, 'At least one valid employeeID is required');
+        if (ids.length > BULK_MAX_SUBJECTS) {
+            return bad(res, `A single request is limited to ${BULK_MAX_SUBJECTS} employees — send larger runs in chunks.`);
+        }
+
+        const employees = await Employee.find({ _id: { $in: ids } }).select('organizationID').lean();
+        const byId = new Map(employees.map(e => [String(e._id), e]));
+
+        const { Salary } = await import('../models/Salary.model.js');
+        const result = {};
+        for (const id of ids) {
+            const emp = byId.get(id);
+            if (!emp) { result[id] = { error: 'Employee not found' }; continue; }
+            // `isOrgInScope`, not `guardOrgScope` — the res-writing wrapper would end the
+            // whole batch on the first out-of-scope employee instead of reporting that one.
+            if (!(await isOrgInScope(req, emp.organizationID))) {
+                result[id] = { error: 'Outside your organisation scope' };
+                continue;
+            }
+            const current = await Salary.findOne({ employee: id })
+                .sort({ year: -1, month: -1 })
+                .select('salarySets year month')
+                .lean();
+            result[id] = {
+                components: currentComponentsFromSalary(current),
+                asOf: current ? { year: current.year, month: current.month } : null,
+            };
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Current salary structures',
+            data: result,
+            type: 'EmployeeSalaryStructureBatch',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
+    }
+};
+
 export const HandleCtcPreview = async (req, res) => {
     try {
         const { components = [], employeeID = null, organizationID = null } = req.body;
@@ -724,6 +833,112 @@ export const HandleCtcPreview = async (req, res) => {
             message: result.ok ? 'Break-up computed' : result.reason,
             data: result,
             type: 'LetterCtcPreview',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+};
+
+/**
+ * Apply a hike (%, ₹, on gross or on CTC) to a structure someone is typing into a
+ * salaryComponents field — read-only, nothing is issued or numbered. See
+ * `applyHikeToComponents` (CtcBreakup.service.js) for why the base and the rounding
+ * remainder are both real decisions and Docs/LETTERS_HOW_IT_WORKS.md §3c for why.
+ *
+ * Org resolution mirrors HandleCtcPreview exactly on purpose — same "employee, or an
+ * explicit org for someone with no salary master yet" shape, same scope guard.
+ */
+export const HandleApplyHike = async (req, res) => {
+    try {
+        const {
+            currentComponents = [], value, unit = '%', base = 'gross',
+            distribution = 'proportional', balancingComponentId = null,
+            // Earnings to hold fixed regardless of distribution — e.g. statutory-capped
+            // allowances (Children Education/Hostel Allowance) that must not move just
+            // because the rest of the package did. See applyHikeToComponents.
+            excludeComponentIds = [],
+            employeeID = null, organizationID = null,
+        } = req.body;
+
+        let orgID = organizationID;
+        if (employeeID && mongoose.Types.ObjectId.isValid(employeeID)) {
+            const emp = await Employee.findById(employeeID).select('organizationID').lean();
+            if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+            orgID = emp.organizationID;
+        }
+        if (!orgID || !mongoose.Types.ObjectId.isValid(orgID)) {
+            return bad(res, 'Choose an employee or an organisation first — statutory deductions differ per company.');
+        }
+        if (!(await guardOrgScope(req, res, orgID))) return;
+
+        const result = await applyHikeToComponents({
+            organizationID: orgID, currentComponents, value, unit, base, distribution, balancingComponentId,
+            excludeComponentIds,
+        });
+
+        // Same "200 with ok:false" convention as HandleCtcPreview — a hike that cannot be
+        // priced yet (nothing typed, no components loaded) is the normal mid-edit state.
+        return res.status(200).json({
+            success: true,
+            message: result.ok ? 'Hike applied' : result.reason,
+            data: result,
+            type: 'LetterApplyHike',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+};
+
+/**
+ * Which design WILL actually be used if this letter type is issued for this employee/org
+ * right now — i.e. `resolveDesign`, the exact function `HandleIssueLetter`/
+ * `HandleBulkIssueLetters` call, exposed read-only for a caller that needs to preview it.
+ *
+ * Built because the Issue screen used to fetch `GET /template/all?letterTypeID=...` and
+ * take the first result — which answers "a design bound to this exact letterTypeID",
+ * NOT "the design issuance will pick". The two differ the moment a child org clones its
+ * own letter type from the group's: `resolveDesign` matches by the type's KEY across every
+ * type in scope sharing it (own clone + the ancestor it was cloned from) and ranks by
+ * precedence; a flat list-and-take-first does neither, so the day a child customises its
+ * own design, Preview and Issue could show two different letters. See
+ * Docs/LETTERS_HOW_IT_WORKS.md §3c gap 5.
+ */
+export const HandleResolveDesign = async (req, res) => {
+    try {
+        const { letterTypeID, employeeID = null, organizationID = null } = req.query;
+        if (!letterTypeID || !mongoose.Types.ObjectId.isValid(letterTypeID)) {
+            return bad(res, 'A valid letterTypeID is required');
+        }
+
+        let orgID = organizationID;
+        if (employeeID && mongoose.Types.ObjectId.isValid(employeeID)) {
+            const emp = await Employee.findById(employeeID).select('organizationID').lean();
+            if (!emp) return res.status(404).json({ success: false, message: 'Employee not found' });
+            orgID = emp.organizationID;
+        }
+        if (!orgID || !mongoose.Types.ObjectId.isValid(orgID)) {
+            return bad(res, 'Choose an employee or an organisation first.');
+        }
+        if (!(await guardOrgScope(req, res, orgID))) return;
+
+        const letterType = await resolveScopedLetterType(orgID, letterTypeID);
+        if (!letterType) {
+            return res.status(404).json({ success: false, message: 'Letter type not found, or not available to this organisation' });
+        }
+
+        const design = await resolveDesign(orgID, letterType, null);
+        if (!design) {
+            return res.status(404).json({
+                success: false,
+                message: `No published design exists for "${letterType.label}". Create and publish one under Letter Types first.`,
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: 'Design resolved',
+            data: { templateID: design._id, blocks: design.blocks, bodyHtml: design.bodyHtml, name: design.name },
+            type: 'LetterResolveDesign',
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
@@ -854,7 +1069,7 @@ export const HandleBulkIssueLetters = async (req, res) => {
                 const r = await issueOneLetter({
                     req, letterTypeID, templateID, brandProfileID,
                     ...subject, promptValues: merged, batchID, preResolved,
-                    // See the flag's own comment: 25 file writes would add up in a
+                    // See the flag's own comment: 25 blob writes would add seconds to a
                     // request whose entire design is to stay short. The batch is
                     // materialized in one follow-up call to /materialize-pending.
                     autoMaterialize: false,
@@ -950,6 +1165,13 @@ const issueNow = async ({
         existing.renderedHtml = finalHtml;
         existing.status = 'issued';
         existing.issuedAt = new Date();
+        // A re-issue is a fresh giving of the document, so the hold is re-applied from the
+        // policy as it stands now — otherwise a letter re-issued after the policy was turned
+        // on would go straight to the employee unsigned.
+        existing.release = {
+            heldFromSubject: letterType.policy?.holdForRelease === true,
+            releasedAt: null, releasedBy: null, releasedByName: '',
+        };
         if (generatedDocumentID) existing.sourceReferenceID = String(generatedDocumentID);
         await existing.save();
         await announce(existing, letterType);
@@ -975,6 +1197,10 @@ const issueNow = async ({
         triggerSourceID,
         approval: { required: false },
         acknowledgement: { required: letterType.policy?.requiresAcknowledgement === true },
+        // Snapshotted, never re-read: editing the policy later must not retroactively hide
+        // letters already given out, nor publish a stack of unsigned ones. See
+        // IssuedLetter.model.js `releaseSchema`.
+        release: { heldFromSubject: letterType.policy?.holdForRelease === true },
         issuedBy: req.HRid || req.AdminId || null,
         issuedByRole: req.Role || '',
         sourceReferenceID: generatedDocumentID ? String(generatedDocumentID) : null,
@@ -1111,6 +1337,65 @@ export const HandleRejectLetter = async (req, res) => {
     }
 };
 
+// ─── DELETE /api/v1/letter/:letterID ──────────────────────────────────────────
+
+/**
+ * A letter with NO reference number (draft / pending_approval / approved / cancelled /
+ * failed) was never numbered and never shown to its subject, so removing the row outright
+ * is safe. A letter that WAS numbered (issued / materialized / acknowledged) is instead
+ * marked 'revoked': deleting it would leave a gap in the reference series and could
+ * silently remove a document the subject already downloaded, which is exactly what
+ * releaseSchema's comment (IssuedLetter.model.js) calls out as the reason revoke is a
+ * different, visible act from delete.
+ */
+export const HandleDeleteIssuedLetter = async (req, res) => {
+    try {
+        const letter = await IssuedLetter.findById(req.params.letterID);
+        if (!letter) return res.status(404).json({ success: false, message: 'Letter not found' });
+        if (!(await guardOrgScope(req, res, letter.organizationID))) return;
+
+        if (letter.status === 'revoked') {
+            return bad(res, 'This letter is already revoked.');
+        }
+
+        if (!letter.referenceNumber) {
+            await IssuedLetter.findByIdAndDelete(letter._id);
+
+            logAction(req, 'DELETE', 'IssuedLetter', letter._id, 'IssuedLetter', letter.toObject(), null,
+                `Letter deleted: ${letter.letterTypeLabel}`);
+
+            return res.status(200).json({
+                success: true,
+                message: 'Letter deleted.',
+                data: { _id: letter._id },
+                type: 'IssuedLetterDeleted',
+            });
+        }
+
+        const reason = str(req.body.reason).trim();
+        if (!reason) return bad(res, 'A reason is required to revoke an issued letter');
+
+        letter.status = 'revoked';
+        letter.revokedAt = new Date();
+        letter.revokedBy = actingUserID(req);
+        letter.revokedByName = await resolveActorName(req);
+        letter.revokedReason = reason;
+        await letter.save();
+
+        logAction(req, 'UPDATE', 'IssuedLetter', letter._id, 'IssuedLetter', null, letter.toObject(),
+            `Letter revoked: ${letter.letterTypeLabel} — ${reason}`);
+
+        return res.status(200).json({
+            success: true,
+            message: 'Letter revoked. It is now hidden from the employee and kept for audit history.',
+            data: letter,
+            type: 'IssuedLetterRevoked',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+    }
+};
+
 // ─── GET /api/v1/letter/all ───────────────────────────────────────────────────
 
 export const HandleAllIssuedLetters = async (req, res) => {
@@ -1194,7 +1479,7 @@ export const HandleAllIssuedLetters = async (req, res) => {
  * Materialize an already-issued letter: the browser rasterized it, this stores the PDF.
  *
  * IDEMPOTENT BY DESIGN. The Pending-Letters tray materializes in bulk and users open the
- * same letter twice; a second attach must be a no-op, not a second file and a second
+ * same letter twice; a second attach must be a no-op, not a second blob and a second
  * vault row. `filePath` is the idempotency key.
  *
  * Status handling is the subtle part: `issued` moves to `materialized`, but
@@ -1220,22 +1505,35 @@ export const MATERIALIZABLE_STATUSES = ['issued', 'materialized', 'acknowledged'
  * would eventually file a duplicate vault row or skip the offer write-back, and neither
  * failure is visible from the outside.
  *
- * Storage is `utils/fileStore.saveFile` → local disk (category `letters`, subpath = owning
+ * Storage is `utils/fileStore.saveFile` → Azure Blob (category `letters`, subpath = owning
  * org), served only through `/api/v1/secure-file`. Unchanged from the upload path.
  *
  * @returns {Promise<{ ref: string, vaultDocumentID: (ObjectId|null), status: string }>}
  */
 const persistLetterPdf = async ({ letter, buffer, originalname, req }) => {
-    // The reference number is the filename, so it must be filesystem/URL safe. It is
-    // validated at allocation, but a letter issued before that guard existed could
-    // still carry a slash — which would silently create a nested storage path.
+    // NAMED FOR THE PERSON AND THE LETTER, because this name is what the recipient sees in
+    // their downloads folder — the stored filename is what SecureFile sends back as the
+    // `Content-Disposition` filename, which is also the name the browser's own PDF viewer
+    // saves under. A reference number is precise and unreadable ("BPFPL-INC-2026-27-0001");
+    // "Nitesh_Nagar_Increment_Letter.pdf" is the file someone can find again later.
+    // (fileStore's `safeName` maps spaces and punctuation to underscores.)
+    //
+    // The reference number is kept as the fallback, and it still identifies the letter
+    // everywhere it legally matters: on the document, on the register, in the numbering
+    // series. Letters issued before this change keep the filePath already stored on them.
     const safeRef = str(letter.referenceNumber).replace(/[^A-Za-z0-9\-_]+/g, '-').replace(/^-+|-+$/g, '');
-    const filename = `${safeRef || `letter-${letter._id}`}.pdf`;
+    const who = str(letter.subject?.snapshotName).trim() || str(letter.subject?.snapshotEmpCode).trim();
+    const what = str(letter.letterTypeLabel).trim();
+    const readable = [who, what].filter(Boolean).join('_');
+    const filename = `${readable || safeRef || `letter-${letter._id}`}.pdf`;
 
     const { ref, contentType } = await saveFile({
         buffer,
+        // UNIQUENESS LIVES IN THE PATH, not the name. Two people can share a name, and the
+        // same person is issued the same kind of letter again next year — with the letter's
+        // own id as a path segment, a readable filename can never overwrite another letter.
         category: 'letters',
-        subpath: String(letter.organizationID),
+        subpath: `${letter.organizationID}/${letter._id}`,
         originalname: originalname || filename,
         filename,
         contentType: 'application/pdf',
@@ -1410,6 +1708,89 @@ export const HandleAttachMyLetterPdf = (req, res) => attachPdfCore(req, res, { s
  * not an issuing decision, and the letter's content is fixed — the server is rendering what
  * is already stored, so this cannot alter what the letter says.
  */
+/**
+ * POST /api/v1/letter/release — hand held letters to their subjects.
+ *
+ * The last step of issue → print → sign → scan → RELEASE. Until this runs, a letter raised
+ * under `holdForRelease` is invisible to the employee in both places it could be seen: their
+ * letters list and the stored PDF (utils/letterVisibility.js).
+ *
+ * TAKES A LIST, because holding exists for letters issued in bulk — an increment round is
+ * fifty-three letters signed in one sitting, and releasing them one at a time would make the
+ * safe path the tedious one.
+ *
+ * Reports PER LETTER rather than failing the batch: "already released" and "not held" are
+ * normal outcomes when two people work the same tray, and neither should discard the rest.
+ *
+ * Authority is LETTER_ISSUE — deciding the employee may now have the document is the same
+ * decision as giving it to them, and the same people make it.
+ */
+export const HandleReleaseLetters = async (req, res) => {
+    try {
+        const ids = Array.isArray(req.body?.letterIDs) ? req.body.letterIDs : [];
+        if (!ids.length) return bad(res, 'letterIDs is required');
+        if (ids.length > 200) return bad(res, 'Release at most 200 letters per request');
+
+        const valid = ids.filter(id => mongoose.Types.ObjectId.isValid(id));
+        const letters = await IssuedLetter.find({ _id: { $in: valid } })
+            .select('_id status organizationID release referenceNumber subject.snapshotName');
+
+        const byId = new Map(letters.map(l => [String(l._id), l]));
+        // Same resolution approvals use, so the register reads consistently.
+        const releasedByName = (await resolveActorName(req)) || str(req.Role) || 'HR';
+        const results = [];
+        let released = 0;
+
+        for (const id of ids) {
+            const letter = byId.get(String(id));
+            if (!letter) { results.push({ letterID: id, status: 'failed', reason: 'Letter not found' }); continue; }
+            // Scope is checked per letter, not once for the batch: a group Owner can hold ids
+            // from several companies, and one out-of-scope id must not release the others.
+            if (!(await isOrgInScope(req, letter.organizationID))) {
+                results.push({ letterID: id, status: 'failed', reason: 'Outside your organization' });
+                continue;
+            }
+            if (!isHeldFromSubject(letter)) {
+                results.push({
+                    letterID: id,
+                    status: 'skipped',
+                    reason: letter.release?.releasedAt ? 'Already released' : 'This letter is not held',
+                });
+                continue;
+            }
+
+            letter.release.releasedAt = new Date();
+            letter.release.releasedBy = req.HRid || req.AdminId || null;
+            letter.release.releasedByName = releasedByName;
+            await letter.save();
+            released += 1;
+            results.push({
+                letterID: id,
+                status: 'released',
+                referenceNumber: letter.referenceNumber || '',
+                name: letter.subject?.snapshotName || '',
+            });
+        }
+
+        if (released) {
+            logAction(req, 'UPDATE', 'IssuedLetter', null, 'IssuedLetter', null,
+                { released, letterIDs: results.filter(r => r.status === 'released').map(r => r.letterID) },
+                `Released ${released} letter(s) to their recipients`);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: released
+                ? `${released} letter(s) released to their recipients`
+                : 'No letters were released',
+            data: { released, results },
+            type: 'LettersReleased',
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
+    }
+};
+
 export const HandleMaterializeLetter = async (req, res) => {
     try {
         const letter = await IssuedLetter.findById(req.params.letterID);
@@ -1498,6 +1879,9 @@ export const HandleMaterializeMyLetter = async (req, res) => {
             });
         }
 
+        logAction(req, 'UPDATE', 'IssuedLetter', letter._id, 'IssuedLetter', null, letter.toObject(),
+            `Letter PDF rendered on the server (self-service): ${letter.referenceNumber || letter._id}`);
+
         return res.status(200).json({
             success: true,
             message: 'Letter PDF stored successfully',
@@ -1520,7 +1904,7 @@ export const HandleMaterializeMyLetter = async (req, res) => {
  * request.
  *
  * Capped, and sequential: the cap keeps the request short (the same reasoning as the 25-per-
- * request bulk-issue cap), and there is nothing to gain from parallel file writes.
+ * request bulk-issue cap), and there is nothing to gain from parallel blob writes.
  * Never stops at the first failure — one unrenderable letter must not block the rest — and
  * returns 200 with a per-letter report, so a partial run is reported rather than discarded.
  */
@@ -1600,8 +1984,9 @@ export const HandleMaterializePending = async (req, res) => {
 //      respected here too.
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/** The only statuses that mean "this document has been given to you". */
-const VISIBLE_TO_SUBJECT = ['issued', 'materialized', 'acknowledged'];
+// The rule lives in utils/letterVisibility.js — status AND released — so this controller and
+// SecureFile.controller.js cannot drift into disagreeing about what an employee may see.
+
 
 // ─── GET /api/v1/letter/my ────────────────────────────────────────────────────
 
@@ -1611,7 +1996,7 @@ export const HandleGetMyLetters = async (req, res) => {
 
         const letters = await IssuedLetter.find({
             'subject.employeeID': req.EMid,
-            status: { $in: VISIBLE_TO_SUBJECT },
+            ...subjectVisibleFilter(),
         })
             .select('-renderedHtml -promptValues')   // large, and none of it is the employee's business
             .sort({ issuedAt: -1, createdAt: -1 })
@@ -1642,7 +2027,7 @@ export const HandleGetMyLetter = async (req, res) => {
         const letter = await IssuedLetter.findOne({
             _id: req.params.letterID,
             'subject.employeeID': req.EMid,
-            status: { $in: VISIBLE_TO_SUBJECT },
+            ...subjectVisibleFilter(),
         }).lean();
         // One message for "no such letter" and "not yours": distinguishing them would make
         // this a probe for which letter ids exist.
@@ -1693,7 +2078,9 @@ export const HandleAcknowledgeMyLetter = async (req, res) => {
         });
         if (!letter) return res.status(404).json({ success: false, message: 'Letter not found' });
 
-        if (!VISIBLE_TO_SUBJECT.includes(letter.status)) {
+        if (!isVisibleToSubject(letter)) {
+            // A HELD letter is deliberately not named as such — the employee has not been
+            // given it yet, so "it is waiting to be released" would disclose that it exists.
             return bad(res, `This letter is "${letter.status}" — only a letter that has been issued to you can be signed.`);
         }
         if (letter.acknowledgement?.acknowledgedAt) {

@@ -20,11 +20,13 @@
     { "key": "PAYSLIP_CONFIG",          "label": "Configure Payslip & Tax-slip Format (logo/signatory/layout)", "module": "Payroll", "dependencies": ["PAYROLL_VIEW"],              "uiConfig": { "path": "/payslip-settings", "icon": "FileCog" } },
     { "key": "ARREAR_MANAGE",           "label": "Create & Manage Salary Arrears",          "module": "Payroll",    "dependencies": ["PAYROLL_VIEW"],                            "uiConfig": { "path": "/payroll/arrears", "icon": "CircleDollarSign" } },
 
-    { "key": "APPRAISAL_VIEW",          "label": "View Performance Appraisals",            "module": "Appraisals", "dependencies": ["EMPLOYEE_VIEW"],                           "uiConfig": { "path": "/performance/list", "icon": "Star", "sortOrder": 40 } },
+    { "key": "APPRAISAL_VIEW",          "label": "View Performance Appraisals",            "module": "Appraisals", "dependencies": ["EMPLOYEE_VIEW"],                           "uiConfig": { "path": "/appraisals", "icon": "Star", "sortOrder": 40 } },
     { "key": "APPRAISAL_MANAGE",        "label": "Manage Appraisal Cycles",                "module": "Appraisals", "dependencies": ["APPRAISAL_VIEW"],                          "uiConfig": {} },
 
-    { "key": "ASSET_MANAGE",            "label": "Manage Company Assets",                  "module": "Assets",     "dependencies": [],                                          "uiConfig": { "path": "/assets/list", "icon": "Laptop" } },
-    { "key": "TICKET_MANAGE",           "label": "Manage Help-Desk Tickets",               "module": "Support",    "dependencies": [],                                          "uiConfig": { "path": "/support/tickets", "icon": "LifeBuoy" } },
+    { "key": "ASSET_VIEW",              "label": "View Asset Register",                    "module": "Assets",     "dependencies": ["EMPLOYEE_VIEW"],                           "uiConfig": { "path": "/dashboard/assets", "icon": "Laptop" } },
+    { "key": "ASSET_MANAGE",            "label": "Manage Company Assets (Assign/Return/Transfer)", "module": "Assets", "dependencies": ["ASSET_VIEW"],                         "uiConfig": {} },
+    { "key": "TICKET_VIEW",             "label": "View Help-Desk Tickets",                 "module": "Support",    "dependencies": ["EMPLOYEE_VIEW"],                           "uiConfig": { "path": "/dashboard/tickets", "icon": "LifeBuoy" } },
+    { "key": "TICKET_MANAGE",           "label": "Manage Help-Desk Tickets (Assign/Update/Escalate)", "module": "Support", "dependencies": ["TICKET_VIEW"],                     "uiConfig": {} },
 
     { "key": "ATTENDANCE_VIEW",         "label": "View Attendance Records",                "module": "Attendance", "dependencies": [],                                          "uiConfig": { "path": "/attendance/list", "icon": "CalendarDays", "sortOrder": 10 } },
     { "key": "ATTENDANCE_EDIT",         "label": "Manually Edit Attendance Entries",        "module": "Attendance", "dependencies": ["ATTENDANCE_VIEW"],                         "uiConfig": {} },
@@ -83,6 +85,11 @@
 
     { "key": "EXEC_INSIGHTS_VIEW",      "label": "View Executive Insights (Top Management Dashboards)", "module": "Executive Insights", "dependencies": [],                     "uiConfig": { "path": "/executive-insights", "icon": "Crown", "sortOrder": 90 } },
     { "key": "REPORT_BUILDER_VIEW",     "label": "Build & Save Custom Reports",            "module": "Analytics & Reports", "dependencies": [],                                 "uiConfig": { "path": "/report-builder", "icon": "SlidersHorizontal", "sortOrder": 91 } },
+
+    { "key": "GRIEVANCE_VIEW",          "label": "View Grievances / Cases",                "module": "Grievance",  "dependencies": [],                                          "uiConfig": { "path": "/dashboard/grievances", "icon": "ShieldAlert" } },
+    { "key": "GRIEVANCE_MANAGE",        "label": "Assign, Update Status & Escalate Grievances", "module": "Grievance", "dependencies": ["GRIEVANCE_VIEW"],                     "uiConfig": {} },
+    { "key": "GRIEVANCE_CONFIDENTIAL",  "label": "View Confidential Grievances (POSH / Whistleblower)", "module": "Grievance", "dependencies": ["GRIEVANCE_VIEW"],             "uiConfig": {} },
+    { "key": "GRIEVANCE_CONFIG",        "label": "Configure Grievance Categories & SLA",   "module": "Grievance",  "dependencies": [],                                          "uiConfig": { "path": "/dashboard/grievance-config", "icon": "Settings2" } },
 
     { "key": "NOTICE_MANAGE",           "label": "Manage Announcements & Notices",         "module": "Settings",   "dependencies": [],                                          "uiConfig": { "path": "/settings/notices", "icon": "Megaphone" } },
     { "key": "NOTICE_CREATE",           "label": "Create Notices for Own Team / Selected",  "module": "Settings",   "dependencies": [],                                          "uiConfig": { "path": "/settings/notices", "icon": "Megaphone" } },

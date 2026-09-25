@@ -2,6 +2,7 @@ import { ProfileUpdateRequest } from '../models/ProfileUpdateRequest.model.js';
 import { Employee } from '../models/Employee.model.js';
 import { logAction } from '../utils/logger.js';
 import { resolveScopedOrgIds, guardOrgScope } from '../utils/orgScopeGuard.js';
+import { buildPiiEncMirror, buildDependentsPiiEncMirror } from '../utils/piiCrypto.js';
 
 // Fields that employees CANNOT edit
 const NON_EDITABLE_FIELDS = new Set([
@@ -26,6 +27,12 @@ const NON_EDITABLE_FIELDS = new Set([
     // assessment of the employee; they are never the employee's own to revise.
     'lastWorkingDay', 'relievingDate', 'resignationDate',
     'exitReason', 'exitReasonCategory', 'rehireEligible', 'noticePeriodShortfallDays',
+    // PII_SECURITY_HARDENING_PLAN.md Workstream A — server-computed ciphertext mirrors.
+    // Without this, an employee could submit a change request naming panNumberEnc directly;
+    // buildPiiEncMirror() (called on approval) only derives these from the plaintext field in
+    // the SAME payload, it never strips a pre-existing one, so an unblocked *Enc key would
+    // reach Employee.findByIdAndUpdate verbatim on approval.
+    'panNumberEnc', 'aadharNumberEnc', 'bankAccountNumberEnc', 'ifscCodeEnc',
 ]);
 
 // ─────────────────────────────────────────────
@@ -211,6 +218,9 @@ export const GetTeamProfileUpdateRequests = async (req, res) => {
         const docs = await ProfileUpdateRequest.find(filter)
             .populate('employeeID', 'firstname lastname empCode email')
             .populate('approvedBy', 'firstname lastname email')
+            // A manager's team can span companies (cross-org reporting), so the org name is
+            // not redundant here — the HR/Admin list already populates it.
+            .populate('organizationID', 'name')
             .sort({ createdAt: -1 })
             .lean();
 
@@ -310,6 +320,17 @@ export const UpdateProfileUpdateStatus = async (req, res) => {
             for (const [key, entry] of request.changes.entries()) {
                 updateObj[key] = entry.newValue;
             }
+
+            // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+            // Workstream A). Found during a Phase-1 re-audit: panNumber/aadharNumber are NOT on
+            // NON_EDITABLE_FIELDS above, so an employee's own self-service change request can
+            // reach here — a write chokepoint the original Phase-1 pass missed because it
+            // copies fields dynamically from a Map rather than naming them literally.
+            Object.assign(updateObj, buildPiiEncMirror(updateObj));
+            // Workstream A step 7 — dependents[].aadhaarNumber (a nominee/family member's
+            // Aadhaar). `dependents` is not on NON_EDITABLE_FIELDS either, the same hidden
+            // chokepoint shape the Phase-1 re-audit found for panNumber/aadharNumber above.
+            if (Array.isArray(updateObj.dependents)) updateObj.dependents = buildDependentsPiiEncMirror(updateObj.dependents);
 
             try {
                 await Employee.findByIdAndUpdate(request.employeeID, updateObj, { new: true, runValidators: true });

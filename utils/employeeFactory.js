@@ -12,7 +12,8 @@
 
 import { Employee } from "../models/Employee.model.js"
 import { normalizeKey } from "./orgEntityFactory.js"
-import { PUNCH_MODES } from "../config/enums.js"
+import { PUNCH_MODES, EMPLOYMENT_TYPES, DEFAULT_EMPLOYMENT_TYPE } from "../config/enums.js"
+import { buildPiiEncMirror, buildDependentsPiiEncMirror } from "./piiCrypto.js"
 
 // Default temporary password applied when an auto-create path (Excel import / org onboarding)
 // receives a row with no password. Single source of truth so the bulk paths stay consistent.
@@ -118,6 +119,24 @@ export const resolveRefByName = (name, list, orgScope) => {
     return list.find(d => normalizeKey(d.name) === key) || null;
 };
 
+// ── employmentType: import cell → canonical enum value ───────────────────────
+// Import sheets carry "intern", "INTERN", "Full Time", "full-time" for what the enum
+// spells "Intern"/"Full-time". Matching case- and separator-insensitively means HR does
+// not have to reproduce the exact casing, while still refusing anything unrecognised.
+//
+// Returns null for an unrecognised NON-BLANK value on purpose — callers must treat that
+// as a row error, never as "use the default". Silently defaulting a typo'd "Intrn" to
+// Full-time would put an intern into headcount reports as a permanent employee, which is
+// precisely the number this field exists to get right.
+const EMPLOYMENT_TYPE_BY_KEY = new Map(
+    EMPLOYMENT_TYPES.map(t => [t.toLowerCase().replace(/[\s._-]+/g, ""), t])
+);
+export const resolveEmploymentType = (value) => {
+    const key = String(value ?? "").trim().toLowerCase().replace(/[\s._-]+/g, "");
+    if (!key) return DEFAULT_EMPLOYMENT_TYPE;
+    return EMPLOYMENT_TYPE_BY_KEY.get(key) || null;
+};
+
 // Every column name the employee import/bulk paths recognize. Used to flag
 // UNRECOGNIZED columns back to the user so nothing is silently dropped.
 // (LeaveBalance_<type> columns are handled separately by prefix.)
@@ -144,6 +163,7 @@ export const EMPLOYEE_IMPORT_KNOWN_COLUMNS = new Set([
     "taxRegimePreference", "pfOptOut", "pfContributionBasis", "pfEmployerContributionBasis", "esiManualExempt", "tdsManualExempt",
     "weeklyOffs", "weeklyOffWorkPolicy", "holidayWorkPolicy", "ot_enabled", "weeklyOffEligibility",
     "attendanceTracking", "attendanceExemptionReason", "payrollApplicable", "punchModeOverride",
+    "employmentType",
     "covidVaccination", "covidVaccinated", "covidVaccineName", "covidDoses",
     "covidFirstDoseDate", "covidSecondDoseDate", "covidBoosterDate", "dependents",
 ]);
@@ -267,6 +287,11 @@ export const normalizeExtendedProfile = (src = {}) => {
         // than the reverse, which merely produces a payslip someone will notice.
         payrollApplicable: !(src.payrollApplicable === false
             || ["no", "n", "false", "0"].includes(String(src.payrollApplicable ?? "").trim().toLowerCase())),
+        // Contractual basis (Intern/Contract/…). Falls back to the default rather than
+        // throwing, because every pre-existing caller omits it entirely; the import paths
+        // validate with resolveEmploymentType FIRST and reject a typo as a row error, so a
+        // bad value never silently reaches this fallback from a sheet.
+        employmentType: resolveEmploymentType(src.employmentType) || DEFAULT_EMPLOYMENT_TYPE,
     };
 };
 
@@ -323,6 +348,16 @@ export const buildEmployeeDoc = (input, refs, opts = {}) => {
         probationPeriodDays: input.probationPeriodDays || 0,
         ifscCode: input.ifscCode || "",
         bankBranch: input.bankBranch || "",
+        // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+        // Workstream A) — dual-write the ciphertext siblings alongside the plaintext fields
+        // above, which stay exactly as they were. No-op (returns {}) if PII_ENCRYPTION_KEY
+        // isn't configured yet, or if none of the four fields were supplied.
+        ...buildPiiEncMirror({
+            panNumber: input.panNumber || "",
+            aadharNumber: input.aadharNumber || "",
+            bankAccountNumber: input.bankAccountNumber || "",
+            ifscCode: input.ifscCode || "",
+        }),
         // Extended greytHR/Keka profile + policy fields (see normalizeExtendedProfile).
         // All optional; default to the model's defaults so callers that don't supply
         // them behave exactly as before.
@@ -365,11 +400,12 @@ export const buildEmployeeDoc = (input, refs, opts = {}) => {
         // Validated against the enum here because bulk-import rows are untrusted input and
         // an out-of-enum value would silently break the punch-channel cascade.
         punchModeOverride: PUNCH_MODES.includes(input.punchModeOverride) ? input.punchModeOverride : null,
+        employmentType: EMPLOYMENT_TYPES.includes(input.employmentType) ? input.employmentType : DEFAULT_EMPLOYMENT_TYPE,
     };
 
     // Object/array fields: only set when provided, so the model's defaults apply otherwise.
     if (input.covidVaccination) doc.covidVaccination = input.covidVaccination;
-    if (Array.isArray(input.dependents) && input.dependents.length) doc.dependents = input.dependents;
+    if (Array.isArray(input.dependents) && input.dependents.length) doc.dependents = buildDependentsPiiEncMirror(input.dependents);
     if (Array.isArray(input.weeklyOffs) && input.weeklyOffs.length) doc.weeklyOffs = input.weeklyOffs;
     // Rejoin linkage — the CALLER must validate this references an Inactive Employee before
     // passing it here (this factory only assembles the doc, it does no DB lookups).

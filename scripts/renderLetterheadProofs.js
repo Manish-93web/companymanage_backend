@@ -43,10 +43,17 @@ const main = async () => {
         `<p style="margin:0 0 4mm 0;text-align:justify;">Clause ${i + 1}. Filler text, present only so this proof runs past a single page.</p>`).join('');
     const source = composeLetterHtml({ blocks, bodyHtml: body, subjectType: 'employee' });
 
+    // A name regex proofs ANY company, not only the Kanpeki tree this started life on —
+    // every tenant's letterhead is worth looking at before believing it. With no argument
+    // the original default stands.
     const filter = process.argv[2] ? new RegExp(process.argv[2], 'i') : null;
-    const kg = await Organization.findOne({ name: /^Kanpeki/i }).select('name').lean();
-    const orgs = [kg, ...await Organization.find({ parentOrganization: kg._id }).select('name').sort({ name: 1 }).lean()]
-        .filter(o => o && (!filter || filter.test(o.name)));
+    const orgs = filter
+        ? await Organization.find({ name: filter }).select('name').sort({ name: 1 }).lean()
+        : await (async () => {
+            const kg = await Organization.findOne({ name: /^Kanpeki/i }).select('name').lean();
+            return [kg, ...await Organization.find({ parentOrganization: kg._id }).select('name').sort({ name: 1 }).lean()]
+                .filter(Boolean);
+        })();
 
     for (const o of orgs) {
         const ctx = await buildPreviewContext({ orgID: String(o._id) });

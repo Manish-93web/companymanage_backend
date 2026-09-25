@@ -33,6 +33,7 @@
 
 import mongoose                          from "mongoose";
 import { Employee }                      from "../models/Employee.model.js";
+import { Department }                    from "../models/Department.model.js";
 import { SalaryCalculation }             from "../models/SalaryCalculation.model.js";
 import { SalaryRevision }                from "../models/SalaryRevision.model.js";
 import { WFHODRequest }                  from "../models/WFHODRequest.model.js";
@@ -46,14 +47,16 @@ import { RegularizationRequest }         from "../models/RegularizationRequest.m
 import { CompOffRequest }                from "../models/CompOffRequest.model.js";
 import { EmployeeShift }                 from "../models/EmployeeShift.model.js";
 import { getDepartmentDescendantIds } from "../utils/hierarchyHelpers.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 
 // Org/department scoping lives in utils/reportScope.js so this suite and the
 // Salary Reports suite can never drift apart on who is allowed to read what.
 import { resolveReportOrgIds, applyReportDeptFilter as applyDeptFilter } from "../utils/reportScope.js";
 import { logAction }                     from "../utils/logger.js";
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from "../utils/authUtils.js";
 import { calculateLeaveDays }            from "../utils/leaveCalculations.js";
 import { getEffectiveGrant }             from "../utils/leaveProRata.js";
-import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolver, buildLeaveStatusMatch } from "../utils/leaveStatus.js";
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees, buildLeaveStatusMatch } from "../utils/leaveStatus.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -273,6 +276,7 @@ export const HandleLeaveBalanceReport = async (req, res) => {
                 .select("leaveYearStart name")
                 .lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         const orgNameMap = new Map(orgDocs.map(o => [o._id.toString(), o.name || ""]));
 
@@ -304,13 +308,14 @@ export const HandleLeaveBalanceReport = async (req, res) => {
         const empOrgMap = new Map(
             employees.map(e => [e._id.toString(), (e.organizationID?._id || e.organizationID)?.toString()])
         );
-        // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group config cascades to children).
-        const onLeaveStatusesFor = await buildOnLeaveStatusResolver([...new Set(empOrgMap.values())].filter(Boolean));
+        // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group config cascades to
+        // children; a deputed employee resolves through `leavePolicyOrgID`, not their home org).
+        const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees);
         const systemTakenMap = new Map(); // key: `${empId}|${ltId}` → days
         for (const l of approvedLeaves) {
             const eid = l.employee.toString();
             const orgId = empOrgMap.get(eid);
-            if (!onLeaveStatusesFor(orgId).includes(l.status)) continue;
+            if (!onLeaveStatusesFor(eid).includes(l.status)) continue;
             const window = orgWindowMap.get(orgId);
             if (!window) continue;
             if (l.startdate < window.start || l.startdate > window.end) continue;
@@ -482,12 +487,26 @@ export const HandleSalaryRegister = async (req, res) => {
                 .lean();
 
         const empIds = [...new Set(salaryCalcs.map(c => c.employee?.toString()).filter(Boolean))];
-        const employees = await Employee.find({ _id: { $in: empIds } })
+        let employees = await Employee.find({ _id: { $in: empIds } })
             .populate("department",  "name")
             .populate("designation", "name")
             .populate("organizationID", "name")
-            .select("firstname lastname empCode department designation organizationID bankName bankAccountNumber")
+            .populate("jobGrade", "level")
+            .select("firstname lastname empCode department designation organizationID bankName bankAccountNumber costCenter jobGrade")
             .lean();
+        await fillDeputedHostFields(employees);
+
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — resolved PER EMPLOYEE (ABAC:
+        // department/cost-center/salary-band all differ row by row) and cached by id so the SAME
+        // decision is reused below for the final combined row's salary figures
+        // (grossSalary/totalEarnings/totalDeductions/finalPayableSalary — already the exact
+        // field names ABAC_SCOPED_SALARY_FIELDS masks). Mask before the .map() below renames
+        // bankAccountNumber -> bankAccount, so masking by field name still applies (masking the
+        // renamed output field afterward would never match a Role's maskedFields list, which is
+        // keyed on the real Employee field names).
+        const maskingContext = await resolveMaskingContext(req);
+        const maskedFieldsByEmpId = new Map(employees.map(e => [e._id.toString(), resolveMaskedFieldsForEmployee(maskingContext, e)]));
+        employees = employees.map(e => maskResponseData(e, maskedFieldsByEmpId.get(e._id.toString()) || []));
 
         // empMap for O(1) lookup when joining
         const empMap = new Map(employees.map(e => [e._id.toString(), e]));
@@ -555,6 +574,12 @@ export const HandleSalaryRegister = async (req, res) => {
                 isHold:     sc.isHold    || false,
                 holdReason: sc.holdReason || "",
             };
+        }).map((row, i) => {
+            // Salary-band masking (grossSalary/totalEarnings/totalDeductions/finalPayableSalary,
+            // nested under earnings/deductions here) reuses the SAME per-employee decision the
+            // employee sub-object was already masked with above.
+            const empId = filteredCalcs[i].employee?.toString();
+            return maskResponseData(row, maskedFieldsByEmpId.get(empId) || []);
         });
 
         // Aggregate register totals for summary row
@@ -606,51 +631,6 @@ export const HandleHeadcountReport = async (req, res) => {
                     byStatus: [
                         { $group: { _id: "$status", count: { $sum: 1 } } },
                         { $sort:  { _id: 1 } },
-                    ],
-
-                    // Active employees by department.
-                    // Grouped by _id, so sibling orgs' same-named departments stay
-                    // separate rows — which is correct, but leaves four identical
-                    // "Sales Department" labels. The owning org rides along so
-                    // disambiguateBuckets() can tell them apart.
-                    byDepartment: [
-                        { $match: { status: "Active" } },
-                        { $group: { _id: "$department", count: { $sum: 1 } } },
-                        {
-                            $lookup: {
-                                from: "departments",
-                                localField: "_id", foreignField: "_id",
-                                as: "dept",
-                            },
-                        },
-                        { $unwind: { path: "$dept", preserveNullAndEmptyArrays: true } },
-                        {
-                            $lookup: {
-                                from: "organizations",
-                                localField: "dept.organizationID", foreignField: "_id",
-                                as: "deptOrg",
-                            },
-                        },
-                        { $unwind: { path: "$deptOrg", preserveNullAndEmptyArrays: true } },
-                        {
-                            $project: {
-                                _id: 0,
-                                name:  { $ifNull: ["$dept.name", "Unassigned"] },
-                                organizationName: { $ifNull: ["$deptOrg.name", ""] },
-                                count: 1,
-                                // null (not 0) when this department has no sanctioned number
-                                // set — 0 would misread as "budgeted for zero people".
-                                sanctionedHeadcount: { $ifNull: ["$dept.sanctionedHeadcount", null] },
-                                vacancy: {
-                                    $cond: [
-                                        { $eq: [{ $ifNull: ["$dept.sanctionedHeadcount", null] }, null] },
-                                        null,
-                                        { $subtract: ["$dept.sanctionedHeadcount", "$count"] },
-                                    ],
-                                },
-                            },
-                        },
-                        { $sort: { count: -1 } },
                     ],
 
                     // Active employees by designation — same disambiguation as above.
@@ -745,7 +725,47 @@ export const HandleHeadcountReport = async (req, res) => {
         logAction(req, "READ", "Report", null, "Headcount", null, null,
             `Headcount report — ${orgIDs.length} org(s)`);
 
-        const byDepartment = disambiguateBuckets(result?.byDepartment || []);
+        // Grouped in JS, not the aggregation's raw $group on Employee.department — a deputed
+        // employee genuinely has no home-side department (their real one lives on the active
+        // Deputation's hostDepartmentID instead, by design — see utils/deputationVisibility.js's
+        // doc comment). A raw $group on the unresolved field puts them under "Unassigned" even
+        // though they are correctly counted as Active in this org. fillDeputedHostFields is
+        // this codebase's own established fallback for exactly this (same pattern
+        // SalaryReports.controller.js's loadEmployeeMap already uses for every
+        // department-grouped payroll report).
+        const deptEmployees = await Employee.find({ organizationID: { $in: orgObjectIds }, status: "Active" })
+            .select("department")
+            .lean();
+        await fillDeputedHostFields(deptEmployees);
+        const deptIds = [...new Set(deptEmployees
+            .map(e => e.department?._id || e.department)
+            .filter(Boolean)
+            .map(String))];
+        const deptDocs = await Department.find({ _id: { $in: deptIds } })
+            .select("name organizationID sanctionedHeadcount")
+            .populate("organizationID", "name")
+            .lean();
+        const deptByID = new Map(deptDocs.map(d => [String(d._id), d]));
+        const deptCounts = new Map();
+        for (const e of deptEmployees) {
+            const id = e.department?._id || e.department;
+            const key = id ? String(id) : "unassigned";
+            deptCounts.set(key, (deptCounts.get(key) || 0) + 1);
+        }
+        const byDepartmentRaw = [...deptCounts.entries()].map(([key, count]) => {
+            const dept = key === "unassigned" ? null : deptByID.get(key);
+            // null (not 0) when this department has no sanctioned number set — 0 would
+            // misread as "budgeted for zero people".
+            const sanctionedHeadcount = dept?.sanctionedHeadcount ?? null;
+            return {
+                name: dept?.name || "Unassigned",
+                organizationName: dept?.organizationID?.name || "",
+                count,
+                sanctionedHeadcount,
+                vacancy: sanctionedHeadcount === null ? null : sanctionedHeadcount - count,
+            };
+        }).sort((a, b) => b.count - a.count);
+        const byDepartment = disambiguateBuckets(byDepartmentRaw);
 
         // Sum vacancy ONLY over departments that have a sanctioned number set — a department
         // with none contributes nothing to either side of the count (not "0 sanctioned"), and
@@ -932,6 +952,7 @@ export const HandleWFHODSummaryReport = async (req, res) => {
                 .select("employee date requestType")
                 .lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         // Employee ID set for department-filtered lookups
         const empIdSet = new Set(employees.map(e => e._id.toString()));
@@ -1031,6 +1052,7 @@ export const HandleOvertimeReport = async (req, res) => {
             .populate("organizationID", "name") // row must name its own company under a group org
             .select("firstname lastname empCode department designation organizationID")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const empMap = new Map(employees.map(e => [e._id.toString(), e]));
         let filteredCalcs = salaryCalcs;
@@ -1147,6 +1169,7 @@ export const HandleEarlyGoingReport = async (req, res) => {
                 .select("organizationID standardWorkingHours checkOutGraceMinutes")
                 .lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         const empIds = employees.map(e => e._id);
 
@@ -1535,6 +1558,7 @@ export const HandleWFHOfficeRatio = async (req, res) => {
                 .select("employee requestType")
                 .lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         const empIdSet = new Set(employees.map(e => e._id.toString()));
 
@@ -1649,6 +1673,7 @@ export const HandleRegularizationReport = async (req, res) => {
                 .select("employeeID status requestType reason date createdAt")
                 .lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         const empMap    = new Map(employees.map(e => [e._id.toString(), e]));
         const empIdSet  = new Set(employees.map(e => e._id.toString()));
@@ -1788,6 +1813,7 @@ export const HandleCompOffReport = async (req, res) => {
                     .lean()
                 : Promise.resolve(null),
         ]);
+        await fillDeputedHostFields(employees);
 
         const empIdSet = new Set(employees.map(e => e._id.toString()));
 
@@ -1941,6 +1967,7 @@ export const HandleLeaveUtilizationReport = async (req, res) => {
 
             Organization.find({ _id: { $in: orgIDs } }).select("leaveYearStart name").lean(),
         ]);
+        await fillDeputedHostFields(employees);
 
         const orgNameMap = new Map(orgDocs.map(o => [o._id.toString(), o.name || ""]));
 
@@ -1992,15 +2019,16 @@ export const HandleLeaveUtilizationReport = async (req, res) => {
         const empOrgMap = new Map(
             employees.map(e => [e._id.toString(), (e.organizationID?._id || e.organizationID)?.toString()])
         );
-        // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group config cascades to children).
-        const onLeaveStatusesFor = await buildOnLeaveStatusResolver([...new Set(empOrgMap.values())].filter(Boolean));
+        // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group config cascades to
+        // children; a deputed employee resolves through `leavePolicyOrgID`, not their home org).
+        const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees);
 
         const systemTakenMap = new Map(); // key: `${eid}|${ltid}` → days
         for (const l of leaves) {
             const eid  = l.employee?.toString();
             const ltid = l.leaveType?.toString();
             if (!eid || !ltid) continue;
-            if (!onLeaveStatusesFor(empOrgMap.get(eid)).includes(l.status)) continue;
+            if (!onLeaveStatusesFor(eid).includes(l.status)) continue;
             const window = monthFilter || orgWindowMap.get(empOrgMap.get(eid));
             if (!window) continue;
             if (l.startdate < window.start || l.startdate > window.end) continue;
@@ -2264,6 +2292,7 @@ export const HandleLOPAnalysis = async (req, res) => {
             .populate("organizationID", "name") // row must name its own company under a group org
             .select("firstname lastname empCode department designation organizationID")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const empMap = new Map(employees.map(e => [e._id.toString(), e]));
         let filteredCalcs = salaryCalcs;
@@ -2434,6 +2463,7 @@ export const HandleLeaveEncashmentReport = async (req, res) => {
             .populate("organizationID", "name") // row must name its own company under a group org
             .select("firstname lastname empCode department designation organizationID")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const empMap = new Map(employees.map(e => [e._id.toString(), e]));
 
@@ -2555,6 +2585,7 @@ export const HandlePayrollMoMReport = async (req, res) => {
             .populate("organizationID", "name")
             .select("firstname lastname empCode department organizationID status separationStatus joiningDate")
             .lean();
+        await fillDeputedHostFields(employees);
         const empMap = new Map(employees.map(e => [e._id.toString(), e]));
 
         // employeeId → Map("month-year" → calc), spans the full 6-month window
@@ -2937,12 +2968,33 @@ export const HandleLeaveLedgerReport = async (req, res) => {
             .sort({ firstname: 1 });
         if (view === "register") employeesQuery = employeesQuery.skip((page - 1) * limit).limit(limit);
 
-        const [employees, totalEmployees, leaveTypesAll] = await Promise.all([
+        let [employees, totalEmployees, leaveTypesAll] = await Promise.all([
             employeesQuery.lean(),
             view === "register" ? Employee.countDocuments(empQuery) : Promise.resolve(1),
-            LeaveType.find({ organizationID: { $in: orgIDs }, isActive: true, isPaid: true }).lean(),
+            // isPaid:true (not $ne:false) would silently drop any LeaveType saved before that
+            // field existed on the schema — Mongo matches the literal filter, not the schema
+            // default, so a doc with no `isPaid` key at all fails `isPaid: true`. Real incident:
+            // Sick Leave/Earned Leave (no isPaid field in DB) vanished from the ledger while
+            // Casual Leave (isPaid: true explicitly) showed — same 3 leave types, same org.
+            LeaveType.find({ organizationID: { $in: orgIDs }, isActive: true, isPaid: { $ne: false } }).lean(),
         ]);
         if (!employees.length) return res.status(200).json({ success: true, data: [], meta: { leaveTypes: [], totalEmployees: 0, months: ledgerMonthsInRange(from, to).map(ledgerMonthKey) } });
+
+        // Card view: the employee's OWN leaveBalance can reference a LeaveType owned by an
+        // ancestor org (group-shared masters) outside `orgIDs` (which is emp's org + ITS
+        // descendants only, never ancestors) — without this, any such type silently vanishes
+        // from the ledger while still showing correctly on the Leave Balances page, which
+        // reads emp.leaveBalance directly instead of re-deriving the type list by org.
+        if (view === "card") {
+            const known = new Set(leaveTypesAll.map(lt => lt._id.toString()));
+            const missingIds = [...new Set((employees[0].leaveBalance || [])
+                .map(b => (b.leaveType?._id || b.leaveType)?.toString())
+                .filter(id => id && !known.has(id)))];
+            if (missingIds.length) {
+                const extra = await LeaveType.find({ _id: { $in: missingIds }, isPaid: { $ne: false } }).lean();
+                leaveTypesAll = [...leaveTypesAll, ...extra];
+            }
+        }
 
         const leaveTypes = leaveTypeIDs
             ? leaveTypesAll.filter(lt => leaveTypeIDs.includes(lt._id.toString()))
@@ -2962,7 +3014,7 @@ export const HandleLeaveLedgerReport = async (req, res) => {
                 .select("employee leaveType startdate enddate isHalfDay lopDays")
                 .lean(),
             LeaveAdjustment.find({ employeeID: { $in: empIds }, leaveTypeID: { $in: ltIds } })
-                .select("employeeID leaveTypeID days effectiveMonth")
+                .select("employeeID leaveTypeID days effectiveMonth adjustedByName reasonNote isReversal")
                 .lean(),
             LeaveEncashment.find({ employee: { $in: empIds }, leaveType: { $in: ltIds } })
                 .select("employee leaveType daysEncashed createdAt")
@@ -3027,15 +3079,24 @@ export const HandleLeaveLedgerReport = async (req, res) => {
                     prevPeriodStart = periodStartThisMonth;
 
                     const moStart = ledgerStartOfMonth(mo), moEnd = ledgerEndOfMonth(mo);
-                    const taken = round2(empLeaves
-                        .filter(l => { const d = new Date(l.startdate); return d >= moStart && d <= moEnd; })
-                        .reduce((s, l) => s + Math.max(0, calculateLeaveDays(l.startdate, l.enddate, l.isHalfDay) - (l.lopDays || 0)), 0));
-                    const lopDays = round2(empLeaves
-                        .filter(l => { const d = new Date(l.startdate); return d >= moStart && d <= moEnd; })
-                        .reduce((s, l) => s + (l.lopDays || 0), 0));
-                    const adjustment = round2(empAdjustments
-                        .filter(a => { const d = new Date(a.effectiveMonth); return d >= moStart && d <= moEnd; })
-                        .reduce((s, a) => s + (a.days || 0), 0));
+                    const empLeavesThisMonth = empLeaves.filter(l => { const d = new Date(l.startdate); return d >= moStart && d <= moEnd; });
+                    // Per-request breakdown behind the "Availed" figure — lets the UI answer
+                    // "which date(s)" on click instead of only showing the monthly total.
+                    const leavesDetail = empLeavesThisMonth.map(l => ({
+                        startdate: l.startdate, enddate: l.enddate, isHalfDay: !!l.isHalfDay,
+                        days: round2(Math.max(0, calculateLeaveDays(l.startdate, l.enddate, l.isHalfDay) - (l.lopDays || 0))),
+                    }));
+                    const taken = round2(leavesDetail.reduce((s, l) => s + l.days, 0));
+                    const lopDays = round2(empLeavesThisMonth.reduce((s, l) => s + (l.lopDays || 0), 0));
+                    const adjustmentsThisMonth = empAdjustments
+                        .filter(a => { const d = new Date(a.effectiveMonth); return d >= moStart && d <= moEnd; });
+                    const adjustment = round2(adjustmentsThisMonth.reduce((s, a) => s + (a.days || 0), 0));
+                    // Count + who/why, capped at 10 — an SME org's manual adjustments in one
+                    // employee-month won't exceed that; this is a tooltip, not a report.
+                    const overrideCount = adjustmentsThisMonth.length;
+                    const overrides = adjustmentsThisMonth.slice(0, 10).map(a => ({
+                        days: a.days || 0, byName: a.adjustedByName || "", reason: a.reasonNote || "", isReversal: !!a.isReversal,
+                    }));
                     const encashed = round2(empEncashments
                         .filter(e => { const d = new Date(e.createdAt); return d >= moStart && d <= moEnd; })
                         .reduce((s, e) => s + (e.daysEncashed || 0), 0));
@@ -3044,7 +3105,7 @@ export const HandleLeaveLedgerReport = async (req, res) => {
                     const closing = round2(opening + accrued + adjustment - taken - encashed);
                     runningOpening = closing;
 
-                    monthRows.push({ month: ledgerMonthKey(mo), opening, accrued, adjustment, taken, lopDays, encashed, closing });
+                    monthRows.push({ month: ledgerMonthKey(mo), opening, accrued, adjustment, overrideCount, overrides, taken, leaves: leavesDetail, lopDays, encashed, closing });
                 }
 
                 rows.push({

@@ -10,6 +10,7 @@ import {
     HandleSkipEMI,
     HandleUpdateLoan,
     HandleMarkEMIPaid,
+    HandleRevertEMIPaid,
     HandleToggleLoanPause,
     HandleApplyLoan,
     HandleExtraRecovery,
@@ -40,6 +41,7 @@ router.delete("/delete/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_CREATE"
 router.patch("/update/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleUpdateLoan);
 router.patch("/skip-emi/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleSkipEMI);
 router.patch("/mark-paid/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleMarkEMIPaid);
+router.patch("/revert-paid/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleRevertEMIPaid);
 router.patch("/toggle-pause/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleToggleLoanPause);
 router.patch("/extra-recovery/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandleExtraRecovery);
 router.patch("/partial-emi/:id", VerifyHRorAdminToken, authorizeOrRole("LOAN_APPROVE", "Admin", "HR-Admin"), HandlePartialEMI);

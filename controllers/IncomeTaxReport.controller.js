@@ -25,6 +25,7 @@ import { StatutoryConfig }   from "../models/StatutoryConfig.model.js";
 import { Form16Record }      from "../models/Form16Record.model.js";
 import { Deputation }        from "../models/Deputation.model.js";
 import { TDSChallan }        from "../models/TDSChallan.model.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
 import { buildForm24QText, form24QFileName } from "../utils/form24qExport.js";
@@ -884,6 +885,7 @@ export const HandlePANCompliance = async (req, res) => {
             .populate("designation",    "name")
             .select("firstname lastname empCode panNumber organizationID department designation")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const data = employees.map(emp => {
             const pan = normalisePAN(emp.panNumber);
@@ -976,6 +978,7 @@ export const HandleITRBulkSummary = async (req, res) => {
             .populate("designation",    "name")
             .select("firstname lastname empCode panNumber organizationID department designation status taxRegimePreference")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const allowed = [];
         for (const e of employees) {
@@ -1570,6 +1573,7 @@ export const HandleGetForm16Records = async (req, res) => {
             .select('-partBHtml') // exclude large HTML from list response
             .sort({ updatedAt: -1 })
             .lean();
+        await fillDeputedHostFields(records.map(r => r.employee).filter(Boolean));
 
         // Summary counts for KPI cards
         const summary = {
@@ -2222,6 +2226,7 @@ export const HandleTDSRegister = async (req, res) => {
         const employees = await Employee.find({ organizationID: { $in: orgScope }, status: 'Active' })
             .populate("department", "name")
             .select("firstname lastname empCode panNumber department").lean();
+        await fillDeputedHostFields(employees);
         const empIds = employees.map(e => e._id);
 
         const [calcs, challans] = await Promise.all([

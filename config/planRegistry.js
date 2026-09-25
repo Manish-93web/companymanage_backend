@@ -189,6 +189,34 @@ export const FEATURE_REGISTRY = [
     { key: 'executiveInsightsEnabled', label: 'Executive Insights', group: 'Modules',
       orgField: 'featuresConfig.moduleToggles.executiveInsightsEnabled', legacyOrgField: null,
       sidebarItemKeys: ['executive-insights'] },
+    // Grievance / Case Management — Tier C module 1 (Docs/GRIEVANCE_MODULE_PLAN.md,
+    // Docs/TIER_C_MODULES_OVERVIEW.md). Brand-new module, no prior "always-on" behavior to
+    // preserve, so `defaultOn` is omitted (absent = OFF; an org opts in explicitly).
+    // `sidebarItemKeys` ONLY, never `sidebarGroups` — same reasoning as `executiveInsightsEnabled`
+    // above: 'grievances'/'grievance-config' sit inside their own new Admin/HR 'grievance' group,
+    // but a `sidebarGroups` entry would hit GetSidebarConfig's plan-entitlement pass and show a
+    // permanent "upgrade your plan" tease on every org (this key exists in no seeded Plan's
+    // `features` map). Gating every item by key — including 'my-grievances' (lives inside
+    // Employee's existing 'requests' group) and 'team-grievances' (Manager's 'team-req' group) —
+    // and letting the frontend's "hide empty groups" filter drop the now-empty 'grievance' group
+    // achieves the identical visible result without the plan-lock path.
+    { key: 'grievanceModuleEnabled', label: 'Grievance / Case Management', group: 'Modules',
+      orgField: 'featuresConfig.moduleToggles.grievanceModuleEnabled', legacyOrgField: null,
+      sidebarItemKeys: ['grievances', 'grievance-config', 'grievance-reports', 'my-grievances', 'team-grievances'] },
+    // Asset Management — Tier C module 2, Part A (Docs/ASSETS_HELPDESK_MODULE_PLAN.md §5).
+    // Two SEPARATE feature keys for Assets vs Helpdesk, deliberately — a manufacturing client
+    // may want the asset register with no helpdesk, an IT-services client the reverse. Same
+    // sidebarItemKeys-only reasoning as grievanceModuleEnabled/executiveInsightsEnabled above:
+    // 'assets'/'asset-assignments' sit inside a new 'workplace' Admin/HR group, but a
+    // sidebarGroups entry would hit the plan-entitlement lock pass on a key no seeded Plan
+    // declares. defaultOn omitted — brand-new module, absent = OFF, org opts in explicitly.
+    { key: 'assetModuleEnabled', label: 'Asset Management', group: 'Modules',
+      orgField: 'featuresConfig.moduleToggles.assetModuleEnabled', legacyOrgField: null,
+      sidebarItemKeys: ['assets', 'asset-assignments', 'my-assets'] },
+    // Helpdesk / Ticketing — Tier C module 2, Part B. Same doc, §5/§6 (ticket ≠ grievance).
+    { key: 'helpdeskModuleEnabled', label: 'Helpdesk / Ticketing', group: 'Modules',
+      orgField: 'featuresConfig.moduleToggles.helpdeskModuleEnabled', legacyOrgField: null,
+      sidebarItemKeys: ['tickets', 'ticket-config', 'my-tickets', 'team-tickets'] },
 ]
 
 // ─── Quota dimensions ─────────────────────────────────────────────────────────

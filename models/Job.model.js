@@ -11,7 +11,7 @@ export const WORK_MODES = ['onsite', 'remote', 'hybrid'];
 //  Org-scoped via organizationID. Optional department/designation/jobGrade refs
 //  let the hire-bridge pre-fill an Employee when a candidate is hired.
 //  Ported & rewired from RecruitHub's Job model — RecruitHub's own Organization
-//  ref is dropped in favour of Digital BrandAI's org tree.
+//  ref is dropped in favour of DigitalBrandAI's org tree.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const JobSchema = new mongoose.Schema(
@@ -68,7 +68,7 @@ const JobSchema = new mongoose.Schema(
             default: 'public',
         },
 
-        // ── Digital BrandAI org structure links ───────────────────────────────────────────
+        // ── DigitalBrandAI org structure links ───────────────────────────────────────────
         organizationID: {
             type: mongoose.Schema.Types.ObjectId,
             ref: 'Organization',

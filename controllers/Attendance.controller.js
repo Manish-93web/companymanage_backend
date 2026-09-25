@@ -1,6 +1,7 @@
 import { Attendance } from "../models/Attendance.model.js"
 import { Employee } from "../models/Employee.model.js"
 import { HumanResources } from "../models/HR.model.js"
+import { Admin } from "../models/Admin.model.js"
 import { fetchLocationName, calculateDistance, fetchLocationByIP, resolveEffectiveRadius } from "../utils/geocoding.js"
 import { EmployeeShift } from "../models/EmployeeShift.model.js"
 import { ShiftSchedule } from "../models/ShiftSchedule.model.js"
@@ -15,19 +16,21 @@ import { logAction } from "../utils/logger.js"
 import { storeImageIfInline } from "../utils/mediaUpload.js"
 import { fetchDescendantOrganizationIds, fetchAncestorOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds, isOrgInScope } from "../utils/orgScopeGuard.js"
+import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js"
 import { LeaveType } from "../models/LeaveType.model.js"
 import { WorkingHours } from "../models/WorkingHours.model.js"
 // Holidays are no longer read directly here — every lookup resolves the employee's
 // own calendar through the resolver (see utils/holidayResolver.js).
 import { buildHolidayIndex, isHolidayForEmployee } from "../utils/holidayResolver.js"
 import { WFHODRequest } from "../models/WFHODRequest.model.js"
+import { CompOffRequest } from "../models/CompOffRequest.model.js"
 import mongoose from "mongoose"
 import { memoryCache } from "../utils/cache.js";
 import { parsePunchTime } from "../utils/deviceTime.js"
 import { checkAndCreateArrear } from "../utils/arrearTrigger.js";
 import { resolveAssignment, resolveAssignmentsBulk, deputedInEmployeeIDs, deputedOutEmployeeIDs } from "../utils/assignmentResolver.js";
 import { annotateDeputationBadges, fillDeputedHostFields } from "../utils/deputationVisibility.js";
-import { ON_LEAVE_STATUSES, getOnLeaveStatuses, buildOnLeaveStatusResolver } from "../utils/leaveStatus.js";
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees, getOnLeaveStatusesForEmployee } from "../utils/leaveStatus.js";
 import { resolveGraceBandConfig, resolveDayBandStatus, bandCycleFloor } from "../utils/graceBands.js";
 import { getWeeklyOffType, resolveWeeklyOffsForDate } from "../utils/weeklyOffs.js";
 import { isAttendanceExempt } from "../utils/attendanceExemption.js";
@@ -708,8 +711,24 @@ const appendRemark = (doc, text) => {
     doc.remarks = (doc.remarks ? doc.remarks + " | " : "") + text;
 };
 
+// Audit-log dates are written DD/MM/YYYY, the house format — a log line is read by a human,
+// so it must not fall back to an ISO or locale-dependent rendering.
+const fmtLogDate = (d) => {
+    const x = new Date(d);
+    if (Number.isNaN(x.getTime())) return "—";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(x.getUTCDate())}/${p(x.getUTCMonth() + 1)}/${x.getUTCFullYear()}`;
+};
+
 // Mark an attendance record as pending approval (creates the sub-doc if missing).
+// A record a human reviewer already decided (approvedBy set, via HandleApproveAttendance) must
+// NOT be silently reset back to Pending by a later routine punch on the same day (a checkout, a
+// break-return check-in, ...) — that would wipe out an explicit Approve/Reject decision without
+// anyone being told, and re-surface an already-actioned item in the Approval Inbox forever. Only
+// the never-reviewed state (approvedBy unset — whether currently defaulted 'Approved' or already
+// 'Pending') is eligible to be (re)flagged.
 const markApprovalPending = (attendance) => {
+    if (attendance.approvalDetails?.approvedBy) return;
     if (!attendance.approvalDetails) attendance.approvalDetails = {};
     attendance.approvalDetails.status = 'Pending';
 };
@@ -783,12 +802,13 @@ const checkNonWorkingDaySkip = async (employee, normalizedDate, holidayIndex = n
         : await isHolidayForEmployee(employee, normalizedDate);
     if (holiday) return { skip: true, message: `Holiday: ${holiday.name}` };
 
-    const whc = await WorkingHours.getActiveConfig(employee.organizationID);
+    // Deputation-aware: the policy comes from `leavePolicyOrgID`, which is the employee's
+    // own org unless a deputation moves it (utils/leaveStatus.js).
     const leave = await Leave.findOne({
         employee: employee._id,
         startdate: { $lte: normalizedDate },
         enddate: { $gte: normalizedDate },
-        status: { $in: getOnLeaveStatuses(whc) }
+        status: { $in: await getOnLeaveStatusesForEmployee(employee, normalizedDate) }
     });
     if (leave) return { skip: true, message: `On Approved Leave (${leave.durationType})` };
 
@@ -1213,8 +1233,8 @@ const VALID_OVERRIDE_STATUSES = ['Present', 'Absent', 'Half Day', 'Leave-Adjust'
 // Assumes `employee` is already fetched + authorized by the caller.
 // actor = { markedBy, markedByID, createdByModel }. Throws Error on validation failure.
 // Returns { attendance, autoCreatedLeave, oldOverrideStatus, oldReason, targetDate, overrideStatus }.
-const applyAttendanceOverride = async (employee, date, input, actor, req) => {
-    const { overrideStatus, reason, linkedLeaveID, halfDayPart } = input;
+export const applyAttendanceOverride = async (employee, date, input, actor, req) => {
+    const { overrideStatus, reason, linkedLeaveID, halfDayPart, forceDeductible } = input;
     const employeeID = employee._id;
     const { markedBy, markedByID, createdByModel } = actor;
 
@@ -1232,6 +1252,7 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
 
     let autoCreatedLeave = null;
     let attendance = await Attendance.findOne({ employee: employeeID, date: targetDate });
+    let reconciliationNote = null;
 
     if (isClearing) {
         // REVERSAL: clearing an override that had a linked leave restores balance + deletes leave
@@ -1252,10 +1273,70 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
                 ]);
             }
         }
+
+        // REVERSAL: clearing an override that auto-approved a WFH/OD request (via the
+        // reconciliation below) re-opens it as Pending rather than deleting it — unlike the
+        // auto-created Half-Day leave above, this request was submitted by the employee, not
+        // created for the override, so it isn't ours to delete; a human still needs to decide.
+        const linkedWfhOdIDToReverse = attendance?.overrideDetails?.linkedWFHODRequestID;
+        if (linkedWfhOdIDToReverse) {
+            const { modifiedCount } = await WFHODRequest.updateOne(
+                { _id: linkedWfhOdIDToReverse, status: 'Approved' },
+                { $set: { status: 'Pending', approvedBy: null, approvedByType: null, approvedByName: '', approvedAt: null, remark: 'Re-opened: linked attendance override was cleared' } }
+            );
+            if (modifiedCount) reconciliationNote = 'linked WFH/OD request re-opened as Pending';
+        }
+
+        // REVERSAL: same for a Comp-Off request auto-approved via the override — also reverse
+        // the balance credit (mirrors HandleEmployeeCancelCompOffRequest's own reversal math).
+        const linkedCompOffIDToReverse = attendance?.overrideDetails?.linkedCompOffRequestID;
+        if (linkedCompOffIDToReverse) {
+            const compOffToReverse = await CompOffRequest.findOne({ _id: linkedCompOffIDToReverse, status: 'Approved' });
+            if (compOffToReverse) {
+                if (compOffToReverse.policyApplied !== 'Pay') {
+                    await Employee.findByIdAndUpdate(employeeID, { $inc: { compOffBalance: -compOffToReverse.compOffDays } });
+                }
+                if (attendance.overrideDetails?.compOffRequestAutoCreated) {
+                    // This request didn't exist before the override created it — no employee
+                    // ever asked for it, so it isn't a real pending request to reopen; remove it.
+                    await CompOffRequest.findByIdAndDelete(compOffToReverse._id);
+                    reconciliationNote = [reconciliationNote, 'auto-created Comp-Off request removed'].filter(Boolean).join('; ');
+                } else {
+                    compOffToReverse.status = 'Pending';
+                    compOffToReverse.approvedBy = undefined;
+                    compOffToReverse.approvedByType = undefined;
+                    compOffToReverse.approvedByName = '';
+                    compOffToReverse.expiryDate = null;
+                    compOffToReverse.remark = 'Re-opened: linked attendance override was cleared';
+                    await compOffToReverse.save();
+                    reconciliationNote = [reconciliationNote, 'linked Comp-Off request re-opened as Pending'].filter(Boolean).join('; ');
+                }
+            }
+        }
+
+        // REVERSAL: a direct compOffBalance debit applied by a "Comp-Off Leave" (CO) override
+        // that had no backing request/leave record — restore the balance it consumed.
+        const compOffAdjustmentToReverse = attendance?.overrideDetails?.compOffAdjustment;
+        if (compOffAdjustmentToReverse) {
+            await Employee.findByIdAndUpdate(employeeID, { $inc: { compOffBalance: -compOffAdjustmentToReverse } });
+            reconciliationNote = [reconciliationNote, 'Comp-Off balance adjustment reversed'].filter(Boolean).join('; ');
+        }
     }
 
-    if (overrideStatus === 'Half Day' && !isClearing) {
-        // Link an existing pending half-day leave, else auto-create an approved-balance half-day leave
+    if (overrideStatus === 'Half Day' && !isClearing && linkedLeaveID) {
+        // Caller (frontend) already created/approved — or approved an existing pending —
+        // half-day Leave and told us which one via linkedLeaveID. Use it as-is: searching
+        // for/auto-creating another one here would double the leave entries and the balance
+        // deduction, and silently swap in a different leave type than the one actually picked.
+        const leave = await Leave.findOne({ _id: linkedLeaveID, employee: employeeID });
+        if (!leave) throw new Error("Linked leave record not found for this employee");
+        autoCreatedLeave = leave;
+    } else if (overrideStatus === 'Half Day' && !isClearing && !forceDeductible) {
+        // No leave already resolved by the caller — link an existing pending half-day leave,
+        // else auto-create an approved-balance half-day leave. Skipped entirely when
+        // forceDeductible is set: that means the caller explicitly chose a pure LWP
+        // deduction (e.g. "Confirm Deductible Half Day") and an available balance elsewhere
+        // must not be silently consumed instead.
         const existingPendingLeave = await Leave.findOne({
             employee: employeeID,
             status: 'Pending',
@@ -1272,7 +1353,7 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
             const leaveTypes = await LeaveType.find({
                 $or: [{ organizationID: { $in: allowedOrgIDs } }, { isSystemDefault: true }],
                 isActive: true,
-                isPaid: true
+                isPaid: { $ne: false }
             });
 
             let selectedType = null;
@@ -1312,6 +1393,173 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
         }
     }
 
+    // Reconcile any Pending WFH/OD or Comp-Off request sitting on this exact day — without
+    // this, a manual override leaves that request stuck "Pending" forever in a separate
+    // approval queue even though the calendar already shows the day resolved another way,
+    // and an approval landing later would silently clobber this override. A status matching
+    // the request's type approves it (with the same side-effects the real approval endpoint
+    // has — balance credit, expiry — so the two paths never diverge); anything else rejects
+    // it as superseded. Never touched while clearing an override.
+    let linkedWFHODRequestID = null;
+    let linkedCompOffRequestID = null;
+    let compOffRequestAutoCreated = false;
+    let compOffAdjustment = null;
+    if (!isClearing) {
+        // req.user is never set by VerifyHRorAdminToken (the middleware on this route) — it
+        // only carries req.HRid/req.EMid/req.Role — so a `req.user?.firstname` fallback here
+        // would always be undefined and fall through to a role string like "HR-HR" instead of
+        // a real name. Look it up directly (mirrors WFHODRequest/CompOffRequest's own approval
+        // handlers) so a request approved via this reconciliation shows the same kind of name
+        // an approval through their own real endpoints would.
+        let approverName = markedBy;
+        if (req.AdminId) {
+            approverName = 'System Admin';
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) approverName = `${admin.firstname} ${admin.lastname || ""}`.trim();
+        } else if (req.HRid) {
+            const hr = await HumanResources.findById(req.HRid).select("firstname lastname");
+            if (hr) approverName = `${hr.firstname} ${hr.lastname || ""}`.trim();
+        } else if (req.EMid) {
+            const mgr = await Employee.findById(req.EMid).select("firstname lastname");
+            if (mgr) approverName = `${mgr.firstname} ${mgr.lastname || ""}`.trim();
+        }
+
+        // WorkingHours.attendanceApprovalType 'Manager-Only' blocks HR from actioning these
+        // requests via their own real approval endpoints (RegularizationRequest.controller.js,
+        // WFHODRequest.controller.js, CompOffRequest.controller.js) — an HR override must not
+        // become a side door around that. Admin and Manager callers are unaffected (Manager
+        // callers only ever reach here for their own primary subordinates already).
+        let hrBlockedByManagerOnly = false;
+        if (req.HRid) {
+            const orgWH = await WorkingHours.getActiveConfig(employee.organizationID);
+            hrBlockedByManagerOnly = orgWH?.attendanceApprovalType === 'Manager-Only';
+        }
+
+        const pendingWfhOd = await WFHODRequest.findOne({ employee: employeeID, date: targetDate, status: 'Pending' });
+        if (pendingWfhOd && hrBlockedByManagerOnly) {
+            reconciliationNote = `a Pending ${pendingWfhOd.requestType} request exists for this day but requires the employee's manager to action it (Manager-Only mode) — left untouched`;
+        } else if (pendingWfhOd) {
+            if (overrideStatus === pendingWfhOd.requestType) {
+                pendingWfhOd.status = 'Approved';
+                pendingWfhOd.approvedBy = markedByID;
+                pendingWfhOd.approvedByType = createdByModel;
+                pendingWfhOd.approvedByName = approverName;
+                pendingWfhOd.approvedAt = new Date();
+                await pendingWfhOd.save();
+                linkedWFHODRequestID = pendingWfhOd._id;
+                reconciliationNote = `${pendingWfhOd.requestType} request approved`;
+            } else {
+                pendingWfhOd.status = 'Rejected';
+                pendingWfhOd.remark = `Superseded by manual attendance override to "${overrideStatus}"`;
+                await pendingWfhOd.save();
+                reconciliationNote = `${pendingWfhOd.requestType} request auto-rejected (superseded)`;
+            }
+        }
+
+        const pendingCompOff = await CompOffRequest.findOne({ employee: employeeID, workedDate: targetDate, status: 'Pending' });
+        if (pendingCompOff && hrBlockedByManagerOnly) {
+            reconciliationNote = [reconciliationNote, "a Pending Comp-Off request exists for this day but requires the employee's manager to action it (Manager-Only mode) — left untouched"].filter(Boolean).join('; ');
+        } else if (pendingCompOff) {
+            if (overrideStatus === 'CW') {
+                // Mirrors HandleUpdateCompOffStatus's approval side-effects exactly.
+                const compOffWH = await WorkingHours.getActiveConfig(employee.organizationID);
+                const validityDays = compOffWH?.compOffValidityDays ?? 90;
+                const expiryDate = new Date(pendingCompOff.workedDate);
+                expiryDate.setDate(expiryDate.getDate() + validityDays);
+                const policy = pendingCompOff.dayType === 'Weekly-Off'
+                    ? (compOffWH?.weeklyOffWorkPolicy ?? 'Comp-Off')
+                    : (compOffWH?.holidayWorkPolicy ?? 'Comp-Off');
+
+                pendingCompOff.status = 'Approved';
+                pendingCompOff.approvedBy = markedByID;
+                pendingCompOff.approvedByType = createdByModel;
+                pendingCompOff.approvedByName = approverName;
+                pendingCompOff.expiryDate = expiryDate;
+                pendingCompOff.isExpired = false;
+                pendingCompOff.policyApplied = policy;
+                await pendingCompOff.save();
+
+                if (policy !== 'Pay') {
+                    await Employee.findByIdAndUpdate(employeeID, { $inc: { compOffBalance: pendingCompOff.compOffDays } });
+                }
+                linkedCompOffRequestID = pendingCompOff._id;
+                reconciliationNote = [reconciliationNote, 'Comp-Off request approved'].filter(Boolean).join('; ');
+            } else {
+                pendingCompOff.status = 'Rejected';
+                pendingCompOff.remark = `Superseded by manual attendance override to "${overrideStatus}"`;
+                await pendingCompOff.save();
+                reconciliationNote = [reconciliationNote, 'Comp-Off request auto-rejected (superseded)'].filter(Boolean).join('; ');
+            }
+        } else if (overrideStatus === 'CW' && hrBlockedByManagerOnly) {
+            // Same Manager-Only guard as the pending-request branch above — crediting a fresh
+            // Comp-Off is still "granting attendance-approval-gated balance", so an HR override
+            // must not become a side door around it. Admin/Manager callers are unaffected.
+            reconciliationNote = [reconciliationNote, "Comp-Off balance not credited — this organization is set to Manager-Only attendance approval; the employee's manager must submit/approve a Comp-Off request for this day"].filter(Boolean).join('; ');
+        } else if (overrideStatus === 'CW') {
+            // No Comp-Off request exists for this day at all — the HR/Manager is directly
+            // asserting "worked a comp-off-eligible day" via the override, so create + approve
+            // one ourselves rather than leaving the attendance status CW with no balance
+            // credited anywhere (previously the case whenever the employee hadn't already
+            // filed a request). Guard against the unique {employee, workedDate} index by
+            // checking for ANY existing request first, not just a Pending one.
+            const anyExistingCompOff = await CompOffRequest.findOne({ employee: employeeID, workedDate: targetDate });
+            if (anyExistingCompOff) {
+                reconciliationNote = [reconciliationNote, `a Comp-Off request already exists for this day (status: ${anyExistingCompOff.status}) — balance not modified`].filter(Boolean).join('; ');
+            } else {
+                const compOffWH = await WorkingHours.getActiveConfig(employee.organizationID);
+                const validityDays = compOffWH?.compOffValidityDays ?? 90;
+                const isHoliday = await isHolidayForEmployee(employee, targetDate);
+                const isWeeklyOffDay = !isHoliday && await isWeeklyOffByConfig(targetDate, employee.organizationID, employee);
+                const dayType = isHoliday ? 'Holiday' : (isWeeklyOffDay ? 'Weekly-Off' : 'Overtime');
+                const policy = dayType === 'Weekly-Off'
+                    ? (compOffWH?.weeklyOffWorkPolicy ?? 'Comp-Off')
+                    : (compOffWH?.holidayWorkPolicy ?? 'Comp-Off');
+                const expiryDate = new Date(targetDate);
+                expiryDate.setDate(expiryDate.getDate() + validityDays);
+
+                const newCompOff = await CompOffRequest.create({
+                    employee: employeeID,
+                    workedDate: targetDate,
+                    dayType,
+                    compOffDays: 1.0,
+                    organizationID: employee.organizationID,
+                    status: 'Approved',
+                    approvedBy: markedByID,
+                    approvedByType: createdByModel,
+                    approvedByName: approverName,
+                    expiryDate,
+                    isExpired: false,
+                    policyApplied: policy,
+                    remark: 'Auto-created via Attendance Override (Comp-Off Worked)'
+                });
+
+                if (policy !== 'Pay') {
+                    await Employee.findByIdAndUpdate(employeeID, { $inc: { compOffBalance: newCompOff.compOffDays } });
+                }
+                linkedCompOffRequestID = newCompOff._id;
+                compOffRequestAutoCreated = true;
+                reconciliationNote = [reconciliationNote, 'Comp-Off credited for this day'].filter(Boolean).join('; ');
+            }
+        } else if (overrideStatus === 'CO') {
+            // Comp-Off LEAVE — redeeming existing balance, not earning it. Unlike a normal
+            // Comp-Off-type Leave application there's no request/leave record to create here;
+            // debit the scalar balance directly and record the delta so Clear Override can
+            // restore it (see the compOffAdjustment reversal above). Conditional atomic update
+            // (mirrors SalaryCalculation.controller.js's compOff debit) so two concurrent
+            // overrides can't both pass a balance check and drive it negative.
+            const debited = await Employee.updateOne(
+                { _id: employeeID, compOffBalance: { $gte: 1.0 } },
+                { $inc: { compOffBalance: -1.0 } }
+            );
+            if (debited.matchedCount === 0) {
+                const current = await Employee.findById(employeeID).select('compOffBalance');
+                throw new Error(`Insufficient Comp-Off balance to mark as Comp-Off Leave. Available: ${current?.compOffBalance || 0} day(s).`);
+            }
+            compOffAdjustment = -1.0;
+            reconciliationNote = [reconciliationNote, 'Comp-Off balance debited for this day'].filter(Boolean).join('; ');
+        }
+    }
+
     const overrideData = {
         overrideStatus: isClearing ? null : (autoCreatedLeave ? 'Leave-Adjust' : overrideStatus),
         overrideDetails: {
@@ -1320,6 +1568,10 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
             markedByID: isClearing ? null : markedByID,
             markedAt: isClearing ? null : new Date(),
             linkedLeaveID: isClearing ? null : (autoCreatedLeave ? autoCreatedLeave._id : (linkedLeaveID || null)),
+            linkedWFHODRequestID: isClearing ? null : linkedWFHODRequestID,
+            linkedCompOffRequestID: isClearing ? null : linkedCompOffRequestID,
+            compOffRequestAutoCreated: isClearing ? false : compOffRequestAutoCreated,
+            compOffAdjustment: isClearing ? null : compOffAdjustment,
             halfDayPart: (overrideStatus === 'Half Day' && !isClearing) ? (halfDayPart || (autoCreatedLeave?.halfDaySession) || null) : null
         }
     };
@@ -1348,7 +1600,7 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
     logAction(req, "OVERRIDE", "Attendance", attendance._id, "Attendance",
         { overrideStatus: oldOverrideStatus, reason: oldReason },
         { overrideStatus: overrideData.overrideStatus, reason: reason || null },
-        `Attendance override for ${targetDate.toISOString().split('T')[0]} → ${overrideData.overrideStatus || 'Cleared'}${autoCreatedLeave ? ' (Linked to Leave)' : ''}`);
+        `Attendance override for ${fmtLogDate(targetDate)} → ${overrideData.overrideStatus || 'Cleared'}${autoCreatedLeave ? ' (Linked to Leave)' : ''} by ${actor?.markedBy || 'system'}`);
 
     // Arrear trigger: if the correction affects a locked salary month
     try {
@@ -1364,7 +1616,7 @@ const applyAttendanceOverride = async (employee, date, input, actor, req) => {
         });
     } catch (_) {}
 
-    return { attendance, autoCreatedLeave, oldOverrideStatus, oldReason, targetDate, overrideStatus: overrideData.overrideStatus };
+    return { attendance, autoCreatedLeave, oldOverrideStatus, oldReason, targetDate, overrideStatus: overrideData.overrideStatus, reconciliationNote };
 };
 
 export const HandleCheckIn = async (req, res) => {
@@ -1578,7 +1830,7 @@ export const HandleCheckIn = async (req, res) => {
             return res.status(400).json({ success: false, message: "A selfie/photo is required to check in." });
         }
 
-        // Move an inline base64 selfie into disk storage; keep only the ref.
+        // Move an inline base64 selfie into blob storage; keep only the ref.
         visitPhoto = await storeImageIfInline(visitPhoto, { category: 'selfies', subpath: String(employee._id) });
 
         // AUTO-VERIFICATION LOGIC
@@ -1787,7 +2039,7 @@ export const HandleCheckOut = async (req, res) => {
             return res.status(400).json({ success: false, message: "A selfie/photo is required to check out." });
         }
 
-        // Move an inline base64 selfie into disk storage; keep only the ref.
+        // Move an inline base64 selfie into blob storage; keep only the ref.
         checkOutPhoto = await storeImageIfInline(checkOutPhoto, { category: 'selfies', subpath: String(employee._id) });
 
         attendance.logs[lastLogIdx].checkOut = checkOutTime;
@@ -2104,10 +2356,11 @@ export const HandleGetAttendanceByEmployee = async (req, res) => {
 
         // Fetch on-leave days. Which statuses count is org-configurable (WorkingHours.leaveApprovalMode):
         // ManagerApproval → intermediate Manager/HR approvals show as L; FinalApproval → only "Approved".
-        const whcForLeave = await WorkingHours.getActiveConfig(employee.organizationID);
+        // Resolved through the employee's `leavePolicyOrgID`, so a deputed employee is judged by
+        // the org that actually owns their leave policy, not the one stamped on their Leave rows.
         const leaveQuery = {
             employee: employeeID,
-            status: { $in: getOnLeaveStatuses(whcForLeave) }
+            status: { $in: await getOnLeaveStatusesForEmployee(employee) }
         };
         
         if (startDate || endDate) {
@@ -2370,10 +2623,13 @@ const computeLateForDayStatus = (checkInTime, shiftStartTime, graceMinutes = 15)
     if (!checkInTime) return null;
     if (typeof shiftStartTime !== 'string' || !shiftStartTime.includes(':')) return null;
     const checkIn = new Date(checkInTime);
-    const expected = new Date(checkIn);
+    // Minute-granularity comparison (seconds discarded) — matches computeOrgFallbackLate /
+    // validateAttendanceAgainstShift, so a punch anywhere within the grace-cutoff minute
+    // itself still counts as on time; late only starts the following minute.
+    const checkInMinutes = checkIn.getHours() * 60 + checkIn.getMinutes();
     const [h, m] = shiftStartTime.split(':').map(Number);
-    expected.setHours(h, m + (Number(graceMinutes) || 0), 0, 0);
-    return checkIn > expected;
+    const expectedMinutes = h * 60 + m + (Number(graceMinutes) || 0);
+    return checkInMinutes > expectedMinutes;
 };
 
 // Single per-employee day classification backing the Present/Absent/Weekly-Off
@@ -2478,6 +2734,20 @@ export const HandleGetDayAttendanceStatus = async (req, res) => {
             }
         }
 
+        // This whole build — fetch every matching employee, then classify each one
+        // present/absent/weekly-off from attendance+leave+holiday+shift data — costs the
+        // same regardless of the requested page size, because `view`/`status` only slice
+        // the result AFTER classification (a computed property, not something Mongo can
+        // skip/limit its way past). A short-TTL cache keyed by the exact resolved `query` +
+        // target date means switching Present/Absent/Weekly-Off tabs or paging Next/Previous
+        // (same org+date+search, different view/page) reuses one build instead of repeating
+        // it. 15s is short enough that a just-completed check-in is never masked for long.
+        const dayStatusCacheKey = `dayAttStatus:${JSON.stringify(query)}|${targetDate.toISOString()}`;
+        let counts, presentRows, absentRows, weeklyOffRows;
+        const cachedBuild = memoryCache.get(dayStatusCacheKey);
+        if (cachedBuild) {
+            ({ counts, presentRows, absentRows, weeklyOffRows } = cachedBuild);
+        } else {
         const employees = await Employee.find(query)
             .select('firstname lastname empCode contactnumber organizationID department designation workLocation weeklyOffs weeklyOffVersions attendanceTracking attendanceTrackingVersions')
             // `workLocation` is selected above purely for buildHolidayIndex's location-scoped
@@ -2496,10 +2766,13 @@ export const HandleGetDayAttendanceStatus = async (req, res) => {
         if (callerOrgSet) await annotateDeputationBadges(employees, callerOrgSet);
 
         if (!employees.length) {
+            counts = { present: 0, onTime: 0, late: 0, exempt: 0, notPunched: 0, weeklyOff: 0 };
+            presentRows = []; absentRows = []; weeklyOffRows = [];
+            memoryCache.set(dayStatusCacheKey, { counts, presentRows, absentRows, weeklyOffRows }, 0.25);
             return res.status(200).json({
                 success: true, data: [],
                 pagination: { total: 0, page, limit, pages: 1 },
-                counts: { present: 0, onTime: 0, late: 0, exempt: 0, notPunched: 0, weeklyOff: 0 },
+                counts,
             });
         }
 
@@ -2528,14 +2801,17 @@ export const HandleGetDayAttendanceStatus = async (req, res) => {
             Leave.find({ employee: { $in: empIds }, startdate: { $lte: targetDate }, enddate: { $gte: targetDate } })
                 .select('employee status organizationID').lean(),
             buildHolidayIndex(employees, targetDate, targetDate),
-            buildOnLeaveStatusResolver(orgIdsInScope),
+            // Keyed by EMPLOYEE, not by the org on the Leave row: a deputed employee's
+            // leaveApprovalMode comes from `leavePolicyOrgID`, while `Leave.organizationID`
+            // stays their home org forever (utils/leaveStatus.js).
+            buildOnLeaveStatusResolverForEmployees(employees, targetDate),
         ]);
 
         const attendanceByEmp = new Map(attendanceRecords.map(r => [r.employee?.toString(), r]));
         const orgConfigMap = new Map(orgConfigEntries);
         const onLeaveEmpIds = new Set(
             leaveRows
-                .filter(l => onLeaveStatusResolver(l.organizationID).includes(l.status))
+                .filter(l => onLeaveStatusResolver(l.employee).includes(l.status))
                 .map(l => l.employee?.toString())
         );
 
@@ -2556,10 +2832,10 @@ export const HandleGetDayAttendanceStatus = async (req, res) => {
             return cfg ? cfg.isWeeklyOff(targetDate) : false;
         };
 
-        const counts = { present: 0, onTime: 0, late: 0, exempt: 0, notPunched: 0, weeklyOff: 0 };
-        const presentRows = [];
-        const absentRows = [];
-        const weeklyOffRows = [];
+        counts = { present: 0, onTime: 0, late: 0, exempt: 0, notPunched: 0, weeklyOff: 0 };
+        presentRows = [];
+        absentRows = [];
+        weeklyOffRows = [];
 
         for (const emp of employees) {
             const empId = emp._id.toString();
@@ -2624,6 +2900,8 @@ export const HandleGetDayAttendanceStatus = async (req, res) => {
         }
 
         presentRows.sort((a, b) => new Date(b.checkInTime || 0) - new Date(a.checkInTime || 0));
+        memoryCache.set(dayStatusCacheKey, { counts, presentRows, absentRows, weeklyOffRows }, 0.25);
+        }
 
         let filtered;
         if (view === 'absent') {
@@ -2669,6 +2947,12 @@ export const HandleGetAllAttendance = async (req, res) => {
         // the badge annotation pass after the fetch. Left null when there's no defined org
         // scope to badge against (Admin's unscoped case, or the single-employee branch).
         let callerOrgSet = null;
+        // The complete employee set the attendance query ends up scoped to — org-filtered
+        // Active employees UNIONED with everyone deputed in, and narrowed to the team for a
+        // Manager. Captured because the leave merge at the bottom of this handler must be
+        // scoped by the SAME set: `Leave.organizationID` is the employee's home org and never
+        // changes, so re-deriving the leave scope from org ids drops deputed-in rows.
+        let scopedEmployeeIDs = null;
 
         // When querying a specific employee, skip org filter — their records may span multiple orgs (transfers).
         // Both old org and new org HR can see a transferred employee's attendance (dual access).
@@ -2746,7 +3030,8 @@ export const HandleGetAllAttendance = async (req, res) => {
             const activeScopeFilter = { status: 'Active' };
             if (query.organizationID) activeScopeFilter.organizationID = query.organizationID;
             const activeEmployees = await Employee.find(activeScopeFilter).select('_id');
-            query.employee = { $in: activeEmployees.map(e => e._id) };
+            scopedEmployeeIDs = activeEmployees.map(e => e._id);
+            query.employee = { $in: scopedEmployeeIDs };
 
             // Phase 2 (§3): deputed-in employees whose ATTENDANCE axis resolves to this org
             // set. Same reasoning as HandleAllLeaves — `Attendance.organizationID` is
@@ -2786,6 +3071,7 @@ export const HandleGetAllAttendance = async (req, res) => {
                                 { organizationID: query.organizationID, employee: query.employee },
                                 { employee: { $in: activeDeputed.map(e => e._id) } },
                             ];
+                            scopedEmployeeIDs = [...scopedEmployeeIDs, ...activeDeputed.map(e => e._id)];
                             delete query.organizationID;
                             delete query.employee;
                         }
@@ -2793,6 +3079,40 @@ export const HandleGetAllAttendance = async (req, res) => {
                 }
             }
         }
+
+        // ── Pagination (by EMPLOYEE, not by attendance row) ──────────────────────
+        // At 3000+ employees this handler built every employee's whole date-range of
+        // attendance + leave-merged rows in one response, unbounded — the worst-scaling
+        // endpoint found in the 2026-09-18 loader/scale audit (project memory). Narrowing
+        // the already-resolved, already-authorized `scopedEmployeeIDs` set leaves every
+        // org-scope / deputation-union rule above untouched, and the leave-merge /
+        // grace-band logic below untouched too — it simply runs over fewer employees.
+        // Two ways a caller narrows it (mutually exclusive, employeeIDs wins):
+        //   - `employeeIDs` (comma-separated): the calendar-grid page (AttendanceSchedulerPage)
+        //     already paginates its own employee roster fetch — this lets it request the
+        //     EXACT SAME page of employee ids for attendance, instead of this handler picking
+        //     its own slice independently (which could disagree on ordering/membership).
+        //     Can only NARROW access — ids outside scopedEmployeeIDs are silently dropped.
+        //   - `page`/`limit`: for callers with no roster of their own (AttendancePage's flat list).
+        const wantsPagination = !employeeID && !!(req.query.page || req.query.limit || req.query.employeeIDs);
+        let employeePagination = null;
+        const paginateScopedEmployees = () => {
+            if (!wantsPagination || !scopedEmployeeIDs) return;
+            if (req.query.employeeIDs) {
+                const requested = new Set(String(req.query.employeeIDs).split(',').map(s => s.trim()).filter(Boolean));
+                scopedEmployeeIDs = scopedEmployeeIDs.filter(id => requested.has(id.toString()));
+            } else {
+                const page = parseInt(req.query.page) || 1;
+                const limit = parseInt(req.query.limit) || 100;
+                const total = scopedEmployeeIDs.length;
+                const skip = (page - 1) * limit;
+                scopedEmployeeIDs = scopedEmployeeIDs.slice(skip, skip + limit);
+                employeePagination = { total, page, limit, pages: Math.ceil(total / limit) || 1 };
+            }
+            query.employee = { $in: scopedEmployeeIDs };
+            delete query.$or;
+            delete query.organizationID;
+        };
 
         if (!employeeID && req.Role === "Manager" && req.EMid) {
             // Direct reports OR anyone in the Manager's org scope.
@@ -2814,7 +3134,10 @@ export const HandleGetAllAttendance = async (req, res) => {
             const teamMembers = await Employee.find({ ...teamQuery, status: 'Active' }).select('_id');
             const teamMemberIds = teamMembers.map(emp => emp._id);
             query.employee = { $in: teamMemberIds };
+            scopedEmployeeIDs = teamMemberIds;
         }
+
+        paginateScopedEmployees();
 
         // Filter by approval status
         if (approvalStatus) {
@@ -3210,18 +3533,23 @@ export const HandleGetAllAttendance = async (req, res) => {
         let finalRecords = [...attendanceWithCalculations];
 
         if (!status || status.toLowerCase() === 'leave' || status.toLowerCase() === 'half day') {
-            const leaveQuery = {
-                status: { $in: ON_LEAVE_STATUSES },
-                // `callerOrgSet` is the org filter actually requested, captured BEFORE the
-                // deputed-in branch above may have deleted `query.organizationID` in favour
-                // of `query.$or`. Falling back to `query.organizationID || orgAuthQuery.organizationID`
-                // in that case would read `undefined` for Admin (`orgAuthQuery` is `{}`) and
-                // silently widen this leave query to every org in the tenant.
-                organizationID: callerOrgSet ? { $in: callerOrgSet } : (query.organizationID || orgAuthQuery.organizationID)
-            };
+            const leaveQuery = { status: { $in: ON_LEAVE_STATUSES } };
 
             if (employeeID) {
                 leaveQuery.employee = employeeID;
+            } else if (scopedEmployeeIDs) {
+                // Deputation (docs/DEPUTATION.md §15.5): scope by the same employee set the
+                // attendance query resolved — which already unions everyone deputed IN and
+                // drops the org filter for exactly this reason. Scoping the leaves by org
+                // instead (what this did) can never match a deputed-in row, because
+                // `Leave.organizationID` is stamped with the employee's HOME org and never
+                // changes: the host org's Attendance Calendar showed its deputed staff as
+                // ABSENT on days they were on approved leave (found 2026-09-05, Anshu Saini).
+                leaveQuery.employee = { $in: scopedEmployeeIDs };
+            } else {
+                // No employee scope was resolved (Admin, all orgs, no filter) — fall back to
+                // whatever org scope the caller has, if any.
+                leaveQuery.organizationID = query.organizationID || orgAuthQuery.organizationID;
             }
 
             if (startDate || endDate) {
@@ -3249,7 +3577,9 @@ export const HandleGetAllAttendance = async (req, res) => {
                 .populate({
                     path: "employee",
                     match: { status: 'Active' },
-                    select: "firstname lastname email department designation empCode"
+                    // `organizationID` is selected so the resolver below reads it off these
+                    // documents instead of re-fetching every employee to find it.
+                    select: "firstname lastname email department designation empCode organizationID"
                 })
                 .populate('leaveType')
                 .lean();
@@ -3257,16 +3587,19 @@ export const HandleGetAllAttendance = async (req, res) => {
             // Filter out leaves where employee is not Active (populate match returned null)
             const activeLeaves = leaves.filter(l => l.employee);
 
-            // Per-org leaveApprovalMode: query used the superset; drop leaves whose status
-            // doesn't count for their own org (FinalApproval → only "Approved" shows as L).
-            // Hierarchy-aware (group-company config cascades to child orgs).
-            const leaveOrgIds = [...new Set(activeLeaves.map(l => l.organizationID?.toString()).filter(Boolean))];
-            const onLeaveStatusesFor = await buildOnLeaveStatusResolver(leaveOrgIds);
+            // Per-EMPLOYEE leaveApprovalMode: query used the superset; drop leaves whose status
+            // doesn't count under the policy governing that employee (FinalApproval → only
+            // "Approved" shows as L). Keyed by employee rather than `leave.organizationID`
+            // because a deputed employee's policy follows `leavePolicyOrgID` while their Leave
+            // rows keep the home org (utils/leaveStatus.js). Hierarchy-aware.
+            const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(
+                activeLeaves.map(l => l.employee)
+            );
 
             const leaveRecords = [];
 
              activeLeaves.forEach(leave => {
-                 if (!onLeaveStatusesFor(leave.organizationID).includes(leave.status)) return;
+                 if (!onLeaveStatusesFor(leave.employee?._id || leave.employee).includes(leave.status)) return;
                  const start = new Date(leave.startdate);
                  const end = new Date(leave.enddate);
 
@@ -3314,7 +3647,12 @@ export const HandleGetAllAttendance = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "All attendance records retrieved successfully",
-            data: finalRecords
+            data: finalRecords,
+            pagination: employeePagination,
+            total: employeePagination?.total,
+            page: employeePagination?.page,
+            limit: employeePagination?.limit,
+            totalPages: employeePagination?.pages
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message });
@@ -3406,11 +3744,12 @@ export const HandleGetTodayAttendance = async (req, res) => {
             .populate("employee", "firstname lastname email department");
 
         if (!attendance) {
-            // Check for on-leave day (statuses that count are org-configurable via leaveApprovalMode)
-            const whcForToday = await WorkingHours.getActiveConfig(req.ORGID);
+            // Check for on-leave day (statuses that count are org-configurable via leaveApprovalMode).
+            // Keyed off the EMPLOYEE, not `req.ORGID`: a deputed employee's token still carries
+            // their home org, while the policy that governs them is their `leavePolicyOrgID`.
             const leave = await Leave.findOne({
                 employee: employeeID,
-                status: { $in: getOnLeaveStatuses(whcForToday) },
+                status: { $in: await getOnLeaveStatusesForEmployee(employee, today) },
                 $or: [
                     { startdate: { $lte: today }, enddate: { $gte: today } }
                 ]
@@ -3485,7 +3824,7 @@ export const HandleDeleteAttendance = async (req, res) => {
 
         await attendance.deleteOne();
 
-        logAction(req, "DELETE", "Attendance", attendanceID, "Attendance", attendance.toObject(), null, `Attendance Record Deleted for ${attendance.date.toDateString()}`);
+        logAction(req, "DELETE", "Attendance", attendanceID, "Attendance", attendance.toObject(), null, `Attendance Record Deleted for ${fmtLogDate(attendance.date)}`);
 
         return res.status(200).json({ success: true, message: "Attendance record deleted successfully" });
     } catch (error) {
@@ -3872,7 +4211,7 @@ export const HandleBulkRangeCheckOut = async (req, res) => {
 // Override Attendance Status — Manager/HR/Admin can mark Absent, Present, Half Day, Leave-Adjust
 export const HandleOverrideAttendanceStatus = async (req, res) => {
     try {
-        const { employeeID, date, overrideStatus, reason, linkedLeaveID, halfDayPart } = req.body;
+        const { employeeID, date, overrideStatus, reason, linkedLeaveID, halfDayPart, forceDeductible } = req.body;
 
         if (!employeeID || !date || !overrideStatus) {
             return res.status(400).json({ success: false, message: "employeeID, date, and overrideStatus are required" });
@@ -3896,17 +4235,18 @@ export const HandleOverrideAttendanceStatus = async (req, res) => {
 
         let result;
         try {
-            result = await applyAttendanceOverride(employee, date, { overrideStatus, reason, linkedLeaveID, halfDayPart }, actor, req);
+            result = await applyAttendanceOverride(employee, date, { overrideStatus, reason, linkedLeaveID, halfDayPart, forceDeductible }, actor, req);
         } catch (err) {
             return res.status(400).json({ success: false, message: err.message });
         }
 
         return res.status(200).json({
             success: true,
-            message: `Attendance for ${result.targetDate.toISOString().split('T')[0]} overridden successfully${result.autoCreatedLeave ? ' and linked to leave' : ''}`,
+            message: `Attendance for ${result.targetDate.toISOString().split('T')[0]} overridden successfully${result.autoCreatedLeave ? ' and linked to leave' : ''}${result.reconciliationNote ? ` (${result.reconciliationNote})` : ''}`,
             data: {
                 attendance: result.attendance,
-                autoCreatedLeave: !!result.autoCreatedLeave
+                autoCreatedLeave: !!result.autoCreatedLeave,
+                reconciliationNote: result.reconciliationNote || null
             }
         });
 
@@ -3919,7 +4259,7 @@ export const HandleOverrideAttendanceStatus = async (req, res) => {
 // Bulk Override Attendance Status — Manager/HR/Admin
 export const HandleBulkOverrideAttendanceStatus = async (req, res) => {
     try {
-        const { targets, overrideStatus, reason, linkedLeaveID, halfDayPart } = req.body;
+        const { targets, overrideStatus, reason, linkedLeaveID, halfDayPart, forceDeductible } = req.body;
 
         if (!targets || !Array.isArray(targets) || targets.length === 0) {
             return res.status(400).json({ success: false, message: "targets array (containing {employeeID, date}) is required" });
@@ -3968,7 +4308,7 @@ export const HandleBulkOverrideAttendanceStatus = async (req, res) => {
                 }
 
                 // Shared core → bulk gains full parity: clearing/reversal + Half-Day auto-leave + full status list
-                await applyAttendanceOverride(employee, date, { overrideStatus, reason, linkedLeaveID, halfDayPart }, actor, req);
+                await applyAttendanceOverride(employee, date, { overrideStatus, reason, linkedLeaveID, halfDayPart, forceDeductible }, actor, req);
 
                 results.successful++;
             } catch (err) {
@@ -4022,8 +4362,13 @@ export const HandleApproveAttendance = async (req, res) => {
         // HR/Admin → scoped to own org + descendants.
         const query = { _id: { $in: attendanceIDs } };
         if (req.EMid && req.Role === "Manager") {
-            const primarySubs = await Employee.find({ reportingManagerIDs: req.EMid }).select("_id");
-            const primarySubIds = primarySubs.map(s => s._id);
+            // resolveManagedEmployeeIDs, not a raw reportingManagerIDs query: primarySet is the
+            // union of the legacy field and Team-entity membership, so a report linked only
+            // through a Team is no longer invisible here. This is also the exact set the
+            // Approval Inbox lists this queue on — the two must agree or it shows rows this
+            // endpoint then refuses (utils/managerTeamScope.js).
+            const { primarySet } = await resolveManagedEmployeeIDs(req.EMid);
+            const primarySubIds = [...primarySet];
             if (primarySubIds.length === 0) {
                 return res.status(403).json({ success: false, message: "You have no primary subordinates to approve attendance for." });
             }

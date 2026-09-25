@@ -6,6 +6,7 @@ import { HumanResources } from "../models/HR.model.js"
 import { logAction } from "../utils/logger.js"
 import { previewPlanAssignments, resolveLeavePlanForEmployee } from "../utils/leavePlanResolver.js"
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 
 // Resolve the acting user's display name + type. Works for both Admin and HR
 // so audit fields (createdByName, updatedByName) always have a human name.
@@ -322,6 +323,7 @@ export const HandlePreviewAssignments = async (req, res) => {
             .populate("jobGrade", "name")
             .populate("department", "name")
             .lean()
+        await fillDeputedHostFields(employees)
 
         const result = await previewPlanAssignments(employees, orgID)
 
@@ -451,6 +453,7 @@ export const HandleResolveForEmployee = async (req, res) => {
         if (req.Role !== "Admin" && emp.organizationID?.toString() !== req.ORGID?.toString()) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
+        await fillDeputedHostFields([emp])
         const plan = await resolveLeavePlanForEmployee(emp, emp.organizationID)
         return res.status(200).json({ success: true, data: { resolvedPlan: plan, currentlyAssigned: emp.leavePlanID }, type: "ResolveForEmployee" })
     } catch (error) {

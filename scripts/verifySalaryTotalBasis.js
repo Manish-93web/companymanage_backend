@@ -319,8 +319,8 @@ console.log('\n── 8. Every engine call site passes totalSalary ──')
 
     const ctrl = readCode('controllers/Salary.controller.js')
     const ctrlCalls = ctrl.match(/calculateSalaryStructure\([\s\S]{0,320}?\)\s*;?/g) || []
-    assert(ctrlCalls.length === 4,
-        'Salary.controller.js has 4 engine calls (create / update / ctc-preview / preview-breakup)',
+    assert(ctrlCalls.length === 5,
+        'Salary.controller.js has 5 engine calls (create / update / ctc-preview / preview-breakup / bulk-onboard quick-assign)',
         `found ${ctrlCalls.length} — ctc-preview is easy to forget: it is the one that made this check fail`)
     assert(ctrlCalls.every(c => /totalSalary/.test(c)),
         'every Salary.controller.js engine call passes a total')
@@ -418,10 +418,13 @@ console.log('\n── 11. baseType survives the read projections ──')
 
     const salaryCtrl = readCode('controllers/Salary.controller.js')
     const adminCtrl = readCode('controllers/Admin.controller.js')
-    assert((salaryCtrl.match(/select:\s*SALARY_LINE_DISPLAY_FIELDS/g) || []).length === 2,
-        'both Salary.controller.js display reads use it (list + single record)')
-    assert((adminCtrl.match(/select:\s*SALARY_LINE_DISPLAY_FIELDS/g) || []).length === 1,
-        'the Admin twin uses it too',
+    assert((salaryCtrl.match(/select:\s*SALARY_LINE_DISPLAY_FIELDS/g) || []).length === 4,
+        'all 4 Salary.controller.js display reads use it (list + meta aggregate + export + single record)',
+        'the meta-aggregate leanSalaries scan used to select only \'name type\', so isBasicLine\'s ' +
+        'category match (a renamed Basic Pay component) silently fell back to the name regex in the ' +
+        'list footer/column totals even though the per-row query populated it correctly')
+    assert((adminCtrl.match(/select:\s*SALARY_LINE_DISPLAY_FIELDS/g) || []).length === 2,
+        'the Admin twin uses it too (list + meta aggregate)',
         'twin drift is how the Admin list ends up mislabelling rupees as a percentage')
     for (const [name, src] of [['Salary', salaryCtrl], ['Admin', adminCtrl]]) {
         assert(!/select:\s*'name type calcType'/.test(src),
@@ -459,9 +462,17 @@ console.log('\n── 13. The preview endpoint ──')
     assert(/guardOrgScope\(req,\s*res,\s*orgID\)/.test(ctrl.slice(ctrl.indexOf('HandleSalaryBreakupPreview'))),
         'and org-scope guarded — it prices another company\'s components otherwise')
     const body = ctrl.slice(ctrl.indexOf('HandleSalaryBreakupPreview'))
+    // `baseType === 'TotalSalary'` still identifies the components counted into
+    // totalBasedComponents (what gates the warning panel at all), but allocatedAmount itself
+    // must NOT be limited to that subset — see the next assert. Comparing only the % of Total
+    // Salary lines against the whole totalSalary flagged every ordinary mixed structure (Basic
+    // % of Total + HRA % of Basic + a Flat allowance — §13 of the how-it-works doc's own worked
+    // example) as "50% unallocated" even when it priced exactly onto the CTC.
     assert(/baseType === 'TotalSalary'/.test(body),
-        'reconciliation counts only components priced OFF the total',
-        'counting Flat amounts too would show a permanent bogus shortfall on ordinary structures')
+        'totalBasedComponents still identifies the % of Total Salary lines, for the gate/count')
+    assert(/computeSalaryCtc\(orgID,\s*usedSets/.test(body),
+        'but allocatedAmount reconciles against the FULL priced structure (gross + employer statutory), not just those lines',
+        'a totalBased-only sum false-flags every structure that also uses Flat / % of components earnings')
     // Reconciled in rupees, not by summing percentages. An overridden component is pinned to an
     // amount and has no meaningful percentage, so a percent-sum both under-counts what it
     // consumes and reports "90% allocated" on a structure that allocates the total exactly.

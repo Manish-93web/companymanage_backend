@@ -255,7 +255,7 @@ export const TEMPLATE_VARIABLE_REGISTRY = [
         label: 'Company Name',
         key: 'company_name',
         description: 'Name of the employing organisation',
-        example: 'Digital BrandAI Pvt Ltd',
+        example: 'DigitalBrandAI Technologies Pvt Ltd',
         type: 'string',
     },
     {
@@ -353,10 +353,80 @@ export const getAllVariableKeys = () => TEMPLATE_VARIABLE_REGISTRY.map(v => v.ke
  * Returns the registry grouped by group name — used by VariableSelectorPanel.
  * @returns {Object} { 'Employee': [...], 'Payroll': [...], ... }
  */
-export const getRegistryByGroup = () => {
-    return TEMPLATE_VARIABLE_REGISTRY.reduce((acc, variable) => {
+export const getRegistryByGroup = (variables = TEMPLATE_VARIABLE_REGISTRY) => {
+    return variables.reduce((acc, variable) => {
         if (!acc[variable.group]) acc[variable.group] = [];
         acc[variable.group].push(variable);
         return acc;
     }, {});
+};
+
+// Prompt field types that resolve to a single printable placeholder. `salaryComponents`
+// renders a whole table (via the salaryAnnexure block, not a `{{key}}`), so it has no
+// standalone merge field to offer here — same reason the resolver itself only exposes it
+// through `ctc_rows`/`ctc_*` keys, never as `{{revised_structure}}`.
+const PROMPT_FIELD_TYPE_MAP = { currency: 'currency', date: 'date', text: 'string', number: 'number' };
+
+// Mirrors VariableResolver.service.js's own INCREMENT_REVISED_KEY gate: a letter type only
+// gets the increment_* comparison fields once it declares `revised_structure`, because
+// that's the one field that actually makes the increment context resolve.
+const INCREMENT_REVISED_KEY = 'revised_structure';
+const INCREMENT_VARIABLES = [
+    { group: 'Increment', label: 'Previous Annual CTC', key: 'increment_old_ctc_annual', description: 'Annual CTC before this revision', example: '₹18,00,000', type: 'currency' },
+    { group: 'Increment', label: 'Revised Annual CTC', key: 'increment_new_ctc_annual', description: 'Annual CTC after this revision', example: '₹21,60,000', type: 'currency' },
+    { group: 'Increment', label: 'Previous Monthly Gross', key: 'increment_old_gross_monthly', description: 'Monthly gross salary before this revision', example: '₹1,48,200', type: 'currency' },
+    { group: 'Increment', label: 'Revised Monthly Gross', key: 'increment_new_gross_monthly', description: 'Monthly gross salary after this revision', example: '₹1,78,200', type: 'currency' },
+    { group: 'Increment', label: 'Increment %', key: 'increment_percent', description: 'Percentage increase, computed on annual CTC', example: '13%', type: 'string' },
+    { group: 'Increment', label: 'Total Annual Compensation (incl. bonus)', key: 'ctc_total_with_bonus_annual', description: 'Revised annual CTC plus this round\'s bonus, if any', example: '₹22,20,000', type: 'currency' },
+];
+
+/**
+ * The registry for ONE letter type — the static catalogue above, plus that type's own
+ * prompt fields (so a bespoke field like a client's "Bonus" or "Arrears from" shows up in
+ * the picker the moment someone adds it on the Letter Types screen, no code change needed)
+ * and, for increment-style letters, the computed comparison fields.
+ *
+ * This is what makes the merge-field picker usable by a non-technical HR admin: the static
+ * list alone only covers fields every letter type shares, never the ones specific to a
+ * client's own letter.
+ */
+export const getRegistryForLetterType = (letterType) => {
+    const promptFields = letterType?.promptFields || [];
+    const staticKeys = new Set(getAllVariableKeys());
+    const extra = [];
+
+    for (const field of promptFields) {
+        const mapped = PROMPT_FIELD_TYPE_MAP[field?.type];
+        // Already in the static list (e.g. every letter type's own `effective_date`) —
+        // skip the duplicate rather than showing the same field under two groups.
+        if (!mapped || !field.key || staticKeys.has(field.key)) continue;
+        extra.push({
+            group: 'This Letter’s Fields',
+            label: field.label || field.key,
+            key: field.key,
+            description: field.helpText || `Answered at issue time (${field.type})`,
+            example: '',
+            type: mapped,
+        });
+        // The amount-in-words companion the resolver actually produces for every currency
+        // field — genuinely printable in body text, unlike the `_raw` number used only
+        // inside {{#if}} guards, which isn't offered here to keep the list non-technical.
+        if (field.type === 'currency') {
+            extra.push({
+                group: 'This Letter’s Fields',
+                label: `${field.label || field.key} (in words)`,
+                key: `${field.key}_words`,
+                description: `${field.label || field.key}, spelled out`,
+                example: 'Sixty Thousand Rupees Only',
+                type: 'string',
+            });
+        }
+    }
+
+    if (promptFields.some(f => f?.key === INCREMENT_REVISED_KEY)) {
+        extra.push(...INCREMENT_VARIABLES);
+    }
+
+    const variables = [...TEMPLATE_VARIABLE_REGISTRY, ...extra];
+    return { flat: variables, grouped: getRegistryByGroup(variables) };
 };

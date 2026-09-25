@@ -16,6 +16,7 @@ import {
 } from '../config/enums.js';
 import { isBeforeToday, istStartOfToday } from '../utils/istDate.js';
 import { applyRelieveSideEffects } from '../utils/separationEffects.js';
+import { bindOpenAssetAssignmentsToChecklistItems } from '../utils/exitAssetBinding.js';
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -365,11 +366,16 @@ export const HandleHRInitiateResignation = async (req, res) => {
         // Auto-create exit checklist
         const existingChecklist = await ExitChecklist.findOne({ resignation: resignation._id });
         if (!existingChecklist) {
+            const checklistItems = await bindOpenAssetAssignmentsToChecklistItems(
+                DEFAULT_CHECKLIST_ITEMS.map(i => ({ ...i, status: 'Pending' })),
+                employeeId,
+                employee.organizationID
+            );
             await ExitChecklist.create({
                 employee:       employeeId,
                 resignation:    resignation._id,
                 organizationID: employee.organizationID,
-                items:          DEFAULT_CHECKLIST_ITEMS.map(i => ({ ...i, status: 'Pending' })),
+                items:          checklistItems,
                 overallStatus:  'Pending'
             });
         }
@@ -587,11 +593,16 @@ export const HandleAcceptResignation = async (req, res) => {
         // Auto-create exit checklist if not already present
         const existingChecklist = await ExitChecklist.findOne({ resignation: resignation._id });
         if (!existingChecklist) {
+            const checklistItems = await bindOpenAssetAssignmentsToChecklistItems(
+                DEFAULT_CHECKLIST_ITEMS.map(i => ({ ...i, status: 'Pending' })),
+                resignation.employee._id,
+                resignation.organizationID
+            );
             await ExitChecklist.create({
                 employee:       resignation.employee._id,
                 resignation:    resignation._id,
                 organizationID: resignation.organizationID,
-                items:          DEFAULT_CHECKLIST_ITEMS.map(i => ({ ...i, status: 'Pending' })),
+                items:          checklistItems,
                 overallStatus:  'Pending'
             });
         }

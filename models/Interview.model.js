@@ -3,7 +3,7 @@ import { tenantModel } from '../utils/modelRegistry.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Interview — scheduling + structured scorecards for a JobApplication.
-//  Part of the Recruitment/ATS module (Phase 4). Interviewers are Digital BrandAI users
+//  Part of the Recruitment/ATS module (Phase 4). Interviewers are DigitalBrandAI users
 //  (Employee/HR); the candidate is external (notified by email).
 // ─────────────────────────────────────────────────────────────────────────────
 

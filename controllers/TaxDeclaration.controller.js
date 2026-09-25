@@ -9,6 +9,7 @@ import { computeTDSBreakdown } from "../utils/taxSlabs.js";
 import { getTaxConfig } from "../utils/taxConfigCache.js";
 import { isValidPAN } from "../utils/pan.js";
 import { saveFile } from "../utils/fileStore.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 import NotificationService from "../utils/NotificationService.js";
 
 // Section-wise caps (annual limits in INR); null = no statutory cap (HR approves what's valid)
@@ -339,7 +340,7 @@ export const HandleUploadProofDoc = async (req, res, options = {}) => {
         const item = declaration.declarations.id(itemId);
         if (!item) return res.status(404).json({ success: false, message: "Declaration item not found" });
 
-        // Persist the proof to disk storage, namespaced per declaration.
+        // Persist the proof (Azure Blob in prod, disk fallback), namespaced per declaration.
         const { ref: fileUrl } = await saveFile({
             buffer: req.file.buffer, category: 'tax-proofs', subpath: String(declarationId),
             originalname: req.file.originalname, contentType: req.file.mimetype,
@@ -393,6 +394,7 @@ export const HandleGetAllDeclarations = async (req, res) => {
                 .lean(),
             TaxDeclaration.countDocuments(query)
         ]);
+        await fillDeputedHostFields(declarations.map(d => d.employee).filter(Boolean));
 
         return res.status(200).json({
             success: true,

@@ -23,10 +23,10 @@ const parseTimeToMilliseconds = (timeString) => {
 // `tenantCode` (optional) pins the token to a dedicated-DB tenant. When present it is
 // validated against the X-Tenant-Code header on every request (see tenantTokenGuard)
 // so a mislaid/missing header fails loudly instead of silently hitting the wrong DB.
-export const GenerateJwtTokenAndSetCookiesEmployee = (res, EMid, EMrole, ORGID, tenantCode = null) => {
+export const GenerateJwtTokenAndSetCookiesEmployee = (res, EMid, EMrole, ORGID, tenantCode = null, tokenVersion = 0) => {
     // Get token expiration from env, default to '7d' if not set
     const tokenExpiration = process.env.JWT_EMPLOYEE_TOKEN_EXPIRATION || process.env.JWT_TOKEN_EXPIRATION || '7d'
-    const token = jwt.sign({ EMid, EMrole, ORGID, ...(tenantCode ? { tenantCode } : {}) }, process.env.JWT_SECRET, { expiresIn: tokenExpiration })
+    const token = jwt.sign({ EMid, EMrole, ORGID, tokenVersion, ...(tenantCode ? { tenantCode } : {}) }, process.env.JWT_SECRET, { expiresIn: tokenExpiration })
 
     // Convert expiration time to milliseconds for cookie maxAge
     const maxAge = parseTimeToMilliseconds(tokenExpiration)

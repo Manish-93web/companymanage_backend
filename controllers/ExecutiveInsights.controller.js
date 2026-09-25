@@ -23,6 +23,7 @@ import { StatutoryChallan } from '../models/StatutoryChallan.model.js';
 import { TDSChallan } from '../models/TDSChallan.model.js';
 import { ExecutiveScoreConfig, DEFAULT_EXECUTIVE_SCORE_CONFIG } from '../models/ExecutiveScoreConfig.model.js';
 import { ReportBuilderView } from '../models/ReportBuilderView.model.js';
+import { DEFAULT_EMPLOYMENT_TYPE } from '../config/enums.js';
 import { fetchAncestorOrganizationIds } from '../utils/hierarchy.js';
 // Org scoping MUST go through the shared resolver — this file's own comment block
 // warns that a second hand-rolled copy is how a cross-tenant read hole gets
@@ -40,7 +41,7 @@ import { computeEnrichedMonthlyAttendanceForEmployees } from '../utils/monthlyAt
 // that kind of report — it must go through this resolver, never a hand-rolled Deputation
 // query or a static Employee field (that field's own doc comment names the historical
 // `salaryOrganizationID: null` trap this resolver exists to prevent).
-import { payrollScopedEmployeeIDs, deputedInEmployeeIDs } from '../utils/assignmentResolver.js';
+import { payrollScopedEmployeeIDs, deputedInEmployeeIDs, resolveAssignmentsBulkForMonth } from '../utils/assignmentResolver.js';
 import { fillDeputedHostFields } from '../utils/deputationVisibility.js';
 import { getDepartmentDescendantIds } from '../utils/hierarchyHelpers.js';
 // Phase 3 "Cost by Organization"/"Cost by Department" sources reuse this handler verbatim —
@@ -49,6 +50,15 @@ import { getDepartmentDescendantIds } from '../utils/hierarchyHelpers.js';
 // there must never be re-derived).
 import { HandleCostByDimension } from './SalaryReports.controller.js';
 import emailService from '../utils/emailService.js';
+// Grievance analytics (GRIEVANCE_MODULE_PLAN.md §7.1/§7.2) — reuses the same pause-aware SLA
+// helpers Grievance.controller.js's own /list and /summary already use, so a figure here can
+// never silently drift from what those show. resolveManagedEmployeeIDs gives a manager's real
+// team size (legacy reporting fields + Team entity + host-manager deputations), the same
+// denominator the rest of this codebase's "per direct report" figures would use.
+import { Grievance } from '../models/Grievance.model.js';
+import { computeSlaState, resolutionHoursExcludingPause } from '../utils/caseSla.js';
+import { resolveManagedEmployeeIDs } from '../utils/managerTeamScope.js';
+import { Lookup } from '../models/Lookup.model.js';
 
 /** Safely convert a string id → ObjectId for use inside an aggregate() $match
  *  (aggregate() bypasses Mongoose's automatic query-casting) — same helper
@@ -161,8 +171,8 @@ export const HandleModuleStatus = async (req, res) => {
         return res.status(200).json({
             success: true,
             module: 'executive-insights',
-            phase: 7,
-            message: 'Executive Insights is active. All six tabs are live, including the Favouritism and Neglect indices (interpretable, per-organization weights). Conflict Probability is still unavailable — it needs escalation/grievance records, and that module does not exist yet.',
+            phase: 8,
+            message: 'Executive Insights is active. All six tabs are live, including the Favouritism, Neglect and Conflict Probability indices (interpretable, per-organization weights). Conflict Probability is built from grievance records (GET /grievance-analytics) — its leave-rejection-gap factor ships weighted 0 pending an approvalHistory coverage backfill.',
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -213,37 +223,51 @@ export const HandlePayrollCostByDepartment = async (req, res) => {
         // cost from their home org's report — the exact bug [[project_deputation_salarycalc_duplicate]]
         // already fixed in SalaryCalculation.controller.js's list/lock/delete handlers via this
         // same $or; mirrored here rather than re-derived.
-        const runGroup = async (m, y) => SalaryCalculation.aggregate([
-            {
-                $match: {
-                    $or: [{ organizationID: { $in: orgObjectIds } }, { homeOrganizationID: { $in: orgObjectIds } }],
-                    month: m, year: y, totalEarnings: { $exists: true },
+        // Grouped in JS, not a raw $lookup/$group on the aggregation pipeline — a deputed
+        // employee genuinely has NO home-side `department` (their real one lives on the
+        // active Deputation's `hostDepartmentID` instead, by design). A raw $lookup keyed on
+        // `emp.department` groups them under null and they land in "Unassigned" even though
+        // the $or match above correctly surfaced their payroll cost. `fillDeputedHostFields`
+        // is this codebase's own established fallback for exactly this (see its doc comment
+        // in utils/deputationVisibility.js, and SalaryReports.controller.js's loadEmployeeMap
+        // for the same pattern already used by every other department-grouped report here).
+        const runGroup = async (m, y) => {
+            const calcs = await SalaryCalculation.find({
+                $or: [{ organizationID: { $in: orgObjectIds } }, { homeOrganizationID: { $in: orgObjectIds } }],
+                month: m, year: y, totalEarnings: { $exists: true },
+            })
+                .select('employee totalEarnings overtimePay reimbursementAmount statutory.totalEmployerStatutory statutory.totalEmployeeStatutory')
+                .lean();
+            if (!calcs.length) return [];
+
+            const employees = await Employee.find({ _id: { $in: calcs.map(c => c.employee) } })
+                .populate('department', 'name')
+                .select('department')
+                .lean();
+            await fillDeputedHostFields(employees);
+            const deptById = new Map(employees.map(e => [String(e._id), e.department]));
+
+            const groups = new Map();
+            for (const c of calcs) {
+                const dept = deptById.get(String(c.employee));
+                const key = dept?._id ? String(dept._id) : 'unassigned';
+                if (!groups.has(key)) {
+                    groups.set(key, {
+                        departmentId: dept?._id || null,
+                        department: dept?.name || 'Unassigned',
+                        totalPayroll: 0, otCost: 0, statutoryCost: 0, employeeCount: 0,
+                    });
                 }
-            },
-            { $lookup: { from: 'employees', localField: 'employee', foreignField: '_id', as: 'emp' } },
-            { $unwind: '$emp' },
-            {
-                $group: {
-                    _id: '$emp.department',
-                    totalPayroll: { $sum: { $add: [{ $ifNull: ['$totalEarnings', 0] }, { $ifNull: ['$statutory.totalEmployerStatutory', 0] }, { $ifNull: ['$reimbursementAmount', 0] }] } },
-                    otCost: { $sum: { $ifNull: ['$overtimePay', 0] } },
-                    statutoryCost: { $sum: { $add: [{ $ifNull: ['$statutory.totalEmployeeStatutory', 0] }, { $ifNull: ['$statutory.totalEmployerStatutory', 0] }] } },
-                    employeeCount: { $sum: 1 },
-                }
-            },
-            { $lookup: { from: 'departments', localField: '_id', foreignField: '_id', as: 'dept' } },
-            { $unwind: { path: '$dept', preserveNullAndEmptyArrays: true } },
-            {
-                $project: {
-                    _id: 0,
-                    departmentId: '$_id',
-                    department: { $ifNull: ['$dept.name', 'Unassigned'] },
-                    totalPayroll: 1, otCost: 1, statutoryCost: 1, employeeCount: 1,
-                    costPerEmployee: { $cond: [{ $eq: ['$employeeCount', 0] }, 0, { $divide: ['$totalPayroll', '$employeeCount'] }] },
-                }
-            },
-            { $sort: { totalPayroll: -1 } },
-        ]);
+                const g = groups.get(key);
+                g.totalPayroll += (c.totalEarnings || 0) + (c.statutory?.totalEmployerStatutory || 0) + (c.reimbursementAmount || 0);
+                g.otCost += (c.overtimePay || 0);
+                g.statutoryCost += (c.statutory?.totalEmployeeStatutory || 0) + (c.statutory?.totalEmployerStatutory || 0);
+                g.employeeCount += 1;
+            }
+            return [...groups.values()]
+                .map(g => ({ ...g, costPerEmployee: g.employeeCount === 0 ? 0 : g.totalPayroll / g.employeeCount }))
+                .sort((a, b) => b.totalPayroll - a.totalPayroll);
+        };
 
         const prevMonth = month === 1 ? 12 : month - 1;
         const prevYear = month === 1 ? year - 1 : year;
@@ -1765,16 +1789,16 @@ export const HandlePortfolioStatusDetail = async (req, res) => {
             processedEmployeeIds.add(String(emp._id));
             if (view === 'processed') {
                 rows.push({
-                    empCode: emp.empCode || '', name: nameOf(emp),
+                    _id: String(emp._id), empCode: emp.empCode || '', name: nameOf(emp),
                     currentStatus: emp.status || 'Unknown',
                     netPay: round2(Number(c.finalPayableSalary ?? c.netPay) || 0),
                 });
             } else if (view === 'pf-missing' && isPfMemberCalc(c) && !emp.uanNumber) {
-                rows.push({ empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
+                rows.push({ _id: String(emp._id), empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
             } else if (view === 'esi-missing' && isEsiMemberCalc(c) && !emp.esiNumber) {
-                rows.push({ empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
+                rows.push({ _id: String(emp._id), empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
             } else if (view === 'pan-missing' && !PAN_REGEX.test((emp.panNumber || '').toUpperCase())) {
-                rows.push({ empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
+                rows.push({ _id: String(emp._id), empCode: emp.empCode || '', name: nameOf(emp), currentStatus: emp.status || 'Unknown' });
             }
         }
         rows.sort((a, b) => a.name.localeCompare(b.name));
@@ -1782,10 +1806,38 @@ export const HandlePortfolioStatusDetail = async (req, res) => {
         let activeNotProcessed = [];
         if (view === 'processed') {
             const activeNow = await Employee.find({ organizationID: { $in: orgObjectIds }, status: 'Active' })
-                .select('firstname lastname empCode').lean();
-            activeNotProcessed = activeNow
-                .filter(e => !processedEmployeeIds.has(String(e._id)))
-                .map(e => ({ empCode: e.empCode || '', name: nameOf(e) }))
+                .select('firstname lastname empCode organizationID').lean();
+            const gapEmployees = activeNow.filter(e => !processedEmployeeIds.has(String(e._id)));
+
+            // Per §15.3 (see this file's own top-of-file note on assignmentResolver.js), the
+            // ONLY sanctioned way to explain "why isn't this active employee in this period's
+            // payroll" with a deputation reason is resolveAssignmentsBulkForMonth — never a
+            // hand-rolled Deputation query. payrollOrgID (not workingOrgID) is the org whose
+            // SalaryCalculation this employee actually landed in, matching how `processed`
+            // above is grouped (by organizationID = billing org).
+            const assignments = gapEmployees.length
+                ? await resolveAssignmentsBulkForMonth(gapEmployees, month, year)
+                : new Map();
+            const isDeputedElsewhere = (e) => {
+                const r = assignments.get(String(e._id));
+                return r?.isDeputed && String(r.payrollOrgID) !== String(e.organizationID) ? r : null;
+            };
+            const payrollOrgIds = [...new Set(
+                gapEmployees.map(isDeputedElsewhere).filter(Boolean).map(r => String(r.payrollOrgID))
+            )];
+            const payrollOrgNameById = payrollOrgIds.length
+                ? new Map((await Organization.find({ _id: { $in: payrollOrgIds.map(toObjectId) } }).select('name').lean())
+                    .map(o => [String(o._id), o.name]))
+                : new Map();
+
+            activeNotProcessed = gapEmployees
+                .map(e => {
+                    const r = isDeputedElsewhere(e);
+                    return {
+                        empCode: e.empCode || '', name: nameOf(e),
+                        reason: r ? `Deputed Out to ${payrollOrgNameById.get(String(r.payrollOrgID)) || 'another organization'}` : null,
+                    };
+                })
                 .sort((a, b) => a.name.localeCompare(b.name));
         }
 
@@ -1819,7 +1871,7 @@ const MIN_DECISIONS_FOR_COMPARISON = 3;
 
 /**
  * Resolve the scoring weights for an org: its own config, else the nearest ancestor's, else
- * Digital BrandAI's documented defaults. Same exact-org → ancestor → default chain LeaveType and
+ * DigitalBrandAI's documented defaults. Same exact-org → ancestor → default chain LeaveType and
  * StatutoryConfig already use, so a child company inherits the group's policy for free and a
  * brand-new org still gets working numbers instead of a disabled screen.
  *
@@ -1834,6 +1886,7 @@ const resolveScoreConfig = async (organizationID) => {
         minCoveragePctForScoring: doc.minCoveragePctForScoring ?? DEFAULT_EXECUTIVE_SCORE_CONFIG.minCoveragePctForScoring,
         favouritism: { ...DEFAULT_EXECUTIVE_SCORE_CONFIG.favouritism, ...(doc.favouritism || {}) },
         neglect: { ...DEFAULT_EXECUTIVE_SCORE_CONFIG.neglect, ...(doc.neglect || {}) },
+        conflict: { ...DEFAULT_EXECUTIVE_SCORE_CONFIG.conflict, ...(doc.conflict || {}) },
         bands: { ...DEFAULT_EXECUTIVE_SCORE_CONFIG.bands, ...(doc.bands || {}) },
     });
     if (!organizationID) return { config: DEFAULT_EXECUTIVE_SCORE_CONFIG, source: 'default', sourceOrgID: null };
@@ -2320,10 +2373,396 @@ export const HandleManagerBehaviour = async (req, res) => {
                         minCoveragePctRequired: scoreConfig.minCoveragePctForScoring,
                     },
                     interpretation: 'Rule-based heuristics, not validated predictions — there are no labelled outcomes in this product to validate against. Every score ships the factors that produced it; weights are configurable per organization.',
-                    // Still genuinely blocked, and said so rather than quietly missing.
+                    // No longer blocked — the Grievance module now exists — but it is computed
+                    // from a different, grievance-shaped dataset, so it lives on its own
+                    // endpoint rather than being bolted onto this leave-shaped one.
                     unavailable: {
-                        conflictProbability: 'Needs escalation / grievance records — that module does not exist yet (Tier C).',
+                        conflictProbability: 'See GET /executive-insights/grievance-analytics — built from grievance records, not leave decisions, so it is not one of the columns here.',
                     },
+                },
+                pagination: paginate
+                    ? { total, page: pageNum, limit: limitNum, pages: Math.ceil(total / limitNum) || 1 }
+                    : { total, page: 1, limit: total || 1, pages: 1 },
+            },
+        });
+    } catch (err) {
+        return sendErr(res, err);
+    }
+};
+
+/**
+ * Per-manager leave-approval-rate spread — the SAME comparison HandleManagerBehaviour's
+ * Fairness view shows (`approvalSpreadPts`), computed standalone so Conflict Probability's
+ * optional leave-rejection-gap factor (GRIEVANCE_MODULE_PLAN.md §7.2, shipped weighted 0 by
+ * default — see ExecutiveScoreConfig.model.js's own comment on why) can reuse the signal
+ * without HandleGrievanceAnalytics re-deriving the whole Leave aggregation from scratch, and
+ * without reshaping HandleManagerBehaviour itself to expose it. A trimmed copy of that
+ * handler's own pipeline — same window/comparison-threshold definitions — kept only down to
+ * the one number this needs, restricted to Manager-type approvers (the only ones Conflict
+ * Probability can name).
+ */
+const computeManagerApprovalFacts = async (orgObjectIds, windowStart, windowEnd) => {
+    const rows = await Leave.aggregate([
+        { $match: { organizationID: { $in: orgObjectIds }, 'approvalHistory.0': { $exists: true } } },
+        { $unwind: '$approvalHistory' },
+        { $match: { 'approvalHistory.approvedByType': 'Manager', 'approvalHistory.at': { $gte: windowStart, $lte: windowEnd } } },
+        {
+            $group: {
+                _id: { by: '$approvalHistory.approvedBy', employee: '$employee' },
+                decisions: { $sum: 1 },
+                approved: { $sum: { $cond: [{ $eq: ['$approvalHistory.status', 'Approved'] }, 1, 0] } },
+            },
+        },
+        { $group: { _id: '$_id.by', perEmployee: { $push: { decisions: '$decisions', approved: '$approved' } } } },
+    ]);
+
+    const spreadByManager = new Map();
+    for (const r of rows) {
+        const rates = (r.perEmployee || [])
+            .filter(p => p.decisions >= MIN_DECISIONS_FOR_COMPARISON)
+            .map(p => round2((p.approved / p.decisions) * 100));
+        if (rates.length < 2) continue;
+        spreadByManager.set(String(r._id), round2(Math.max(...rates) - Math.min(...rates)));
+    }
+    return spreadByManager;
+};
+
+/**
+ * GET /api/v1/executive-insights/grievance-analytics
+ *     ?organizationID=&month=&year=&periodMonths=&page=&limit=&search=&report=
+ *
+ * Per-manager grievance facts — GRIEVANCE_MODULE_PLAN.md §7.1, the factual base Conflict
+ * Probability (§7.2) is built from, mirroring how /manager-behaviour returns per-approver leave
+ * facts before any score is computed on top of them.
+ *
+ * `report` (optional, only value so far: 'escalations-raised') — §7.3's docx-catalogue report,
+ * following `/attendance-patterns`'s multi-report convention: OMITTED stays this default
+ * per-manager shape; PROVIDED returns a flat list of escalated cases instead (early-returns
+ * before any of the per-manager compute below runs) — see that branch's own doc comment.
+ *
+ * Three DIFFERENT manager relationships are counted here and must never be added together:
+ * • grievances raised **against** the manager themselves (`againstEmployee`)
+ * • grievances raised by/about someone **on their team** (`raisedForEmployee`'s
+ *   `reportingManagerIDs`) — a separate, differently-meaning signal; a manager whose team
+ *   raises a lot of facilities complaints is not thereby a conflict risk.
+ * • cases the manager **handles** (`assignedTo`, `assignedToModel: 'Employee'`) — escalation
+ *   rate, SLA breach rate, avg resolution and reopen rate are all scoped to these.
+ *
+ * Confidential cases are excluded entirely by default (not just their `againstEmployee` field)
+ * — GRIEVANCE_MODULE_PLAN.md §4.3's "excluded from Conflict Probability's numerator by
+ * default" extended to the whole payload here: an Executive Insights viewer is not necessarily
+ * a GRIEVANCE_CONFIDENTIAL holder, and a per-manager COUNT of confidential cases is already an
+ * identification channel in a small team. Org-level opt-in:
+ * `ExecutiveScoreConfig.conflict.includeConfidentialGrievances` (default false).
+ *
+ * `meta.coverage.moduleFirstRecordAt` names how far back this org's Grievance data actually
+ * goes — a manager who joined before the module existed has no history, and a low/zero count
+ * must read as "not measured", not "clean" (§7.1's own `meta.coverage` requirement).
+ */
+export const HandleGrievanceAnalytics = async (req, res) => {
+    try {
+        const { orgIDs, error } = await resolveReportOrgIds(req, req.query.organizationID);
+        if (error) return res.status(403).json({ success: false, message: error });
+        const { month, year } = parseMonthYear(req);
+        const orgObjectIds = orgIDs.map(toObjectId);
+
+        const periodMonths = Math.min(12, Math.max(1, parseInt(req.query.periodMonths, 10) || 3));
+        const windowStart = new Date(Date.UTC(year, month - periodMonths, 1));
+        const windowEnd = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+
+        const { config: scoreConfig, source: scoreSource, sourceOrgID: scoreSourceOrgID } =
+            await resolveScoreConfig(req.query.organizationID || req.ORGID || null);
+        const cf = scoreConfig.conflict || DEFAULT_EXECUTIVE_SCORE_CONFIG.conflict;
+        const includeConfidential = !!cf.includeConfidentialGrievances;
+
+        // §7.3 — "Escalations Raised" (from the docx catalogue) as a `report=` value on this
+        // same endpoint, following the `/attendance-patterns` multi-report convention: OMITTED
+        // stays the default per-manager Conflict Probability rows above; PROVIDED switches to
+        // this one report's own row shape entirely (a flat list of escalated cases, not a
+        // per-manager rollup) and returns early — the per-manager compute below is skipped
+        // rather than wastefully run and discarded.
+        //
+        // ⚠️ This will always return empty until `PATCH /:id/escalate` exists — nothing in this
+        // codebase can set `escalationLevel` above 0 yet. Built now anyway (per explicit
+        // ordering) so it needs no further work once Escalation ships.
+        if (req.query.report === 'escalations-raised') {
+            const escMatch = {
+                organizationID: { $in: orgObjectIds },
+                escalationLevel: { $gt: 0 },
+                // Bound on WHEN the case was escalated, not when it was raised — a
+                // deliberately different window field than the per-manager view above, which
+                // is why this branch computes its own match rather than reusing `match` below.
+                escalatedAt: { $gte: windowStart, $lte: windowEnd },
+            };
+            if (!includeConfidential) escMatch.isConfidential = { $ne: true };
+
+            const { page, limit } = req.query;
+            const paginateEsc = page && limit;
+            const pageNumEsc = Math.max(1, parseInt(page, 10) || 1);
+            const limitNumEsc = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+
+            const allEscRows = await Grievance.find(escMatch)
+                .select('grievanceNo subject categoryCode priority status escalationLevel escalatedAt escalationReason assignedTo assignedToModel organizationID')
+                .sort({ escalatedAt: -1 })
+                .lean();
+
+            const escSearchTerm = (req.query.search || '').trim().toLowerCase();
+            const filteredEscRows = escSearchTerm
+                ? allEscRows.filter(r => (r.grievanceNo || '').toLowerCase().includes(escSearchTerm) || (r.subject || '').toLowerCase().includes(escSearchTerm))
+                : allEscRows;
+
+            const escTotal = filteredEscRows.length;
+            const escPageRows = paginateEsc ? filteredEscRows.slice((pageNumEsc - 1) * limitNumEsc, pageNumEsc * limitNumEsc) : filteredEscRows;
+
+            // Names resolved only for the PAGE being returned, same "resolve what you actually
+            // show" rule the rest of this file follows (e.g. the fairness comparison columns
+            // above).
+            const orgIdsOnPage = [...new Set(escPageRows.map(r => String(r.organizationID)).filter(Boolean))];
+            const categoryCodesOnPage = [...new Set(escPageRows.map(r => r.categoryCode).filter(Boolean))];
+            const employeeAssigneeIds = escPageRows.filter(r => r.assignedToModel === 'Employee').map(r => r.assignedTo).filter(Boolean);
+            const hrAssigneeIds = escPageRows.filter(r => r.assignedToModel === 'HumanResources').map(r => r.assignedTo).filter(Boolean);
+            const adminAssigneeIds = escPageRows.filter(r => r.assignedToModel === 'Admin').map(r => r.assignedTo).filter(Boolean);
+
+            const [orgs, categories, empDocs, hrDocs, adminDocs] = await Promise.all([
+                orgIdsOnPage.length ? Organization.find({ _id: { $in: orgIdsOnPage } }).select('name').lean() : [],
+                categoryCodesOnPage.length ? Lookup.find({ domain: 'grievance.category', code: { $in: categoryCodesOnPage } }).select('code label organizationID').lean() : [],
+                employeeAssigneeIds.length ? Employee.find({ _id: { $in: employeeAssigneeIds } }).select('firstname lastname').lean() : [],
+                hrAssigneeIds.length ? HumanResources.find({ _id: { $in: hrAssigneeIds } }).select('firstname lastname').lean() : [],
+                // Same dynamic-import convention HandleManagerBehaviour already uses for Admin —
+                // not every handler in this file needs it, so it isn't a static top-level import.
+                adminAssigneeIds.length ? import('../models/Admin.model.js').then(m => m.Admin.find({ _id: { $in: adminAssigneeIds } }).select('firstname lastname').lean()) : [],
+            ]);
+            const orgNameById = new Map(orgs.map(o => [String(o._id), o.name]));
+            // Org-specific override wins over the DigitalBrandAI-wide seed for the same code — same rule
+            // HandleGetGrievanceCategories/HandleExportGrievances in Grievance.controller.js
+            // both already apply.
+            const categoryLabelByCode = {};
+            for (const c of categories) {
+                if (!categoryLabelByCode[c.code] || c.organizationID) categoryLabelByCode[c.code] = c.label;
+            }
+            const assigneeNameById = new Map();
+            for (const d of [...empDocs, ...hrDocs, ...adminDocs]) {
+                assigneeNameById.set(String(d._id), `${d.firstname || ''} ${d.lastname || ''}`.trim());
+            }
+
+            const escRows = escPageRows.map(r => ({
+                grievanceID: String(r._id),
+                grievanceNo: r.grievanceNo,
+                subject: r.subject,
+                organizationName: orgNameById.get(String(r.organizationID)) || 'Unknown',
+                categoryLabel: categoryLabelByCode[r.categoryCode] || r.categoryCode,
+                priority: r.priority,
+                status: r.status,
+                escalationLevel: r.escalationLevel,
+                escalatedAt: r.escalatedAt,
+                escalationReason: r.escalationReason || null,
+                assigneeName: r.assignedTo ? (assigneeNameById.get(String(r.assignedTo)) || 'Unknown') : null,
+            }));
+
+            return res.status(200).json({
+                success: true,
+                data: escRows,
+                meta: {
+                    month, year, periodMonths,
+                    periodLabel: `${MONTH_LABELS[windowStart.getUTCMonth()]} ${windowStart.getUTCFullYear()} – ${MONTH_LABELS[month - 1]} ${year}`,
+                    window: { field: 'escalatedAt', note: 'Bound on WHEN the case was escalated, not when it was raised — a different window field than the per-manager Conflict Probability view this same endpoint returns by default.' },
+                    definitions: { escalationLevel: '0-based — 0 means never escalated (so never appears here); incremented by one each time the case is escalated.' },
+                    pagination: paginateEsc
+                        ? { total: escTotal, page: pageNumEsc, limit: limitNumEsc, pages: Math.ceil(escTotal / limitNumEsc) || 1 }
+                        : { total: escTotal, page: 1, limit: escTotal || 1, pages: 1 },
+                },
+            });
+        }
+
+        const match = { organizationID: { $in: orgObjectIds }, createdAt: { $gte: windowStart, $lte: windowEnd } };
+        if (!includeConfidential) match.isConfidential = { $ne: true };
+
+        const [docs, firstRecord] = await Promise.all([
+            Grievance.find(match)
+                .select('againstEmployee raisedForEmployee assignedTo assignedToModel status escalationLevel reopenCount createdAt resolvedAt pausedMs lastPausedAt respondDueAt resolveDueAt firstRespondedAt')
+                .lean(),
+            // Unbounded by the period window, org scope only — "does this module have any
+            // history at all" is a date, not a count, so it carries no re-identification risk
+            // and confidential cases are fine to include here.
+            Grievance.findOne({ organizationID: { $in: orgObjectIds } }).sort({ createdAt: 1 }).select('createdAt').lean(),
+        ]);
+
+        // Team attribution needs each raisedForEmployee's OWN reporting manager(s), batched
+        // once rather than resolved per-document. Direct `reportingManagerIDs`, not the fuller
+        // Team/deputation-aware `resolveManagedEmployeeIDs` — this is an analytics rollup
+        // attributing a grievance to a manager, not an approval-authority decision, so that
+        // extra machinery isn't earned here (it IS used below, for team SIZE, which is exactly
+        // an authority question — "how many people can this manager actually be judged over").
+        const raisedForIds = [...new Set(docs.map(d => String(d.raisedForEmployee || '')).filter(Boolean))];
+        const raisedForEmployees = raisedForIds.length
+            ? await Employee.find({ _id: { $in: raisedForIds } }).select('reportingManagerIDs').lean()
+            : [];
+        const managersByEmployee = new Map(raisedForEmployees.map(e => [String(e._id), (e.reportingManagerIDs || []).filter(Boolean).map(String)]));
+
+        const byManager = new Map();
+        const ensure = (id) => {
+            if (!byManager.has(id)) {
+                byManager.set(id, {
+                    against: 0, complainants: new Map(), team: 0,
+                    handled: 0, escalated: 0, slaBreached: 0, resolved: 0, resolutionHoursSum: 0, reopened: 0,
+                });
+            }
+            return byManager.get(id);
+        };
+
+        for (const doc of docs) {
+            if (doc.againstEmployee) {
+                const m = ensure(String(doc.againstEmployee));
+                m.against++;
+                const complainant = String(doc.raisedForEmployee || '');
+                if (complainant) m.complainants.set(complainant, (m.complainants.get(complainant) || 0) + 1);
+            }
+            for (const managerID of managersByEmployee.get(String(doc.raisedForEmployee || '')) || []) {
+                ensure(managerID).team++;
+            }
+            if (doc.assignedToModel === 'Employee' && doc.assignedTo) {
+                const m = ensure(String(doc.assignedTo));
+                m.handled++;
+                if (doc.escalationLevel > 0 || doc.status === 'escalated') m.escalated++;
+                const sla = computeSlaState(doc);
+                if (sla.respondBreached || sla.resolveBreached) m.slaBreached++;
+                if (['resolved', 'closed'].includes(doc.status)) {
+                    m.resolved++;
+                    const hrs = resolutionHoursExcludingPause(doc);
+                    if (hrs !== null) m.resolutionHoursSum += hrs;
+                }
+                if (doc.reopenCount > 0) m.reopened++;
+            }
+        }
+
+        const managerIds = [...byManager.keys()];
+        const leaveRejectionGapWeight = cf.leaveRejectionGapWeight || 0;
+        const [employees, teamSizePairs, approvalSpreadByManager] = await Promise.all([
+            managerIds.length ? Employee.find({ _id: { $in: managerIds } }).select('firstname lastname empCode').lean() : [],
+            Promise.all(managerIds.map(async id => [id, (await resolveManagedEmployeeIDs(id)).allIDs.length])),
+            leaveRejectionGapWeight > 0 ? computeManagerApprovalFacts(orgObjectIds, windowStart, windowEnd) : Promise.resolve(new Map()),
+        ]);
+        const nameById = new Map(employees.map(e => [String(e._id), `${`${e.firstname || ''} ${e.lastname || ''}`.trim()}${e.empCode ? ` (${e.empCode})` : ''}`]));
+        const teamSizeById = new Map(teamSizePairs);
+
+        const pct = (num, den) => den > 0 ? round2((num / den) * 100) : null;
+        let rows = managerIds.map(id => {
+            const m = byManager.get(id);
+            const complainantCounts = [...m.complainants.values()];
+            return {
+                managerID: id,
+                name: nameById.get(id) || 'Unknown',
+                teamSize: teamSizeById.get(id) || 0,
+                grievancesAgainst: m.against,
+                distinctComplainants: complainantCounts.length,
+                repeatComplainants: complainantCounts.filter(c => c >= 2).length,
+                grievancesByTeam: m.team,
+                handled: m.handled,
+                escalationRatePct: pct(m.escalated, m.handled),
+                slaBreachRatePct: pct(m.slaBreached, m.handled),
+                avgResolutionHours: m.resolved > 0 ? round2(m.resolutionHoursSum / m.resolved) : null,
+                reopenRatePct: pct(m.reopened, m.handled),
+            };
+        });
+
+        // ── Conflict Probability (Tier D) ───────────────────────────────────────────────
+        const minGrievances = cf.minGrievancesForConflictScore ?? 3;
+        for (const row of rows) {
+            if (!scoreConfig.scoresEnabled) {
+                row.conflictProbability = { value: null, band: null, factors: [], reason: 'Risk scoring is turned off for this organization' };
+                continue;
+            }
+            // Below the evidence bar, this is unmeasured, not "low conflict" — a manager with
+            // one grievance against them is not thereby cleared.
+            if (row.grievancesAgainst < minGrievances) {
+                row.conflictProbability = { value: null, band: null, factors: [], reason: `Fewer than ${minGrievances} grievances against them in this period` };
+                continue;
+            }
+            const spread = approvalSpreadByManager.get(row.managerID) ?? null;
+            row.conflictProbability = buildScore([
+                {
+                    key: 'againstPerTeamSize', label: 'Grievances against them, per direct report',
+                    raw: row.teamSize > 0 ? round2(row.grievancesAgainst / row.teamSize) : null, unit: 'per report',
+                    normalized: row.teamSize > 0 ? norm(row.grievancesAgainst / row.teamSize, cf.againstPerTeamSizeCap) : null,
+                    weight: cf.againstPerTeamSizeWeight,
+                },
+                {
+                    key: 'distinctComplainants', label: 'Distinct people who have raised a grievance against them',
+                    raw: row.distinctComplainants, unit: 'people',
+                    normalized: norm(row.distinctComplainants, cf.distinctComplainantsCap),
+                    weight: cf.distinctComplainantsWeight,
+                },
+                {
+                    key: 'repeatComplainants', label: 'Of those, how many raised more than once',
+                    raw: row.repeatComplainants, unit: 'people',
+                    normalized: norm(row.repeatComplainants, cf.repeatComplainantsCap),
+                    weight: cf.repeatComplainantsWeight,
+                },
+                {
+                    key: 'escalationRate', label: 'Share of cases they handle that get escalated',
+                    raw: row.escalationRatePct, unit: '%',
+                    normalized: row.escalationRatePct === null ? null : norm(row.escalationRatePct / 100, cf.escalationRateCap),
+                    weight: cf.escalationRateWeight,
+                },
+                {
+                    key: 'leaveRejectionGap', label: "Approval gap across their own team (from Leave Decision Behaviour)",
+                    raw: spread, unit: 'pts',
+                    normalized: norm(spread, cf.leaveRejectionGapCapPts),
+                    weight: leaveRejectionGapWeight,
+                },
+            ], scoreConfig.bands);
+            if (row.conflictProbability.value === null && !row.conflictProbability.reason) {
+                row.conflictProbability.reason = 'No factor was measurable for this manager in this period';
+            }
+        }
+
+        const searchTerm = (req.query.search || '').trim().toLowerCase();
+        if (searchTerm) rows = rows.filter(r => r.name.toLowerCase().includes(searchTerm));
+        rows.sort((a, b) => (b.conflictProbability?.value ?? -1) - (a.conflictProbability?.value ?? -1) || b.grievancesAgainst - a.grievancesAgainst);
+
+        const { page, limit } = req.query;
+        const paginate = page && limit;
+        const pageNum = Math.max(1, parseInt(page, 10) || 1);
+        const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 50));
+        const total = rows.length;
+        const pageRows = paginate ? rows.slice((pageNum - 1) * limitNum, pageNum * limitNum) : rows;
+
+        // Confidential cases excluded — a count, never the rows, suppressed below 3, same
+        // §3.3/§4.3 rule /list and /summary both already apply to their own equivalent count.
+        let confidentialExcluded = 0;
+        if (!includeConfidential) {
+            confidentialExcluded = await Grievance.countDocuments({ organizationID: { $in: orgObjectIds }, createdAt: { $gte: windowStart, $lte: windowEnd }, isConfidential: true });
+        }
+        if (confidentialExcluded < 3) confidentialExcluded = 0;
+
+        return res.status(200).json({
+            success: true,
+            data: pageRows,
+            meta: {
+                month, year, periodMonths,
+                periodLabel: `${MONTH_LABELS[windowStart.getUTCMonth()]} ${windowStart.getUTCFullYear()} – ${MONTH_LABELS[month - 1]} ${year}`,
+                managerCount: total,
+                totalGrievancesAgainst: rows.reduce((s, r) => s + r.grievancesAgainst, 0),
+                confidentialExcluded,
+                coverage: {
+                    moduleFirstRecordAt: firstRecord?.createdAt || null,
+                    note: firstRecord
+                        ? "A manager who joined before this date has no grievance history to measure — a low or zero count reads as \"not measured\", not \"clean\"."
+                        : 'No grievance has been raised in this organization yet — every figure below is unmeasured, not clean.',
+                },
+                definitions: {
+                    grievancesAgainst: 'Grievances where this manager is the named subject (againstEmployee).',
+                    grievancesByTeam: "Grievances raised by/about someone on this manager's team — a separate signal from grievancesAgainst; the two are never added together.",
+                    handled: 'Cases this manager is/was the assigned handler of — escalation/SLA/resolution/reopen rates are all scoped to these, not to grievancesAgainst.',
+                },
+                scoring: {
+                    enabled: !!scoreConfig.scoresEnabled,
+                    source: scoreSource, sourceOrgID: scoreSourceOrgID,
+                    config: cf,
+                    interpretation: 'A rule-based heuristic naming a person as a conflict risk on the basis of complaints against them — not a validated prediction. Always shown with its factor breakdown, never as a bare number.',
+                    leaveRejectionGapNote: leaveRejectionGapWeight > 0
+                        ? 'The leave-rejection-gap factor is weighted above 0 for this organization — note it rests on approvalHistory, which is only partially populated for older decisions (see the Leave Decision Behaviour view\'s own coverage figure).'
+                        : "The leave-rejection-gap factor is weighted 0 by default: it would rest on approvalHistory, which is only partially populated for older decisions, and a score naming someone a conflict risk should not rest on a partial denominator.",
                 },
                 pagination: paginate
                     ? { total, page: pageNum, limit: limitNum, pages: Math.ceil(total / limitNum) || 1 }
@@ -2338,7 +2777,7 @@ export const HandleManagerBehaviour = async (req, res) => {
 /**
  * GET /api/v1/executive-insights/score-config?organizationID=
  *
- * The resolved weights for an org plus WHERE they came from, and the Digital BrandAI defaults
+ * The resolved weights for an org plus WHERE they came from, and the DigitalBrandAI defaults
  * alongside — the settings screen needs both to show "you have changed this from the
  * default" honestly.
  */
@@ -2391,7 +2830,7 @@ export const HandleUpdateScoreConfig = async (req, res) => {
 
         const d = DEFAULT_EXECUTIVE_SCORE_CONFIG;
         const b = req.body || {};
-        const fv = b.favouritism || {}, ng = b.neglect || {}, bands = b.bands || {};
+        const fv = b.favouritism || {}, ng = b.neglect || {}, cf = b.conflict || {}, bands = b.bands || {};
 
         const update = {
             organizationID,
@@ -2410,6 +2849,20 @@ export const HandleUpdateScoreConfig = async (req, res) => {
                 avgHoldCapDays: clampNum(ng.avgHoldCapDays, 1, 365, d.neglect.avgHoldCapDays),
                 maxHoldCapDays: clampNum(ng.maxHoldCapDays, 1, 365, d.neglect.maxHoldCapDays),
             },
+            conflict: {
+                againstPerTeamSizeWeight: clampNum(cf.againstPerTeamSizeWeight, 0, 100, d.conflict.againstPerTeamSizeWeight),
+                distinctComplainantsWeight: clampNum(cf.distinctComplainantsWeight, 0, 100, d.conflict.distinctComplainantsWeight),
+                repeatComplainantsWeight: clampNum(cf.repeatComplainantsWeight, 0, 100, d.conflict.repeatComplainantsWeight),
+                escalationRateWeight: clampNum(cf.escalationRateWeight, 0, 100, d.conflict.escalationRateWeight),
+                leaveRejectionGapWeight: clampNum(cf.leaveRejectionGapWeight, 0, 100, d.conflict.leaveRejectionGapWeight),
+                againstPerTeamSizeCap: clampNum(cf.againstPerTeamSizeCap, 0.01, 100, d.conflict.againstPerTeamSizeCap),
+                distinctComplainantsCap: clampNum(cf.distinctComplainantsCap, 1, 1000, d.conflict.distinctComplainantsCap),
+                repeatComplainantsCap: clampNum(cf.repeatComplainantsCap, 1, 1000, d.conflict.repeatComplainantsCap),
+                escalationRateCap: clampNum(cf.escalationRateCap, 0.01, 1, d.conflict.escalationRateCap),
+                leaveRejectionGapCapPts: clampNum(cf.leaveRejectionGapCapPts, 1, 100, d.conflict.leaveRejectionGapCapPts),
+                minGrievancesForConflictScore: clampNum(cf.minGrievancesForConflictScore, 1, 1000, d.conflict.minGrievancesForConflictScore),
+                includeConfidentialGrievances: cf.includeConfidentialGrievances === undefined ? d.conflict.includeConfidentialGrievances : !!cf.includeConfidentialGrievances,
+            },
             bands: {
                 moderateBand: clampNum(bands.moderateBand, 0, 100, d.bands.moderateBand),
                 highBand: clampNum(bands.highBand, 0, 100, d.bands.highBand),
@@ -2421,10 +2874,15 @@ export const HandleUpdateScoreConfig = async (req, res) => {
             return res.status(400).json({ success: false, message: 'The High band must be above the Moderate band' });
         }
         // All-zero weights would leave nothing to compute; caught here instead of returning a
-        // null score the user has no way to explain.
+        // null score the user has no way to explain. Conflict's own check excludes
+        // leaveRejectionGapWeight — that factor is 0 BY DESIGN (see the model's own comment),
+        // so requiring it non-zero would force every org to misconfigure a gated factor just
+        // to save any other conflict weight at all.
         const fvSum = update.favouritism.approvalGapWeight + update.favouritism.turnaroundGapWeight;
         const ngSum = update.neglect.delayedShareWeight + update.neglect.avgHoldWeight + update.neglect.maxHoldWeight;
-        if (update.scoresEnabled && (fvSum <= 0 || ngSum <= 0)) {
+        const cfSum = update.conflict.againstPerTeamSizeWeight + update.conflict.distinctComplainantsWeight
+            + update.conflict.repeatComplainantsWeight + update.conflict.escalationRateWeight;
+        if (update.scoresEnabled && (fvSum <= 0 || ngSum <= 0 || cfSum <= 0)) {
             return res.status(400).json({ success: false, message: 'At least one factor in each score must have a weight above zero' });
         }
 
@@ -2503,7 +2961,7 @@ export const HandleEmployeeFacts = async (req, res) => {
         const EMP_SELECT = 'firstname lastname empCode department designation organizationID gender weeklyOffs weeklyOffVersions ' +
             'joiningDate lastWorkingDay separationStatus leaveBalance attendanceTracking attendanceTrackingVersions ' +
             'reportingManagerIDs weeklyOffEligibility panNumber bankAccountNumber ifscCode aadharNumber dateOfBirth ' +
-            'pfOptOut uanNumber epfNumber esiNumber';
+            'pfOptOut uanNumber epfNumber esiNumber employmentType payrollApplicable';
         const fetchEmployees = (matchExtra) => Employee.find({ status: 'Active', ...matchExtra, ...(searchMatch || {}) })
             .populate('department', 'name')
             .populate('designation', 'name')
@@ -2735,6 +3193,17 @@ export const HandleEmployeeFacts = async (req, res) => {
                 designation: e.designation?.name || 'Unassigned',
                 manager: managerName(e),
                 gender: e.gender || 'Unknown',
+                // Contractual basis. Never 'Unknown' — the field has a schema default, so an
+                // employee onboarded before it was captured genuinely IS recorded as Full-time
+                // rather than as missing data; saying 'Unknown' would invent a third state the
+                // database does not have.
+                employmentType: e.employmentType || DEFAULT_EMPLOYMENT_TYPE,
+                // "Will payroll run for this person at all" — the same `!== false` reading
+                // isPayrollApplicable/payrollApplicableFilter use, so grouping this column can
+                // never disagree with who the salary run actually picks up. Yes/No rather than a
+                // raw boolean: this is a groupable dimension, and a group header reading "false"
+                // is meaningless next to "Intern"/"Contract".
+                payrollApplicable: e.payrollApplicable === false ? 'No' : 'Yes',
                 joiningDate: e.joiningDate || null,
                 tenureBucket: tenureBucketFor(e.joiningDate),
                 lateMarks: acc.lateDays,
@@ -2777,8 +3246,13 @@ export const HandleEmployeeFacts = async (req, res) => {
         // `count` (headcount) is what employeeFactsColumns' `empCode` column's own
         // `aggregationFn: "count"` reads client-side — same dual-duty idiom, just server-side.
         if (req.query.groupBy) {
-            const groupBy = ['department', 'designation', 'manager'].includes(req.query.groupBy) ? req.query.groupBy : null;
-            if (!groupBy) return res.status(400).json({ success: false, message: 'groupBy must be department, designation or manager' });
+            // employmentType / payrollApplicable are plain string dimensions on the row, so
+            // aggregateReportBuilderRows groups them exactly like department/designation —
+            // this is what makes "how many interns / how many are payrolled" a TRUE total
+            // over the whole filtered set rather than a subtotal of the loaded page.
+            const GROUPABLE = ['department', 'designation', 'manager', 'employmentType', 'payrollApplicable'];
+            const groupBy = GROUPABLE.includes(req.query.groupBy) ? req.query.groupBy : null;
+            if (!groupBy) return res.status(400).json({ success: false, message: `groupBy must be one of: ${GROUPABLE.join(', ')}` });
             const groups = aggregateReportBuilderRows(
                 allRows, groupBy,
                 [
@@ -3075,6 +3549,7 @@ const REPORT_BUILDER_SOURCE_DEFS = {
             { key: 'empCode', header: 'Employee Code' }, { key: 'name', header: 'Employee Name' },
             { key: 'department', header: 'Department' }, { key: 'designation', header: 'Designation' },
             { key: 'manager', header: 'Manager' }, { key: 'gender', header: 'Gender' }, { key: 'tenureBucket', header: 'Tenure' },
+            { key: 'employmentType', header: 'Employment Type' }, { key: 'payrollApplicable', header: 'Payroll Applicable' },
             { key: 'lateMarks', header: 'Late Marks' }, { key: 'avgLateMinutes', header: 'Avg Late Minutes' },
             { key: 'earlyExitCount', header: 'Early Exits' }, { key: 'avgEarlyMinutes', header: 'Avg Early Minutes' },
             { key: 'leaveDays', header: 'Leave Days' }, { key: 'sandwichedOffDays', header: 'Sandwiched Off-Days' },

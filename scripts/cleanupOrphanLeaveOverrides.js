@@ -17,7 +17,7 @@ import dotenv from "dotenv";
 import { Employee } from "../models/Employee.model.js";
 import { Attendance } from "../models/Attendance.model.js";
 import { Leave } from "../models/Leave.model.js";
-import { buildOnLeaveStatusResolver } from "../utils/leaveStatus.js";
+import { buildOnLeaveStatusResolverForEmployees } from "../utils/leaveStatus.js";
 
 dotenv.config();
 const APPLY = process.argv.includes("--fix");
@@ -43,9 +43,11 @@ const run = async () => {
     // 2. Resolve each involved employee's org + on-leave status set (hierarchy-aware).
     const empIds = [...new Set(overrides.map(o => o.employee.toString()))];
     const emps = await Employee.find({ _id: { $in: empIds } }).select("organizationID empCode firstname").lean();
-    const empOrg = new Map(emps.map(e => [e._id.toString(), (e.organizationID?._id || e.organizationID)?.toString()]));
     const empLabel = new Map(emps.map(e => [e._id.toString(), `${e.empCode || ""} ${e.firstname || ""}`.trim()]));
-    const resolver = await buildOnLeaveStatusResolver([...new Set([...empOrg.values()].filter(Boolean))]);
+    // Per-EMPLOYEE: a deputed employee's on-leave statuses come from their `leavePolicyOrgID`.
+    // This script DELETES overrides that look orphaned, so resolving the wrong status set here
+    // would drop overrides that are in fact backed by a counting leave.
+    const resolver = await buildOnLeaveStatusResolverForEmployees(emps);
 
     // 3. Pull each employee's on-leave leaves once, index day-covered set per employee.
     const leaves = await Leave.find({ employee: { $in: empIds } })
@@ -53,7 +55,7 @@ const run = async () => {
     const coveredByEmp = new Map(); // empId → Set<'YYYY-MM-DD'>
     for (const l of leaves) {
         const eid = l.employee.toString();
-        if (!resolver(empOrg.get(eid)).includes(l.status)) continue; // only count on-leave statuses
+        if (!resolver(eid).includes(l.status)) continue; // only count on-leave statuses
         if (!coveredByEmp.has(eid)) coveredByEmp.set(eid, new Set());
         const set = coveredByEmp.get(eid);
         let cur = new Date(Date.UTC(new Date(l.startdate).getUTCFullYear(), new Date(l.startdate).getUTCMonth(), new Date(l.startdate).getUTCDate()));

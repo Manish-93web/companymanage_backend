@@ -1,8 +1,11 @@
+import mongoose from "mongoose"
 import { SalaryRevision } from "../models/SalaryRevision.model.js"
 import { Salary } from "../models/Salary.model.js"
 import { Employee } from "../models/Employee.model.js"
 import { resolveScopedOrgIds, resolveListOrgIds } from "../utils/orgScopeGuard.js"
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
+import { deputedInEmployeeIDs } from "../utils/assignmentResolver.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { logAction } from "../utils/logger.js"
 // Reused, not reimplemented: these are the exact calls HandleCreateSalary/HandleUpdateSalary
 // make to price ctcMonthly/ctcAnnual/statutoryDeductions, so a record written by a revision
@@ -174,10 +177,27 @@ const buildRevisionDraft = async (req, {
         return { error: "The revised structure prices to ₹0 — check the component amounts" }
     }
 
+    // Employer cost + the statutory lines this structure implies. Computed for the PREVIEW, not
+    // only on approval, so the grid can show gross → deductions → statutory → net → CTC before
+    // anybody commits. Never fatal: a missing StatutoryConfig returns null and the grid simply
+    // shows "—" for those columns rather than blocking a revision over a display figure.
+    let ctcFigures = null
+    try {
+        ctcFigures = await computeSalaryCtc(
+            employee.organizationID,
+            priced.usedSets,
+            await employeeStatutoryFlags(employee),
+        )
+    } catch { ctcFigures = null }
+
     return {
         employee,
         oldCTC,
         newCTC: priced.ctc,
+        ctcFigures,
+        // Earnings only — `priced.ctc` is the same figure the grid already shows as New CTC,
+        // but the grid needs gross separately to show what the deductions come OUT of.
+        grossEarnings: round2((priced.basicpay || 0) + (priced.bonuses || 0)),
         oldTotalSalary,
         newTotalSalary: newTotal,
         oldSalarySets,
@@ -213,9 +233,19 @@ const buildRevisionDraft = async (req, {
  */
 const blockingRevisionConflict = ({ existing, oldCTC, newCTC, effDate }) => {
     if (existing) {
-        return existing.status === "Applied"
-            ? `An Applied revision already exists for ${effDate.toDateString()}. Past payroll for that date has been issued — use a different effective date.`
-            : `A ${existing.status} revision already exists for ${effDate.toDateString()}. Approve/reject it first.`
+        const on = effDate.toDateString()
+        // One message per status. "Approve/reject it first" used to be shown for Approved rows
+        // too, which sends HR hunting for buttons that aren't there: both handlers refuse
+        // anything that isn't Pending, and an Approved revision has already been written to the
+        // employee's live Salary doc — the only ways out are editing/deleting it (needs
+        // PAYROLL_REVISE_OVERRIDE) or picking a different date.
+        if (existing.status === "Applied") {
+            return `An Applied revision already exists for ${on}. Past payroll for that date has been issued — use a different effective date.`
+        }
+        if (existing.status === "Approved") {
+            return `An Approved revision already exists for ${on} — it is already live on this employee's salary. Edit or delete that revision, or use a different effective date.`
+        }
+        return `A Pending revision already exists for ${on}. Approve or reject it first.`
     }
     if (oldCTC > 0 && round2(oldCTC) === round2(newCTC)) {
         return `No change — old and new CTC are both ₹${round2(newCTC)}.`
@@ -372,8 +402,22 @@ export const HandleBulkRequestSalaryRevision = async (req, res) => {
                 oldTotalSalary: built.oldTotalSalary,
                 newTotalSalary: built.newTotalSalary,
                 components: built.components,
+                // The full money picture for the preview grid, not just the CTC headline.
+                // `components` already carries the org's own structural deductions (they come
+                // back with `type: 'Deduction'`); these are the STATUTORY lines on top, which
+                // live in statutoryEngine and were previously computed only when a revision was
+                // APPROVED — so HR approved a CTC without ever seeing the PF/ESI/PT/TDS it
+                // implies. Same helper the Salaries screen uses, so the two cannot disagree.
+                ctcMonthly: built.ctcFigures?.ctcMonthly ?? null,
+                statutoryDeductions: built.ctcFigures?.statutoryDeductions || [],
+                grossEarnings: built.grossEarnings ?? null,
                 warnings: built.warnings,
                 error: conflict || null,
+                // Only set for the "an existing revision is in the way" conflict, never the
+                // "no change" one (which has no revision to point at). Lets the roster grid
+                // link straight to the blocking row instead of making HR go find it by hand.
+                conflictRevisionID: (conflict && existingForRow) ? String(existingForRow._id) : null,
+                conflictRevisionStatus: (conflict && existingForRow) ? existingForRow.status : null,
                 _draft: conflict ? null : built.draft,
             })
         }
@@ -421,7 +465,18 @@ export const HandleBulkRequestSalaryRevision = async (req, res) => {
 
         return res.status(201).json({
             success: true,
-            data: { created: created.length, rows: publicRows, summary },
+            data: {
+                created: created.length,
+                // The ids of exactly what this call wrote, in row order. Additive: every
+                // existing caller ignores it. It exists so a caller that means "revise AND
+                // make it live" (the Letters screens' "Update Salary") can approve precisely
+                // the rows it just created, instead of re-querying the list and guessing at
+                // them by employee + date — which would silently sweep in an unrelated
+                // Pending revision somebody else had raised for the same person.
+                createdIds: created.map(c => String(c._id)),
+                rows: publicRows,
+                summary,
+            },
             message: `${created.length} revision(s) created and awaiting approval.`
         })
     } catch (error) {
@@ -474,6 +529,15 @@ export const HandleApproveSalaryRevision = async (req, res) => {
     }
 }
 
+// [{ set, amount }] (SalaryRevision's own shape) → [{ salarySetId, monthly }], the shape
+// `validatePromptValues`'s 'salaryComponents' case actually requires (utils/letterPrompts.js).
+// Without this an increment letter bound to `salary.revised` — required `revised_structure`
+// — would 400 on every auto-issue: the field key would be present but its rows unreadable.
+const toSalaryComponentsPromptValue = (salarySets) =>
+    (Array.isArray(salarySets) ? salarySets : [])
+        .filter(r => r?.set)
+        .map(r => ({ salarySetId: String(r.set), monthly: Number(r.amount) || 0 }))
+
 // A letter must never fail the revision — every failure mode here is swallowed deliberately.
 const fireSalaryRevisedLetter = async (req, rev) => {
     try {
@@ -483,7 +547,17 @@ const fireSalaryRevisedLetter = async (req, rev) => {
             employeeID: rev.employee,
             organizationID: rev.organizationID,
             sourceID: rev._id,
-            promptValues: { effective_date: rev.effectiveFrom, offered_ctc: rev.newCTC },
+            promptValues: {
+                effective_date: rev.effectiveFrom,
+                offered_ctc: rev.newCTC,
+                // So an increment letter bound to this event can actually satisfy its
+                // required 'revised_structure' field — see Docs/LETTERS_HOW_IT_WORKS.md §3c
+                // gap 3. `previous_structure` is optional on that letter type and is sent
+                // here too so the printed "existing" column matches this exact revision
+                // rather than whatever the resolver's own fallback finds later.
+                revised_structure: toSalaryComponentsPromptValue(rev.newSalarySets),
+                previous_structure: toSalaryComponentsPromptValue(rev.oldSalarySets),
+            },
             actorId: req.AdminId || req.HRid,
             actorType: req.AdminId ? "Admin" : "HR",
             role: req.Role,
@@ -625,7 +699,14 @@ export const HandleListSalaryRevisions = async (req, res) => {
         // INTERSECTED with the picked org, and Admin (no req.ORGID) gets the picked org's
         // subtree or no filter at all. A picker must only ever narrow.
         const orgIds = await resolveListOrgIds(req, organizationID)
-        if (orgIds) query.organizationID = { $in: orgIds }
+        // Cast to real ObjectIds here, once, for both readers below. `.find(query)` casts a
+        // string automatically via the schema, but `countAgg`'s `.aggregate([{$match:
+        // countQuery}])` does NOT — an aggregation pipeline compares raw BSON, so a plain
+        // string organizationID never equals the ObjectId actually stored on the document.
+        // Left uncast, every status tab's count silently comes back 0 the moment an org
+        // filter is applied, while the list right next to it (still on `.find()`) shows the
+        // real rows — exactly the "Pending 0" badge over a visible Pending row this fixes.
+        if (orgIds) query.organizationID = { $in: orgIds.map(id => new mongoose.Types.ObjectId(id)) }
 
         if (employeeID) query.employee = employeeID
         if (status && status !== "All") query.status = status
@@ -858,11 +939,31 @@ export const HandleListRevisableEmployees = async (req, res) => {
         // enum is Active/Inactive/Suspend/Block — there is no "Terminated" value, so an
         // exclusion written against that name would silently match everyone and offer up
         // blocked and inactive staff for a hike.
-        const empQuery = { organizationID: { $in: orgIds }, status: "Active" }
+        const empQuery = { status: "Active" }
+
+        // Union in employees deputed INTO this org scope (utils/assignmentResolver.js §5.4) —
+        // same pattern as HandleAllEmployeesIDS/HandleGetAllEmployees. Without it, a host org
+        // whose headcount is made up of staff deputed in from a sibling company (organizationID
+        // still points at their home org) sees an empty roster despite genuinely employing them.
+        const deputedInIDs = await deputedInEmployeeIDs(orgIds)
+        if (deputedInIDs.length) {
+            empQuery.$or = [{ organizationID: { $in: orgIds } }, { _id: { $in: deputedInIDs } }]
+        } else {
+            empQuery.organizationID = { $in: orgIds }
+        }
+
         const term = (search || "").trim()
         if (term) {
             const rx = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
-            empQuery.$or = [{ firstname: rx }, { lastname: rx }, { empCode: rx }]
+            const searchOr = [{ firstname: rx }, { lastname: rx }, { empCode: rx }]
+            if (empQuery.$or) {
+                // Org-scope $or already in use (deputation union) — AND the two conditions
+                // together instead of letting the search $or silently replace the scope one.
+                empQuery.$and = [{ $or: empQuery.$or }, { $or: searchOr }]
+                delete empQuery.$or
+            } else {
+                empQuery.$or = searchOr
+            }
         }
 
         // Capped, and the cap is REPORTED. A silent `.limit()` on a roster is the worst kind of
@@ -879,6 +980,7 @@ export const HandleListRevisableEmployees = async (req, res) => {
             .sort({ empCode: 1, firstname: 1 })
             .limit(ROSTER_CAP)
             .lean()
+        await fillDeputedHostFields(employees)
 
         // One query for every salary doc, then reduce to the latest per employee — the
         // alternative is N findOne calls, which is what made other roster screens crawl.
@@ -899,15 +1001,29 @@ export const HandleListRevisableEmployees = async (req, res) => {
         // Group-org sheet spanning children with differently-configured components still
         // renders one "Basic Pay" column with each row priced by its own org's version.
         const nameFrequency = new Map()
+        // `paying` tracks whether ANY employee in scope actually holds a non-zero amount for a
+        // component. A component nobody is paid contributes a column of ₹0 to both the grid and
+        // the sheet — noise that pushes the columns that matter off-screen. A deactivated
+        // component is the usual source: it stays on every existing salary record, so it keeps
+        // appearing long after the org stopped using it.
+        //
+        // Deliberately NOT filtered on `SalarySet.isActive`. Deactivating a master does not stop
+        // payroll paying it — `calculateSalaryStructure`'s `activeConfigs` filters on "assigned
+        // to this employee", never on isActive — so hiding an inactive component would hide
+        // money that is still being paid. Being paid ₹0 is the honest test.
+        const paying = new Set()
         for (const sal of latestByEmployee.values()) {
             for (const line of sal.salarySets || []) {
                 const cfg = setDocs.get(String(line.set?._id || line.set))
                 if (cfg?.type !== 'Earning') continue
                 const name = (cfg.name || '').trim()
-                if (name) nameFrequency.set(name, (nameFrequency.get(name) || 0) + 1)
+                if (!name) continue
+                nameFrequency.set(name, (nameFrequency.get(name) || 0) + 1)
+                if (Number(line.amount ?? line.value ?? 0) !== 0) paying.add(name)
             }
         }
         const componentNamesOrdered = [...nameFrequency.entries()]
+            .filter(([name]) => paying.has(name))
             .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
             .map(([name]) => name)
 
@@ -926,6 +1042,11 @@ export const HandleListRevisableEmployees = async (req, res) => {
                 byName.set(name, {
                     amount: Number(line.amount ?? line.value ?? 0),
                     calcType: cfg.calcType || null,
+                    // Held at its current amount by a revision (SalarySet.excludeFromHike). The
+                    // sheet needs this or its component formulas scale a fixed benefit ceiling
+                    // along with everything else and disagree with what the server will do on
+                    // upload — a ₹6,000 Children Education Allowance showing as ₹90,06,000.
+                    excludeFromHike: !!cfg.excludeFromHike,
                     // "Will this row follow a CTC hike, or is it derived?" — the sheet marks
                     // derived components read-only for the same reason the on-screen grid
                     // locks them: a number typed there is discarded by the engine.

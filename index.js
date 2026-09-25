@@ -1,8 +1,6 @@
 import express from 'express';
 import multer from 'multer';   // for `instanceof multer.MulterError` in the error handler
 import http from 'http';
-import dns from 'node:dns';
-import { execSync } from 'node:child_process';
 import { Server as SocketIOServer } from 'socket.io';
 import { registerLiveLocationHandlers } from './sockets/liveLocation.js';
 import jwt from 'jsonwebtoken';
@@ -62,6 +60,14 @@ import ProfileUpdateRequestRouter from './routes/ProfileUpdateRequest.route.js'
 import AppraisalTemplateRouter from './routes/AppraisalTemplate.route.js'
 import AppraisalCycleRouter from './routes/AppraisalCycle.route.js'
 import AppraisalRouter from './routes/Appraisal.route.js'
+import GoalRouter from './routes/Goal.route.js'
+import ContinuousFeedbackRouter from './routes/ContinuousFeedback.route.js'
+import PeerReviewRouter from './routes/PeerReview.route.js'
+import PIPRouter from './routes/PIP.route.js'
+import KudosRouter from './routes/Kudos.route.js'
+import PulseSurveyRouter from './routes/PulseSurvey.route.js'
+import GrievanceRouter from './routes/Grievance.route.js'
+import AssetRouter from './routes/Asset.route.js'
 import PolicyRouter from './routes/Policy.route.js'
 import SystemSettingsRouter from './routes/SystemSettings.route.js'
 import { startPolicyScheduler } from './services/policyScheduler.js'
@@ -70,6 +76,7 @@ import { startLetterScheduler } from './services/letterScheduler.js'
 import { startSeparationScheduler } from './services/separationScheduler.js'
 import { startShiftRotationScheduler } from './services/shiftRotationScheduler.js'
 import { startPayrollTrueUpScheduler } from './services/payrollTrueUpScheduler.js'
+import { startGrievanceEscalationScheduler } from './services/grievanceEscalationScheduler.js'
 import { startReportBuilderScheduler } from './services/reportBuilderScheduler.js'
 import { initializeFirebase } from './config/firebase.js'
 import { ConnectDB } from './config/connectDB.js'
@@ -88,27 +95,6 @@ import { employeeSwaggerSpec } from './swagger-employee.js'
 
 
 dotenv.config()
-
-// Node's bundled c-ares resolver occasionally fails to enumerate a machine's real DNS
-// servers on Windows (falls back to an unreachable 127.0.0.1), which breaks the SRV
-// lookup that `mongodb+srv://` URIs depend on ("querySrv ECONNREFUSED"/ETIMEOUT).
-// A hardcoded public resolver is NOT a safe fallback here: a dev laptop moves between
-// networks, and some (corporate networks, VPNs) block external resolvers like 8.8.8.8
-// outright while their own resolver works fine. So instead of guessing an IP, ask
-// Windows what its actual current resolver is (nslookup's own "Server:"/"Address:"
-// header reports it regardless of whether the lookup itself succeeds) and use that.
-// Scoped to Windows + the exact broken-loopback signal, so this never runs on the
-// Linux production host, where the OS resolver already works correctly.
-if (process.platform === 'win32' && dns.getServers().every((s) => s === '127.0.0.1')) {
-    try {
-        const out = execSync('nslookup 127.0.0.1', { timeout: 3000, windowsHide: true }).toString();
-        const match = out.match(/Address:\s*([\d.]+)/);
-        if (match) dns.setServers([match[1]]);
-    } catch {
-        // Best-effort — if this fails, the Mongo connection error below still surfaces.
-    }
-}
-
 const app = express();
 // Required so express-rate-limit reads real client IP from X-Forwarded-For (nginx/proxy in production)
 app.set('trust proxy', 1);
@@ -164,6 +150,8 @@ const allowedOrigins = [
   process.env.CLIENT_LOCAL_URL,
   process.env.CLIENT_LIVE_URL,
   process.env.API_LIVE_URL,
+  "https://hrms.kuexa.com",
+  "https://sainthrmsapi.kuexa.com"
 ].filter(Boolean).map(url => url.trim().replace(/\/$/, ""));
 
 app.use(
@@ -236,7 +224,7 @@ app.use(globalTenantGuard)
 app.use("/api/v1/admin", AdminRouter)
 app.use("/api/v1/tenant", TenantRouter)
 
-// Subscription plans — dynamic plan catalog: features, quotas, onboard defaults (Digital BrandAI super-admin only)
+// Subscription plans — dynamic plan catalog: features, quotas, onboard defaults (DigitalBrandAI super-admin only)
 app.use("/api/v1/plan", PlanRouter)
 
 app.use("/api/v1/dashboard", DashboardRouter)
@@ -329,6 +317,17 @@ app.use("/api/v1/profile-update-request", ProfileUpdateRequestRouter)
 app.use("/api/v1/appraisal-template", AppraisalTemplateRouter)
 app.use("/api/v1/appraisal-cycle", AppraisalCycleRouter)
 app.use("/api/v1/appraisal", AppraisalRouter)
+// Performance module, Phase B (Docs/APPRAISAL_MODULE_ROADMAP.md §5b): per-employee goals
+// and continuous feedback / 1:1s. Separate resources, so separate routers — both reuse the
+// APPRAISAL_* permission keys and the appraisalModuleEnabled org toggle.
+app.use("/api/v1/goal", GoalRouter)
+app.use("/api/v1/continuous-feedback", ContinuousFeedbackRouter)
+app.use("/api/v1/peer-review", PeerReviewRouter)
+app.use("/api/v1/pip", PIPRouter)
+app.use("/api/v1/kudos", KudosRouter)
+app.use("/api/v1/pulse-survey", PulseSurveyRouter)
+app.use("/api/v1/grievance", GrievanceRouter)
+app.use("/api/v1/asset", AssetRouter)
 
 // Company Policy Routes
 app.use("/api/v1/policy", PolicyRouter)
@@ -529,6 +528,10 @@ app.use("/api/v1/system-settings", SystemSettingsRouter)
 import BankFileExportRouter from './routes/BankFileExport.route.js'
 app.use("/api/v1/bank-file-export", BankFileExportRouter)
 
+// Payroll Bank File Export — employer debit account / corporate ID config
+import BankExportConfigRouter from './routes/BankExportConfig.route.js'
+app.use("/api/v1/bank-export-config", BankExportConfigRouter)
+
 // Attendance Heatmap (HR/Admin scope — manager scope is on /api/v1/manager/team/attendance-heatmap)
 import AttendanceHeatmapRouter from './routes/AttendanceHeatmap.route.js'
 app.use("/api/v1/attendance-heatmap", AttendanceHeatmapRouter)
@@ -537,7 +540,7 @@ app.use("/api/v1/attendance-heatmap", AttendanceHeatmapRouter)
 app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(employeeSwaggerSpec))
 
 app.get("/", (req, res) => {
-  res.send("✅ Digital BrandAI HRMS API is LIVE!");
+  res.send("✅ DigitalBrandAI HRMS API is LIVE!");
 });
 // Multer rejections are CLIENT errors, but they reach here as plain errors with no
 // `status`, so `err.status || 500` reported every one of them as an Internal Server Error —
@@ -726,6 +729,11 @@ httpServer.listen(PORT, async () => {
 
   // Start background policy scheduler (overdue marking, review date warnings, re-ack cycles)
   startPolicyScheduler()
+
+  // Start grievance escalation scheduler — the automatic half of GRIEVANCE_MODULE_PLAN.md §4.2:
+  // sweeps resolution-SLA-breached cases daily and escalates one level, same shared
+  // `applyEscalation` logic the manual PATCH /:id/escalate endpoint uses.
+  startGrievanceEscalationScheduler()
 
   // Start notification scheduler (attendance missing, probation alert, birthday, stale token prune)
   startNotificationScheduler()

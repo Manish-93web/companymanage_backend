@@ -76,6 +76,10 @@ export const applyRelieveSideEffects = async ({ employeeID, relievingDate, reaso
         // Tracking an ex-employee's location is a privacy problem, not just a stale flag.
         liveTrackingEnabled: false,
         allowedLocationIDs: [],
+        // Every already-issued token (up to 7 days old) carries the tokenVersion that was
+        // current at login — bumping it here invalidates all of them at once, immediately,
+        // regardless of which of this function's callers relieved the employee.
+        $inc: { tokenVersion: 1 },
     })
 
     // Pending approvals — left open, these sit in managers' queues forever and can still

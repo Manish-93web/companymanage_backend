@@ -183,6 +183,9 @@ export const calculateCustomBaseAmount = (salaryRec, customSetIds, configMap) =>
 //   workingDaysResult: { totalWorkingDays, workingDates, weeklyOffs, weeklyOffDates },
 //   attendanceRecords (approval-filtered), pendingAttendanceDates, resolveShift,
 //   leaveRecords (leaveType populated), leaveTypesByName (Map<UPPER_NAME, {_id,name}>),
+//   onLeaveStatuses (which Leave.status values count as on-leave for THIS employee — resolved
+//     by the caller from the employee's `leavePolicyOrgID`, §3; falls back to the working-hours
+//     config's own mode when a caller doesn't supply it),
 //   loans (eligible), incentiveDocs (raw Incentive docs for this employee/month — resolved to
 //   incentiveAmount/incentiveBreakdown INSIDE this function once presentDays is known, since
 //   Daily/AutoAttendance-type docs need it; see the resolution block after presentDays finalizes),
@@ -208,6 +211,7 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
         resolveShift,
         leaveRecords,
         leaveTypesByName,
+        onLeaveStatuses,
         loans,
         incentiveDocs = [],
         deputationAllowanceAmount: _deputationAllowanceAmount = 0,
@@ -279,8 +283,12 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
             const startStr = shiftForRecord?.startTime || workingHoursConfig?.shiftStartTime || null;
             if (firstIn && startStr) {
                 const [sH, sM] = startStr.split(':').map(Number);
-                const shiftStart = new Date(firstIn); shiftStart.setHours(sH, sM, 0, 0);
-                const lateBy = (new Date(firstIn) - shiftStart) / 60000;
+                const startMinutes = sH * 60 + sM;
+                // Minute-granularity (seconds discarded) — matches monthlyAttendanceEngine.js's
+                // zonedMinutesOfDay so a day's late-band tier agrees with what the attendance
+                // dashboard already showed, instead of drifting a tier on a few stray seconds.
+                const ci = new Date(firstIn);
+                const lateBy = (ci.getHours() * 60 + ci.getMinutes()) - startMinutes;
                 const band = classifyLateBand(lateBy, bandCfg.bands);
                 const outcome = resolveBandOutcome({
                     lateByMin: lateBy, band, date: record.date, cfg: bandCfg,
@@ -313,7 +321,9 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
     // ── 2. Leave map ──────────────────────────────────────────────────────────
     const { totalLeaveDays, leaveDatesDetails, unpaidLeaveDatesDetails } = calculateLeaveDays(
         leaveRecords, startDate, endDate, weeklyOffDates, holidays.map(h => h.date),
-        getOnLeaveStatuses(workingHoursConfig)
+        // Per-employee when the caller resolved it (deputation: the leave-policy org's mode,
+        // which is not always the working org's); otherwise this config's own mode.
+        onLeaveStatuses || getOnLeaveStatuses(workingHoursConfig)
     );
     const leaveMap = new Map();
     for (const l of leaveDatesDetails) {
@@ -594,10 +604,14 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
             if (!firstLog?.checkIn) continue;
             const shift = resolveShift(employeeID, record.date);
             const [sH, sM] = (shift?.startTime || workingHoursConfig?.shiftStartTime || '09:00').split(':').map(Number);
-            const shiftStart = new Date(firstLog.checkIn);
-            shiftStart.setHours(sH, sM, 0, 0);
+            const shiftStartMinutes = sH * 60 + sM;
             const grace = shift?.graceMinutes !== undefined ? shift.graceMinutes : (workingHoursConfig?.graceMinutes || 15);
-            if (new Date(firstLog.checkIn) > new Date(shiftStart.getTime() + grace * 60000)) {
+            // Minute-granularity comparison (seconds discarded) — matches
+            // Attendance.controller.js's late formulas; a punch within the grace-cutoff
+            // minute itself still counts as on time, late only starts the following minute.
+            const checkIn = new Date(firstLog.checkIn);
+            const checkInMinutes = checkIn.getHours() * 60 + checkIn.getMinutes();
+            if (checkInMinutes > shiftStartMinutes + grace) {
                 lateDaysCount++;
                 lateDates.push(normalizeDate(record.date));
             }
@@ -644,33 +658,30 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
     // leave components at attendanceFactor 1 while still deducting per absent day, so the
     // days-based guess would divide an already-full amount and wildly inflate "Actual".
     let componentProrationFactor = combinedFactor;
-    const calcResult = calculateSalaryStructure(
-        latestSalary.salarySets || [], Array.from(configMap.values()),
-        { attendanceFactor: combinedFactor, incentiveAmount, totalSalary: latestSalary.totalSalary }
-    );
 
-    let { basicpay: computedBasicPay, bonuses, deductions, netpay } = calcResult;
-    if (computedBasicPay === 0 && bonuses === 0 && (latestSalary.basicpay > 0 || latestSalary.bonuses > 0)) {
-        computedBasicPay = (latestSalary.basicpay || 0) * engineProrationFactor;
-        bonuses = (latestSalary.bonuses || 0) * engineProrationFactor;
-        deductions = (latestSalary.deductions || 0) * engineProrationFactor;
-    }
-    const calculatedGrossEarning = computedBasicPay + bonuses + incentiveAmount + deputationAllowanceAmount;
+    // Per-employee PF basis override: 'Actual' contributes on full PF wages, 'Ceiling' caps at
+    // the statutory ₹15,000, 'Flat' always contributes exactly ₹1,800 (cap AND floor),
+    // 'Default' (or unset) follows the org's StatutoryConfig. Resolved HERE rather than in §13
+    // because the fixed point just below needs the identical resolution — see §13's note.
+    const _pfRestrict = employee.pfContributionBasis === 'Actual' ? false
+        : (employee.pfContributionBasis === 'Ceiling' || employee.pfContributionBasis === 'Flat') ? true
+        : null;
+    const _pfFlat = employee.pfContributionBasis === 'Flat' ? true
+        : (employee.pfContributionBasis === 'Ceiling' || employee.pfContributionBasis === 'Actual') ? false
+        : null;
+    // Employer-side mirror — independent override so employee/employer bases can diverge
+    // (e.g. employee actual + employer capped). 'Default' follows the org's employer-side
+    // StatutoryConfig, which itself falls back to the employee-side resolution above.
+    const _pfEmployerRestrict = employee.pfEmployerContributionBasis === 'Actual' ? false
+        : (employee.pfEmployerContributionBasis === 'Ceiling' || employee.pfEmployerContributionBasis === 'Flat') ? true
+        : null;
+    const _pfEmployerFlat = employee.pfEmployerContributionBasis === 'Flat' ? true
+        : (employee.pfEmployerContributionBasis === 'Ceiling' || employee.pfEmployerContributionBasis === 'Actual') ? false
+        : null;
 
-    // Negative salary guard: cap loan EMI so net ≥ 0
-    const grossAfterOther = Math.max(0, calculatedGrossEarning - deductions - latePenaltyDeduction - manualAbsentDeduction);
-    if (loanPenaltyDeduction > grossAfterOther) {
-        const scale = grossAfterOther / loanPenaltyDeduction;
-        let capped = 0;
-        for (const e of loanBreakdown) { e.amount = Math.floor(e.amount * scale * 100) / 100; capped += e.amount; }
-        loanPenaltyDeduction = capped;
-    }
-
-    let calculatedTotalDeduction = deductions + latePenaltyDeduction + loanPenaltyDeduction + manualAbsentDeduction;
-
-    // ── 12. Breakdown summarizer ──────────────────────────────────────────────
-    // Shared so the same shape can be built for the contracted (attendanceFactor 1.0)
-    // structure too — the statutory layer needs that one for the ESI coverage test.
+    // Breakdown summarizer (used by §12 and by the fixed point immediately below). Declared
+    // here rather than at §12 because §4a needs it while pricing, and it only closes over
+    // `configMap`, which is already resolved.
     const summarizeUsedSets = (usedSets) => {
         const breakdownMap = new Map();
         for (const item of usedSets || []) {
@@ -692,6 +703,75 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
         }
         return Array.from(breakdownMap.values());
     };
+
+    const _priceStructure = (employerStatutory) => calculateSalaryStructure(
+        latestSalary.salarySets || [], Array.from(configMap.values()),
+        { attendanceFactor: combinedFactor, incentiveAmount, totalSalary: latestSalary.totalSalary, employerStatutory }
+    );
+    let calcResult = _priceStructure(null);
+
+    // ── 4a. Subtract-statutory fixed point ────────────────────────────────────
+    // A component configured with `subtractStatutory` (SalarySet.model.js) needs the EMPLOYER's
+    // PF/ESI for this month — but those are computed FROM the priced structure, and employer
+    // ESI is a percentage of a gross that includes the very component doing the subtracting.
+    // Neither can be computed first, so: price, compute statutory, price again, until it stops
+    // moving. Converges in two or three passes because each round's correction is a small
+    // fraction of the previous one; the loop cap is a backstop, not the expected exit.
+    //
+    // Runs ONLY when a component actually opts in. For every org that has not, this is a single
+    // call producing byte-identical output to before — which is what makes the change provably
+    // inert on existing payroll rather than merely believed to be.
+    const _needsEmpStat = Array.from(configMap.values()).some(
+        c => c?.subtractStatutory?.employerPF === true || c?.subtractStatutory?.employerESI === true
+    );
+    if (_needsEmpStat && statutoryConfig) {
+        let _empStat = { pf: 0, esi: 0 };
+        for (let i = 0; i < 12; i++) {
+            const _rows = summarizeUsedSets(calcResult.usedSets);
+            const _gross = (calcResult.basicpay || 0) + (calcResult.bonuses || 0);
+            const _s = computeStatutory({
+                grossSalary: _gross,
+                pfBase: computePFBase(_rows, statutoryConfig.pfApplyOnComponents),
+                config: statutoryConfig,
+                pfOptOut: employee.pfOptOut || false,
+                pfRestrictToCeiling: _pfRestrict,
+                pfFlatAtCeiling: _pfFlat,
+                pfEmployerRestrictToCeiling: _pfEmployerRestrict,
+                pfEmployerFlatAtCeiling: _pfEmployerFlat,
+                esiManualExempt: employee.esiManualExempt || false,
+                esiWageRate: _gross,
+            });
+            const _next = { pf: Number(_s.pfEmployer) || 0, esi: Number(_s.esiEmployer) || 0 };
+            if (Math.abs(_next.pf - _empStat.pf) < 0.005 && Math.abs(_next.esi - _empStat.esi) < 0.005) break;
+            _empStat = _next;
+            calcResult = _priceStructure(_empStat);
+        }
+    }
+
+    let { basicpay: computedBasicPay, bonuses, deductions, netpay } = calcResult;
+    if (computedBasicPay === 0 && bonuses === 0 && (latestSalary.basicpay > 0 || latestSalary.bonuses > 0)) {
+        computedBasicPay = (latestSalary.basicpay || 0) * engineProrationFactor;
+        bonuses = (latestSalary.bonuses || 0) * engineProrationFactor;
+        deductions = (latestSalary.deductions || 0) * engineProrationFactor;
+    }
+    const calculatedGrossEarning = computedBasicPay + bonuses + incentiveAmount + deputationAllowanceAmount;
+
+    // Negative salary guard: cap loan EMI so net ≥ 0
+    const grossAfterOther = Math.max(0, calculatedGrossEarning - deductions - latePenaltyDeduction - manualAbsentDeduction);
+    if (loanPenaltyDeduction > grossAfterOther) {
+        const scale = grossAfterOther / loanPenaltyDeduction;
+        let capped = 0;
+        for (const e of loanBreakdown) { e.amount = Math.floor(e.amount * scale * 100) / 100; capped += e.amount; }
+        loanPenaltyDeduction = capped;
+    }
+
+    let calculatedTotalDeduction = deductions + latePenaltyDeduction + loanPenaltyDeduction + manualAbsentDeduction;
+
+    // ── 12. Breakdown summarizer ──────────────────────────────────────────────
+    // `summarizeUsedSets` itself is declared ABOVE, before the structure is priced: §4a's
+    // fixed point has to summarise each trial to derive a PF base from it, and a `const`
+    // arrow function referenced before its declaration throws (temporal dead zone) rather
+    // than hoisting the way a `function` would.
     const salarySetsBreakdownArray = summarizeUsedSets(calcResult.usedSets);
 
     // §8 — pushed into the real breakdown (not just added to gross above) so PF/ESI/TDS
@@ -740,24 +820,10 @@ export const computeEmployeeSalaryCore = async (employee, month, year, prefetche
     let _approvedDed = 0, _currentFY = '', _tdsMonthlyOverride = null;
     let _priorDocs = [], _ytdGross = 0, _ytdTDS = 0, _ytdPT = 0, _esiPeriodContributing = false;
     let _esiWageRate = 0, _fullMonthlyGross = 0;
-    // Per-employee PF basis override: 'Actual' contributes on full PF wages, 'Ceiling' caps at
-    // the statutory ₹15,000, 'Flat' always contributes exactly ₹1,800 (cap AND floor),
-    // 'Default' (or unset) follows the org's StatutoryConfig.
-    const _pfRestrict = employee.pfContributionBasis === 'Actual' ? false
-        : (employee.pfContributionBasis === 'Ceiling' || employee.pfContributionBasis === 'Flat') ? true
-        : null;
-    const _pfFlat = employee.pfContributionBasis === 'Flat' ? true
-        : (employee.pfContributionBasis === 'Ceiling' || employee.pfContributionBasis === 'Actual') ? false
-        : null;
-    // Employer-side mirror — independent override so employee/employer bases can diverge
-    // (e.g. employee actual + employer capped). 'Default' follows the org's employer-side
-    // StatutoryConfig, which itself falls back to the employee-side resolution above.
-    const _pfEmployerRestrict = employee.pfEmployerContributionBasis === 'Actual' ? false
-        : (employee.pfEmployerContributionBasis === 'Ceiling' || employee.pfEmployerContributionBasis === 'Flat') ? true
-        : null;
-    const _pfEmployerFlat = employee.pfEmployerContributionBasis === 'Flat' ? true
-        : (employee.pfEmployerContributionBasis === 'Ceiling' || employee.pfEmployerContributionBasis === 'Actual') ? false
-        : null;
+    // (The per-employee PF basis flags — _pfRestrict / _pfFlat / _pfEmployerRestrict /
+    // _pfEmployerFlat — are derived ABOVE, before the structure is priced, because the
+    // subtract-statutory fixed point at §4a needs the same resolution this section does.
+    // Deriving them twice would let the two drift apart.)
     try {
         if (statutoryConfig && (statutoryConfig.pfEnabled || statutoryConfig.esiEnabled || statutoryConfig.ptEnabled || statutoryConfig.tdsEnabled)) {
             const pfBase = computePFBase(salarySetsBreakdownArray, statutoryConfig.pfApplyOnComponents);
@@ -1451,9 +1517,24 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
         incentiveAmount = 0,
         totalSalary = 0,
         totalSalaryLegacy = 0,
-        treatAllAsAbsolute = false
+        treatAllAsAbsolute = false,
+        // Employer-side statutory already computed for THIS month, for components configured
+        // with `subtractStatutory` (SalarySet.model.js) — "Special Allowance = the total, minus
+        // Basic and HRA, minus what the employer pays in PF and ESI".
+        //
+        // Passed IN rather than computed here on purpose. statutoryEngine owns those figures
+        // (Docs/STATUTORY_COMPLIANCE_PLAN.md §0 names it as the file to extend, never to copy)
+        // and it needs a priced structure to work from — so the caller prices, computes
+        // statutory, and prices again. computeEmployeeSalaryCore does exactly that below.
+        //
+        // Defaults to zero, which is what every existing caller passes implicitly: a component
+        // with no `subtractStatutory` flags never reads this, so orgs that have not opted in
+        // are bit-for-bit unaffected.
+        employerStatutory = null
     } = options;
     const totalSalaryBase = Number(totalSalary) || 0;
+    const empStatPF = Number(employerStatutory?.pf) || 0;
+    const empStatESI = Number(employerStatutory?.esi) || 0;
 
     // Identify the IDs that are actually assigned to the employee
     const inputSetIds = new Set();
@@ -1478,7 +1559,14 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
 
     // Filter configDocs to ONLY include what is actually assigned to the employee
     // This prevents "shadowed" or "deleted" global defaults from interfering.
-    const activeConfigs = configDocs.filter(c => inputSetIds.has(String(c._id)));
+    //
+    // `isActive !== false` because a DEACTIVATED component must stop being paid — otherwise
+    // "Inactive" in Salary Sets means nothing except "hidden from the picker", and the
+    // component keeps appearing on payslips and revision screens indefinitely.
+    // `!== false` rather than `=== true`: the field defaults to true and older documents may
+    // not carry it at all, so only an explicit deactivation excludes a component.
+    // (utils/salarySetScope.js already filters the same way when resolving what an org may use.)
+    const activeConfigs = configDocs.filter(c => inputSetIds.has(String(c._id)) && c.isActive !== false);
 
     const idToInputVal = new Map();
     if (Array.isArray(inputSets)) {
@@ -1593,8 +1681,14 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
     for (const config of activeConfigs) {
         if (config.calcType === 'Flat') {
             const masterValue = idToInputVal.get(String(config._id)) || 0;
-            const amount = masterValue * attendanceFactor;
+            let amount = masterValue * attendanceFactor;
             
+            // WHOLE RUPEES. Nobody is paid half a rupee, and a percentage structure produces
+            // fractions constantly — "50% of 53,485" is 26,742.5, which then reached payslips,
+            // PF/ESI bases and the revision preview. Rounded HERE, before the amount is stored
+            // and before any later component uses it as a base, so an HRA priced off Basic is a
+            // percentage of the rounded Basic and the components still sum to the gross exactly.
+            amount = Math.round(amount);
             evaluatedAmounts.set(String(config._id), amount);
             emit(config, masterValue, amount);
 
@@ -1623,9 +1717,21 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
     // Docs/FOUR_MODULE_PARITY_BUILD.md rather than silently altered under live payroll.)
     const isTotalBasedEarning = (c) =>
         c.type === 'Earning' && c.calcType === 'Percentage' && c.baseType === 'TotalSalary';
+    // A BALANCING formula is the mirror image and has to run LAST, not first: "Special
+    // Allowance = the total, minus Basic, minus HRA, minus employer PF/ESI" reads the very
+    // components it subtracts, so priced early it sees them as 0 and absorbs the entire total.
+    //
+    // Deliberately keyed on `subtractStatutory` — a field no component carried before this
+    // release — and NOT on `subtractComponents`. Widening it to the latter would reorder
+    // Formula components that already exist in live orgs, changing pay for a structure nobody
+    // asked us to touch; the ordering of those stays exactly as it was.
+    const isBalancingFormula = (c) =>
+        c.type === 'Earning' && c.calcType === 'Formula'
+        && (c.subtractStatutory?.employerPF === true || c.subtractStatutory?.employerESI === true);
     const pass2Order = [
         ...activeConfigs.filter(isTotalBasedEarning),
-        ...activeConfigs.filter(c => !isTotalBasedEarning(c)),
+        ...activeConfigs.filter(c => !isTotalBasedEarning(c) && !isBalancingFormula(c)),
+        ...activeConfigs.filter(c => !isTotalBasedEarning(c) && isBalancingFormula(c)),
     ];
 
     // PASS 2: Percentage and Formula Earnings
@@ -1683,7 +1789,17 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
             } else if (config.calcType === 'Formula') {
                 const formula = config.formulaConfig || {};
                 const p = formula.percentage || 0;
-                let formulaBase = baseValue;
+                // A Formula priced off the entered Total Salary needs the SAME explicit
+                // proration the Percentage branch applies, and for the same reason: its base is
+                // a contracted figure, not an already-prorated component amount. Without this a
+                // balancing component ("the total, minus Basic, minus HRA") subtracts PRORATED
+                // components from an UNPRORATED total, so it GROWS as attendance falls — on a
+                // half-month it more than doubled instead of halving.
+                // Components-based Formulas are untouched: their base is built from amounts
+                // Pass 1 already prorated, and prorating again would apply the factor twice.
+                let formulaBase = config.baseType === 'TotalSalary'
+                    ? baseValue * attendanceFactor
+                    : baseValue;
 
                 if (formula.subtractComponents && formula.subtractComponents.length > 0) {
                     for (const sid of formula.subtractComponents) {
@@ -1691,14 +1807,33 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
                     }
                 }
 
+                // Employer-side statutory this component is configured to absorb. Supplied by
+                // the caller (see the `employerStatutory` option) because statutoryEngine owns
+                // those figures and needs a priced structure to produce them. Prorated to match
+                // the base it is subtracted from.
+                if (config.subtractStatutory?.employerPF) formulaBase -= empStatPF * attendanceFactor;
+                if (config.subtractStatutory?.employerESI) formulaBase -= empStatESI * attendanceFactor;
+
                 if (checkCondition(config, currentGross)) {
                     amount = (formulaBase * p) / 100;
-                    if (formula.maxLimit) amount = Math.min(amount, formula.maxLimit);
-                    if (formula.minLimit) amount = Math.max(amount, formula.minLimit);
+                    // `!= null`, NOT truthiness. A limit of ZERO is the one that matters most:
+                    // `minLimit: 0` is how a balancing component is stopped from going negative
+                    // when the fixed components and statutory exceed the total, and under a
+                    // truthy test it was silently ignored — the component went to -72,300 in
+                    // the scenario audit. CtcBreakup.applyLimits already tested it this way; the
+                    // two engines disagreed.
+                    if (formula.maxLimit != null) amount = Math.min(amount, formula.maxLimit);
+                    if (formula.minLimit != null) amount = Math.max(amount, formula.minLimit);
                     if (formula.roundUp) amount = Math.ceil(amount);
                 }
             }
 
+            // WHOLE RUPEES. Nobody is paid half a rupee, and a percentage structure produces
+            // fractions constantly — "50% of 53,485" is 26,742.5, which then reached payslips,
+            // PF/ESI bases and the revision preview. Rounded HERE, before the amount is stored
+            // and before any later component uses it as a base, so an HRA priced off Basic is a
+            // percentage of the rounded Basic and the components still sum to the gross exactly.
+            amount = Math.round(amount);
             evaluatedAmounts.set(String(config._id), amount);
             emit(config, masterValue, amount, consumedAsRupees);
 
@@ -1740,7 +1875,17 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
             } else if (config.calcType === 'Formula') {
                 const formula = config.formulaConfig || {};
                 const p = formula.percentage || 0;
-                let formulaBase = baseValue;
+                // A Formula priced off the entered Total Salary needs the SAME explicit
+                // proration the Percentage branch applies, and for the same reason: its base is
+                // a contracted figure, not an already-prorated component amount. Without this a
+                // balancing component ("the total, minus Basic, minus HRA") subtracts PRORATED
+                // components from an UNPRORATED total, so it GROWS as attendance falls — on a
+                // half-month it more than doubled instead of halving.
+                // Components-based Formulas are untouched: their base is built from amounts
+                // Pass 1 already prorated, and prorating again would apply the factor twice.
+                let formulaBase = config.baseType === 'TotalSalary'
+                    ? baseValue * attendanceFactor
+                    : baseValue;
 
                 if (formula.subtractComponents && formula.subtractComponents.length > 0) {
                     for (const sid of formula.subtractComponents) {
@@ -1748,14 +1893,33 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
                     }
                 }
 
+                // Employer-side statutory this component is configured to absorb. Supplied by
+                // the caller (see the `employerStatutory` option) because statutoryEngine owns
+                // those figures and needs a priced structure to produce them. Prorated to match
+                // the base it is subtracted from.
+                if (config.subtractStatutory?.employerPF) formulaBase -= empStatPF * attendanceFactor;
+                if (config.subtractStatutory?.employerESI) formulaBase -= empStatESI * attendanceFactor;
+
                 if (checkCondition(config, currentGross)) {
                     amount = (formulaBase * p) / 100;
-                    if (formula.maxLimit) amount = Math.min(amount, formula.maxLimit);
-                    if (formula.minLimit) amount = Math.max(amount, formula.minLimit);
+                    // `!= null`, NOT truthiness. A limit of ZERO is the one that matters most:
+                    // `minLimit: 0` is how a balancing component is stopped from going negative
+                    // when the fixed components and statutory exceed the total, and under a
+                    // truthy test it was silently ignored — the component went to -72,300 in
+                    // the scenario audit. CtcBreakup.applyLimits already tested it this way; the
+                    // two engines disagreed.
+                    if (formula.maxLimit != null) amount = Math.min(amount, formula.maxLimit);
+                    if (formula.minLimit != null) amount = Math.max(amount, formula.minLimit);
                     if (formula.roundUp) amount = Math.ceil(amount);
                 }
             }
 
+            // WHOLE RUPEES. Nobody is paid half a rupee, and a percentage structure produces
+            // fractions constantly — "50% of 53,485" is 26,742.5, which then reached payslips,
+            // PF/ESI bases and the revision preview. Rounded HERE, before the amount is stored
+            // and before any later component uses it as a base, so an HRA priced off Basic is a
+            // percentage of the rounded Basic and the components still sum to the gross exactly.
+            amount = Math.round(amount);
             evaluatedAmounts.set(String(config._id), amount);
             emit(config, masterValue, amount);
 

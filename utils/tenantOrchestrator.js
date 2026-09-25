@@ -62,7 +62,7 @@ export const startTenantInstance = async ({ clusterUri, dbName, tenantCode, port
     try {
         await new Promise((resolve, reject) => {
             pm2.start({
-                name: `saint-tenant-${tenantCode}`,
+                name: `digitalbrandai-tenant-${tenantCode}`,
                 script: scriptPath,
                 env,
                 instances: 1,
@@ -88,7 +88,7 @@ export const stopTenantInstance = async (tenantCode) => {
     try { pm2 = (await import('pm2')).default } catch { return { mode: 'manual' } }
     await new Promise((resolve, reject) => pm2.connect(e => e ? reject(e) : resolve()))
     try {
-        await new Promise((resolve) => pm2.stop(`saint-tenant-${tenantCode}`, () => resolve()))
+        await new Promise((resolve) => pm2.stop(`digitalbrandai-tenant-${tenantCode}`, () => resolve()))
     } finally {
         pm2.disconnect()
     }
@@ -101,7 +101,7 @@ export const restartTenantInstance = async (tenantCode) => {
     try { pm2 = (await import('pm2')).default } catch { return { mode: 'manual' } }
     await new Promise((resolve, reject) => pm2.connect(e => e ? reject(e) : resolve()))
     try {
-        await new Promise((resolve) => pm2.restart(`saint-tenant-${tenantCode}`, () => resolve()))
+        await new Promise((resolve) => pm2.restart(`digitalbrandai-tenant-${tenantCode}`, () => resolve()))
     } finally {
         pm2.disconnect()
     }

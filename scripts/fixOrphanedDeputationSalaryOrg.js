@@ -29,7 +29,7 @@
  * Pass --apply to write. Uses updateOne (targeted $set) on Salary only — does not touch
  * Employee/Deputation/EmployeeMovement, which are already correct.
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/fixOrphanedDeputationSalaryOrg.js            # dry run
  *   node scripts/fixOrphanedDeputationSalaryOrg.js --apply    # writes
  */

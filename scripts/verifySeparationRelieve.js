@@ -186,6 +186,7 @@ console.log('\n── Relieving is a cascade, and both paths run all of it ─�
         ['in-progress appraisals', /Appraisal\.updateMany/],
         ['shift assignments', /EmployeeShift\.updateMany/],
         ['live location tracking', /liveTrackingEnabled:\s*false/],
+        ['sessions issued before relieve (PII_SECURITY_HARDENING_PLAN.md, Workstream B)', /\$inc:\s*\{\s*tokenVersion:\s*1\s*\}/],
     ]) {
         assert(re.test(effects), `the cascade closes ${what}`);
     }

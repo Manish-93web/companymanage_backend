@@ -14,7 +14,7 @@ export const findOwnerRole = () => Role.findOne({ name: 'Owner', organizationID:
  * assignOwnerRole — grant the global "Owner" super-role to a user, scoped to the given
  * organization(s). Single source of truth for every place an Owner is minted:
  *   - dedicated-tenant bootstrap        (tenantOwnerBootstrap.js)
- *   - shared-DB "Create Owner Account"  (Admin.controller.js → HandleCreateOrgOwner)
+ *   - shared-DB "Create Owner Account"  (Owner.controller.js → HandleCreateOrgOwner)
  *   - HR create/update "Make Owner"     (frontend → /system-settings/assign-permissions)
  *
  * Upserts the one-per-user PermissionAssignment doc (unique {user,userModel}). Owner

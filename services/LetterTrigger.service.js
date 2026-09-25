@@ -193,9 +193,12 @@ const systemRequest = ({ organizationID, actorId = null, actorType = '', role = 
 /**
  * Has this exact letter already been auto-issued for this exact record?
  *
- * Cancelled and failed rows deliberately do NOT count: a letter that was rejected or that
- * blew up mid-render should be re-attempted if the lifecycle action is repeated, and a
- * cancelled letter consumed no reference number.
+ * Cancelled, failed and revoked rows deliberately do NOT count: a letter that was
+ * rejected, blew up mid-render, or was withdrawn after issuance (e.g. HR caught it was
+ * issued against wrong Employee data) should be re-attempted if the lifecycle action is
+ * repeated. Cancelled and failed never consumed a reference number; a revoked one did,
+ * but it no longer represents "this event was handled" — that's the whole point of
+ * revoking it.
  */
 const alreadyIssued = async ({ triggerSourceID, letterTypeKey }) => {
     if (!triggerSourceID) return false;
@@ -213,7 +216,7 @@ const alreadyIssued = async ({ triggerSourceID, letterTypeKey }) => {
     const existing = await IssuedLetter.findOne({
         triggerSourceID,
         letterTypeKey,
-        status: { $nin: ['cancelled', 'failed'] },
+        status: { $nin: ['cancelled', 'failed', 'revoked'] },
     }).select('_id referenceNumber organizationID').lean();
     return existing || false;
 };

@@ -13,11 +13,11 @@ import { tenantModel } from "../utils/modelRegistry.js";
 // add their own — a company that renames this to "Service Letter Issued" keeps the
 // binding, and a company that adds an unrelated item never accidentally issues anything.
 export const DEFAULT_CHECKLIST_ITEMS = [
-    { department: 'IT',      itemName: 'Laptop / Desktop Returned' },
+    { department: 'IT',      itemName: 'Laptop / Desktop Returned', assetCategoryCode: 'it_equipment' },
     { department: 'IT',      itemName: 'System Access Revoked' },
     { department: 'IT',      itemName: 'Email Account Deactivated' },
-    { department: 'Admin',   itemName: 'ID Card Returned' },
-    { department: 'Admin',   itemName: 'Access Card / Keys Returned' },
+    { department: 'Admin',   itemName: 'ID Card Returned', assetCategoryCode: 'access_card' },
+    { department: 'Admin',   itemName: 'Access Card / Keys Returned', assetCategoryCode: 'access_card' },
     { department: 'Finance', itemName: 'Salary Advance / Loan Cleared' },
     { department: 'Finance', itemName: 'Pending Expense Claims Settled' },
     { department: 'HR',      itemName: 'PF / ESI Paperwork Completed' },
@@ -45,6 +45,28 @@ export const LEGACY_LETTER_ITEM_NAMES = {
 export const letterKeyForItem = (item) =>
     item?.letterTypeKey || LEGACY_LETTER_ITEM_NAMES[item?.itemName] || '';
 
+/**
+ * `assetCategoryCode` binds a checklist item to an `asset.category` Lookup code (see
+ * DEFAULT_CHECKLIST_ITEMS above), mirroring `letterTypeKey` exactly (module plan §A4.1).
+ * '' = a plain item that verifies nothing. Same legacy-name fallback shape as
+ * LEGACY_LETTER_ITEM_NAMES, for checklists created before this binding existed.
+ *
+ * Known limitation: "ID Card Returned" and "Access Card / Keys Returned" both resolve to
+ * the single seeded 'access_card' category (there is no separate ID-card category) — an
+ * employee with open assignments in that category will see the SAME pending assets listed
+ * on both items. Ticking either one performs the actual return (see
+ * ExitChecklist.controller.js), so ticking the other afterward finds nothing left open and
+ * is a safe no-op rather than a double-return.
+ */
+export const LEGACY_ASSET_ITEM_NAMES = {
+    'Laptop / Desktop Returned': 'it_equipment',
+    'ID Card Returned': 'access_card',
+    'Access Card / Keys Returned': 'access_card',
+};
+
+export const assetCategoryForItem = (item) =>
+    item?.assetCategoryCode || LEGACY_ASSET_ITEM_NAMES[item?.itemName] || '';
+
 const ChecklistItemSchema = new mongoose.Schema({
     department: {
         type: String,
@@ -67,6 +89,19 @@ const ChecklistItemSchema = new mongoose.Schema({
         ref: 'IssuedLetter',
         default: null
     },
+    // Binds this item to an `asset.category` Lookup code (see assetCategoryForItem above).
+    // '' = a plain item that verifies nothing.
+    assetCategoryCode: {
+        type: String,
+        default: ''
+    },
+    // The leaver's OPEN AssetAssignment row(s) in that category, stamped at checklist
+    // generation time. Ticking this item Completed performs the actual return against each
+    // of these (ExitChecklist.controller.js) rather than only asserting one happened.
+    assetAssignmentIDs: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'AssetAssignment'
+    }],
     status: {
         type: String,
         enum: ['Pending', 'Completed', 'NA'],

@@ -4,6 +4,14 @@ import { logAction } from "../utils/logger.js";
 import { getStageReviewers, processWorkflowAction, checkAndAdvanceWorkflow } from "../utils/workflowEngine.js";
 import { reverseWorkflowFinalization } from "../utils/workflowHandlers.js";
 import { guardOrgScope } from "../utils/orgScopeGuard.js";
+import { getActiveDelegatorIDs } from "../utils/managerTeamScope.js";
+
+// WorkflowInstance.targetModel → the Approval Delegation type that covers it. Only Leave
+// and Reimbursement route through this dynamic engine today (see targetModel's enum on
+// WorkflowInstance.model.js) — Loan/SalaryCalculation/Resignation/LeaveBalanceAdjustmentRequest
+// are deliberately never affected by a delegation, matching the same scope
+// UnifiedApprovals.controller.js's DELEGATION_TYPE_MODULES promises for the legacy path.
+const DELEGATION_TYPE_FOR_TARGET_MODEL = { Leave: 'LEAVE', Reimbursement: 'EXPENSE' };
 
 // A reviewer may recall their own most recent action only within this window — bounds the
 // risk of undoing something someone else has since built on, and matches the common
@@ -105,7 +113,20 @@ export const HandleProcessAction = async (req, res) => {
 
         // 2. Authorization Check
         const reviewers = await getStageReviewers(instanceId);
-        const isAuthorized = reviewers.some(r => r.id.toString() === reviewerId.toString());
+        let isAuthorized = reviewers.some(r => r.id.toString() === reviewerId.toString());
+
+        // Also authorized via an active Approval Delegation naming this caller as
+        // delegatee, for the type this instance's targetModel maps to — checked against
+        // the LIVE `reviewers` list above (not the instance's stored authorizedReviewerIDs
+        // snapshot, which is only refreshed on stage-advance and would miss a delegation
+        // that started after this stage was entered).
+        if (!isAuthorized && req.EMid) {
+            const delegationType = DELEGATION_TYPE_FOR_TARGET_MODEL[instance.targetModel];
+            if (delegationType) {
+                const delegatorIDs = (await getActiveDelegatorIDs(req.EMid, delegationType)).map(id => id.toString());
+                isAuthorized = reviewers.some(r => delegatorIDs.includes(r.id.toString()));
+            }
+        }
 
         if (!isAuthorized && req.Role !== 'Admin') {
             return res.status(403).json({ success: false, message: "You are not an authorized reviewer for this stage" });

@@ -12,7 +12,7 @@
  *     have" means the whole group. Verified by comparing the group's own figures against the
  *     sum of its children queried individually.
  *  2. SCORING CONFIG rolls DOWN. A child company with no config of its own must inherit the
- *     nearest ancestor's weights (source: 'inherited'), and fall back to the SAINT defaults
+ *     nearest ancestor's weights (source: 'inherited'), and fall back to the DigitalBrandAI defaults
  *     only when nothing in the chain has one. Verified by writing a config on the group,
  *     re-reading it from a child, then removing it again.
  *
@@ -117,10 +117,10 @@ const main = async () => {
 
     try {
         // Baseline: with nothing configured anywhere in the chain, the child must fall back to
-        // the SAINT defaults and SAY so.
+        // the DigitalBrandAI defaults and SAY so.
         if (!preExistingGroup && !preExistingChild) {
             const base = await runHandler(HandleGetScoreConfig, { organizationID: child });
-            ok("child with no config anywhere in the chain falls back to SAINT defaults",
+            ok("child with no config anywhere in the chain falls back to DigitalBrandAI defaults",
                 base.body?.meta?.source === "default"
                 && base.body?.data?.favouritism?.approvalGapWeight === DEFAULT_EXECUTIVE_SCORE_CONFIG.favouritism.approvalGapWeight,
                 `source=${base.body?.meta?.source}`);
@@ -142,7 +142,7 @@ const main = async () => {
         ok("child is told the weights are INHERITED, and from which org",
             inherited.body?.meta?.source === "inherited" && String(inherited.body?.meta?.sourceOrgID) === String(group),
             `source=${inherited.body?.meta?.source} from=${inherited.body?.meta?.sourceOrgID}`);
-        ok("unset fields still fall back to the SAINT defaults, not to zero",
+        ok("unset fields still fall back to the DigitalBrandAI defaults, not to zero",
             inherited.body?.data?.neglect?.avgHoldCapDays === DEFAULT_EXECUTIVE_SCORE_CONFIG.neglect.avgHoldCapDays,
             `avgHoldCapDays=${inherited.body?.data?.neglect?.avgHoldCapDays}`);
 

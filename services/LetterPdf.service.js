@@ -329,6 +329,74 @@ const isInlineOnly = (node) => {
  * rather than guessed because table columns are declared in PERCENTAGES, and pdfmake has no
  * percentage width — resolving them needs the real containing width at every nesting level.
  */
+/**
+ * Move every `pageBreak: 'after'` onto the FOLLOWING element as `pageBreak: 'before'`.
+ *
+ * WHY: an 'after' break has to be CARRIED by an element, and the composer's page-break
+ * block is a zero-height one (see the `pageBreak` case above — `{text: '', fontSize: 1}`).
+ * When the content above happens to fill the page exactly, that invisible 1pt carrier no
+ * longer fits either: it flows onto the NEXT page, and only THEN does its 'after' break
+ * fire — pushing the real content one page further and leaving a page holding nothing but
+ * the carrier. That is a visually BLANK page in the middle of the letter.
+ *
+ * The failure is invisible in testing because it depends entirely on whether the body above
+ * ended near a page boundary: the same design renders 2 clean pages for one employee and 3
+ * with a blank middle for another whose designation wrapped one line further.
+ *
+ * Re-anchoring the break to the next real element deletes the carrier, so there is nothing
+ * left to occupy the skipped page — the following content lands on the next page whether or
+ * not the previous one was already full. A trailing break with nothing after it is dropped
+ * outright, for the same reason (it would otherwise mint a blank final page).
+ *
+ * ⚠️ MUST RECURSE. `buildContent` returns the whole letter as a SINGLE `{stack: [...]}` node
+ * (the composer wraps every block in one container div), so the breaks are nested one level
+ * down, not at the top. A top-level-only pass finds zero of them and silently changes
+ * nothing — which is exactly how the first attempt at this fix appeared to work and did not.
+ */
+const reanchorPageBreaks = (content) => {
+    const isEmptyCarrier = (n) => !n.table && !n.image && !n.canvas && !n.ul && !n.ol
+        && !n.stack && !n.columns && (n.text === '' || n.text == null);
+
+    const walk = (arr) => {
+        const out = [];
+        let pending = false;
+        for (const original of arr) {
+            if (!original || typeof original !== 'object') { out.push(original); continue; }
+
+            // Descend first, so a break nested inside a container is re-anchored against
+            // that container's own siblings.
+            let node = original;
+            if (Array.isArray(node.stack)) node = { ...node, stack: walk(node.stack) };
+            else if (Array.isArray(node.columns)) node = { ...node, columns: walk(node.columns) };
+
+            if (node.pageBreak === 'after') {
+                pending = true;
+                const { pageBreak, ...rest } = node;
+                void pageBreak;
+                // Keep anything that carried real content; drop a carrier that existed only
+                // to hold the break.
+                if (!isEmptyCarrier(rest)) out.push(rest);
+                continue;
+            }
+
+            if (pending) {
+                out.push({ ...node, pageBreak: 'before' });
+                pending = false;
+                continue;
+            }
+            out.push(node);
+        }
+        // `pending` still true here means the break was last in THIS list. Dropped rather
+        // than carried outward: at the end of the document it would mint a blank final page,
+        // and at the end of a nested container the next sibling belongs to the parent, where
+        // re-anchoring it would move a break across a container boundary it was never
+        // written to cross.
+        return out;
+    };
+
+    return walk(content);
+};
+
 const buildContent = (parent, textStyle, width) => {
     const out = [];
 
@@ -476,6 +544,13 @@ const buildContent = (parent, textStyle, width) => {
                     if (isInlineOnly(node)) {
                         const runs = collectRuns(node, headStyle);
                         if (!runs.length) {
+                            // A PAGE BREAK IS ALL THIS BLOCK IS. The composer emits it as
+                            // `<div style="page-break-after:always;height:0"></div>` — no
+                            // text, no margin — so the "drop empty blocks" rule below threw
+                            // the break away with the empty div that carried it, and a
+                            // design that explicitly separated its letter from its annexure
+                            // still ran them together. Emit a zero-height carrier instead.
+                            if (pageBreak) { push({ text: '', fontSize: 1 }); break; }
                             // Preserve a deliberate spacer (a block with margin but no text);
                             // drop pure source-indentation noise.
                             if (pdfMargin[1] || pdfMargin[3]) push({ text: '', margin: pdfMargin, fontSize: 1 });
@@ -930,6 +1005,19 @@ const buildWatermarkBackground = (watermarkEl, setup) => {
     const img = watermarkEl.querySelector('img');
     const src = img?.getAttribute('src') || '';
 
+    // STATIONERY: the artwork is the sheet, so it covers the page corner to corner. Both
+    // width and height are given, which makes pdfmake fill rather than fit — artwork drawn
+    // for a different page size stretches instead of leaving a bare strip along one edge.
+    if (src && /^data:image\/(png|jpe?g)/i.test(src) && watermarkEl.getAttribute('data-full-page')) {
+        return {
+            image: src,
+            width: setup.pageWidth,
+            height: setup.pageHeight,
+            opacity,
+            absolutePosition: { x: 0, y: 0 },
+        };
+    }
+
     if (src && /^data:image\/(png|jpe?g)/i.test(src)) {
         // 60% of the page width, matching the HTML's `max-width:60%`.
         const width = setup.pageWidth * 0.6;
@@ -1041,7 +1129,7 @@ export const renderLetterHtmlToPdf = async ({ html, title = 'Letter' } = {}) => 
     // buildWatermarkBackground for why the old "does not print" note was wrong.
     const watermarkEl = extractWatermark(pageEl);
 
-    const content = buildContent(pageEl, textStyle, setup.contentWidth);
+    const content = reanchorPageBreaks(buildContent(pageEl, textStyle, setup.contentWidth));
     if (!content.length) throw new Error('Cannot render a PDF: the letter produced no printable content.');
 
     const running = letterheadEl ? buildRunningHeader(letterheadEl, textStyle, setup) : null;

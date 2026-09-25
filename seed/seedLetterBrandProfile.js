@@ -18,7 +18,7 @@ import { DocumentBrandProfile } from "../models/DocumentBrandProfile.model.js"
  * Any org wanting more can clone and edit it.
  *
  * Idempotent — keyed by {organizationID: null, name}. Never overwrites an existing row: it
- * is editable by a Digital BrandAI super-admin, and a boot-time `$set` would revert those edits on
+ * is editable by a DigitalBrandAI super-admin, and a boot-time `$set` would revert those edits on
  * every deploy.
  */
 export const seedLetterBrandProfile = async () => {

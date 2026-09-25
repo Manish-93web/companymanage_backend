@@ -6,9 +6,9 @@ import { Organization } from "../models/Organization.model.js"
 import { Admin } from "../models/Admin.model.js"
 import { HumanResources } from "../models/HR.model.js"
 import { CrossOrgApproval } from "../models/CrossOrgApproval.model.js"
-import NotificationService from "../utils/NotificationService.js"
-import { fetchDescendantOrganizationIds, fetchAncestorOrganizationIds } from "../utils/hierarchy.js"
+import { fetchDescendantOrganizationIds, fetchAncestorOrganizationIds, fetchEntireTreeIds, resolveInheritedOrgFlag } from "../utils/hierarchy.js"
 import { validateReportingManagers, validateMatrixManagers, requiresCrossOrgApproval } from "../utils/reportingManagerValidator.js"
+import { notifyCrossOrgManagerAssigned } from "../utils/crossOrgManagerNotify.js"
 import { applyEmployeeListFilters } from "../utils/employeeListFilters.js"
 import { validateWeeklyOffRules, buildWeeklyOffVersionUpdate } from "../utils/weeklyOffs.js"
 import { Notice } from "../models/Notice.model.js"
@@ -19,13 +19,15 @@ import { WorkingHours } from "../models/WorkingHours.model.js"
 import { EmploymentSpell } from "../models/EmploymentSpell.model.js"
 import { exitDateOf } from "../utils/statutoryReportUtils.js"
 import { SalaryCalculation } from "../models/SalaryCalculation.model.js"
-import { ON_LEAVE_STATUSES, getOnLeaveStatuses, buildOnLeaveStatusResolver } from "../utils/leaveStatus.js"
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees, getOnLeaveStatusesForEmployee } from "../utils/leaveStatus.js"
 import bcrypt from 'bcrypt'
 import { logAction } from "../utils/logger.js"
+import { maskResponseData, resolveMaskingContext, resolveMaskedFieldsForEmployee } from "../utils/authUtils.js"
 import { SendResetPasswordConfimation } from "../mailtrap/emails.js"
 import { applyAssignmentRulesToUser } from "../utils/authUtils.js"
 import { syncLinkedHRFromEmployee } from "../utils/hrEmployeeLinkSync.js"
-import { resolveScopedOrgIds, isOrgInScope } from "../utils/orgScopeGuard.js"
+import { resolveScopedOrgIds, isOrgInScope, guardOrgScope, resolveListOrgIds } from "../utils/orgScopeGuard.js"
+import { memoryCache } from "../utils/cache.js"
 import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js"
 import { buildPatternPassword, MIN_PASSWORD_LENGTH } from "../utils/passwordPattern.js"
 import { PermissionAssignment } from "../models/PermissionAssignment.model.js"
@@ -33,10 +35,20 @@ import { Role } from "../models/Role.model.js"
 import { storeImageIfInline } from "../utils/mediaUpload.js"
 import { saveFile } from "../utils/fileStore.js"
 import { deputedInEmployeeIDs, resolveAssignmentsBulk, resolveAssignment } from "../utils/assignmentResolver.js"
-import { fillDeputedHostFields, annotateDeputationBadges } from "../utils/deputationVisibility.js"
+import { fillDeputedHostFields, annotateDeputationBadges, applyDeputationVisibility } from "../utils/deputationVisibility.js"
 import { resolveAttendancePolicy, isAppPunchAllowed } from "../utils/attendancePolicy.js"
-import { PUNCH_MODES, PUNCH_MODE_INHERIT } from "../config/enums.js"
+import { PUNCH_MODES, PUNCH_MODE_INHERIT, EMPLOYMENT_TYPES, DEFAULT_EMPLOYMENT_TYPE } from "../config/enums.js"
 import { LeaveBalanceAdjustmentRequest } from "../models/LeaveBalanceAdjustmentRequest.model.js"
+import { buildPiiEncMirror, buildDependentsPiiEncMirror } from "../utils/piiCrypto.js"
+import { checkEmployeeDuplicates, buildEmployeeDoc, normalizeExtendedProfile } from "../utils/employeeFactory.js"
+import { generateEmployeeCode } from "../utils/empCodeGenerator.js"
+import { GenerateVerificationToken } from "../utils/generateverificationtoken.js"
+import { resolveLeavePlanForEmployee } from "../utils/leavePlanResolver.js"
+import { computeModel2Available } from "../utils/leaveBalanceCore.js"
+import { computeTenureDays } from "../utils/employmentSpellResolver.js"
+import { assignPoliciesForNewEmployee } from "../utils/policyUtils.js"
+import { buildEmployeesWorkbook } from "../utils/employeesExportExcel.js"
+import { checkEmployeeLimit } from "./Admin.controller.js"
 
 /**
  * Separation/offboarding fields, appended to the MANAGEMENT-facing employee projections.
@@ -73,15 +85,869 @@ const findActiveAadharDuplicate = (employeeId, aadharNumber) =>
         status: "Active"
     }).populate("organizationID", "name")
 
+// biometricId's partial-unique index is scoped to {organizationID, biometricId}
+// (Employee.model.js) regardless of status — no Active-only filter, unlike aadharNumber above.
+const findBiometricIdDuplicate = (employeeId, organizationID, biometricId) =>
+    Employee.findOne({
+        _id: { $ne: employeeId },
+        organizationID,
+        biometricId,
+    })
+
+// Get All Employees with filters
+// Shared org-scope + filter query builder for the employee list. Used by BOTH
+// HandleGetAllEmployees (paginated JSON list) and HandleExportEmployees (full-set
+// server-side export, see Docs/EXCEL_EXPORT_HOW_IT_WORKS.md §3) so the two can never
+// silently diverge on who is in scope. Deliberately extracted as a PURE query-builder
+// only (no fetch/populate/pagination/masking) — that keeps each handler free to shape
+// its own response, while the genuinely delicate, easy-to-get-wrong-by-hand part (org
+// scope, deputation union, ancestor/descendant rollup) is shared instead of duplicated.
+const buildEmployeeListQuery = async (req) => {
+    const { organizationID, hrID, employeeID, status, search = "", department } = req.query
+    // When set, scope strictly to the selected org (no ancestor/descendant rollup).
+    // Used by screens that operate on a single org's own staff, e.g. Assign Managers.
+    const exactOrg = req.query.exactOrg === "true" || req.query.exactOrg === true;
+
+    let query = {}
+    let targetOrgID = organizationID;
+    const hrForced = !req.AdminId && !!req.ORGID;
+
+    // req.ORGID is the caller's HOME org from the JWT and never updates for the life of
+    // a deputation — so an Employee/Manager caller who is currently deputed to a host org
+    // would otherwise never see that host org's people here, only their home org's (same
+    // gap fixed in Employee.controller.js's HandleAllEmployeesIDS). Resolved once and
+    // folded into both scope branches below. No-op for HR/Admin (no req.EMid) and for a
+    // non-deputed caller (workingOrgID === their own org, already in scope).
+    let callerWorkingOrgID = null;
+    if (req.EMid) {
+        const assignment = await resolveAssignment(req.EMid);
+        if (assignment?.workingOrgID) callerWorkingOrgID = String(assignment.workingOrgID);
+    }
+
+    // If Not Admin, default to their own organization.
+    // Exception: with exactOrg a specific org may be requested (e.g. the Assign
+    // Managers screen's org picker); honour it below, but only after verifying it
+    // sits inside the HR's permitted subtree — this only ever narrows what the HR
+    // could already see via the rollup, so it exposes no new data.
+    if (hrForced && !(exactOrg && organizationID && organizationID !== "all")) {
+        targetOrgID = req.ORGID;
+    }
+
+    // Only add organization filter if targetOrgID is a valid ObjectId and not 'all'
+    if (targetOrgID && targetOrgID !== "all" && mongoose.Types.ObjectId.isValid(targetOrgID)) {
+        if (exactOrg) {
+            // Strict single-org scope — only this org's own employees.
+            if (hrForced) {
+                const hrOrgID = req.ORGID.toString();
+                // Descendants + explicit grant only — no ancestor reach for HR here
+                // either, same fix as the default branch above (project_employee_list_api_unification).
+                const descendantIds = await fetchDescendantOrganizationIds(hrOrgID);
+                const permitted = new Set([hrOrgID, ...descendantIds.map(String)]);
+                // An explicit multi-org grant names sibling companies no tree walk from
+                // the HR's own org can reach — without this, selecting a granted sibling
+                // silently falls back to their own org.
+                for (const id of await resolveScopedOrgIds(req)) permitted.add(id);
+                if (callerWorkingOrgID) permitted.add(callerWorkingOrgID);
+                // Out-of-scope request → fall back to the HR's own org.
+                if (!permitted.has(targetOrgID.toString())) targetOrgID = hrOrgID;
+            }
+            // The picked org may itself be a Group org with no employees of its own —
+            // its headcount sits under its child orgs — so include descendants too,
+            // same as every other org-filtered list in this codebase (e.g.
+            // HandleAllEmployeesIDS, HandleGetOrgChartNode).
+            const targetDescendantIds = await fetchDescendantOrganizationIds(targetOrgID);
+            query.organizationID = { $in: [targetOrgID.toString(), ...targetDescendantIds.map(String)] };
+        } else if (hrForced) {
+            // Non-Admin, no exactOrg: resolveListOrgIds narrows resolveScopedOrgIds(req)
+            // (own org + descendants, UNLESS excludeOwnOrgFromScope is set on their
+            // PermissionAssignment, unioned with any explicit scopeOrganizationIDs grant)
+            // down to the requested organizationID's own subtree, when the caller picked
+            // one in the Organization filter. Previously this ignored the filter entirely
+            // and always returned the caller's WHOLE tree, so picking a specific child org
+            // had no effect — every sibling org's employees still came back too. See
+            // project_rbac_scope_cannot_exclude_own_org for why the union can't just ADD
+            // targetOrgID on top instead of narrowing through resolveListOrgIds.
+            const requestedOrgID = organizationID && mongoose.Types.ObjectId.isValid(organizationID) ? organizationID : null;
+            const scopedOrgIds = new Set(await resolveListOrgIds(req, requestedOrgID));
+            if (callerWorkingOrgID) scopedOrgIds.add(callerWorkingOrgID);
+            query.organizationID = { $in: [...scopedOrgIds] };
+        } else {
+            // Ancestor (parent-org) rollup is Admin/Owner-only. An HR homed to (or
+            // filtered to) a child org must never automatically gain visibility into
+            // that org's PARENT just from the tree walk — only an explicit
+            // scopeOrganizationIDs grant should ever add an org outside their own
+            // subtree. See project_employee_list_api_unification: this was a real
+            // scope-widening bug caught after unifying with the HR twin, which never
+            // included ancestors, and was reverted here to match.
+            const descendantIds = await fetchDescendantOrganizationIds(targetOrgID);
+            const ancestorIds = await fetchAncestorOrganizationIds(targetOrgID);
+            // Include selected org + its descendants (children) + ancestors (parents)
+            const orgSet = new Set([targetOrgID.toString(), ...descendantIds.map(String), ...ancestorIds.map(String)]);
+            query.organizationID = { $in: [...orgSet] };
+        }
+    }
+
+    if (hrID && mongoose.Types.ObjectId.isValid(hrID)) {
+        // Get the HR's organization and scope to its full tree
+        const hr = await HumanResources.findById(hrID).select("organizationID")
+        if (hr && hr.organizationID) {
+            const hrOrgID = hr.organizationID.toString();
+            const [descendantIds, ancestorIds] = await Promise.all([
+                fetchDescendantOrganizationIds(hrOrgID),
+                fetchAncestorOrganizationIds(hrOrgID),
+            ]);
+            query.organizationID = { $in: [hrOrgID, ...descendantIds, ...ancestorIds] };
+        } else if (!hr) {
+            // Signalled back rather than responding here — this builder is shared by two
+            // handlers whose response shapes differ, so only the caller may write to `res`.
+            return { hrNotFound: true }
+        }
+    }
+
+    // Phase 2 (§3, DEPUTATION.md): deputed-in employees, unioned in before `_id` is
+    // applied — this handler doubles as the detail endpoint (below), so a host HR
+    // opening a deputed-in employee's detail dialog must not be blocked by a hard AND
+    // between `_id` and a home-org-only `organizationID` filter.
+    //
+    // `callerOrgSet` is kept for the badge/redaction pass after the fetch — only when a
+    // home-org scope was actually built above (skipped for Admin's unscoped case and an
+    // unfiltered "all orgs" request, where there is no "caller org" to badge against).
+    let callerOrgSet = null;
+    if (query.organizationID) {
+        callerOrgSet = typeof query.organizationID === "object" && query.organizationID.$in
+            ? query.organizationID.$in
+            : [query.organizationID];
+        const candidateIDs = await deputedInEmployeeIDs(callerOrgSet);
+        if (candidateIDs.length > 0) {
+            query.$or = [
+                { organizationID: query.organizationID },
+                { _id: { $in: candidateIDs } },
+            ];
+            delete query.organizationID;
+        }
+    }
+
+    if (employeeID) {
+        query._id = employeeID
+    }
+
+    if (status && status !== "all") {
+        query.status = status
+    }
+
+    // Per-field filters (name / email / contactno / empCode / departments /
+    // designations) — shared with the HR list endpoint so the one Employees page
+    // gets identical results whichever portal it runs in. `department` is passed
+    // through for the legacy single-department callers.
+    await applyEmployeeListFilters(query, { ...req.query, department })
+
+    // Search logic
+    if (search) {
+        const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const searchRegex = new RegExp(escapedSearch, "i");
+        const searchOr = [
+            { firstname: searchRegex },
+            { lastname: searchRegex },
+            { email: searchRegex },
+            { empCode: searchRegex },
+            { contactnumber: searchRegex },
+            { aadharNumber: searchRegex },
+            { panNumber: searchRegex },
+            { uanNumber: searchRegex },
+            {
+                $expr: {
+                    $regexMatch: {
+                        input: { $concat: [{ $ifNull: ["$firstname", ""] }, " ", { $ifNull: ["$lastname", ""] }] },
+                        regex: escapedSearch,
+                        options: "i"
+                    }
+                }
+            }
+        ];
+        // The deputation union above may already occupy `query.$or` (org-scope OR
+        // deputed-in) — a bare overwrite here would silently drop it and hide every
+        // deputed-in employee the moment a search term is typed. Combine via $and,
+        // APPENDING to any $and applyEmployeeListFilters already built (department/
+        // designation/name filters) rather than replacing it.
+        if (query.$or) {
+            query.$and = [...(query.$and || []), { $or: query.$or }, { $or: searchOr }];
+            delete query.$or;
+        } else {
+            query.$or = searchOr;
+        }
+    }
+
+    return { query, callerOrgSet }
+}
+
 // HandleAllEmployees used to be a second, independently-maintained implementation of
 // this exact query (same scope/search/deputation logic, different field-select and no
-// ancestor-org rollup — see Docs/API_DEDUPLICATION_PLAN.md §3b). Admin.controller.js's
-// HandleGetAllEmployees is now the single source of truth (ancestor+descendant rollup,
-// hrID/employeeID/exactOrg support, the N+1 shift-name fix, and a field-select that is a
-// superset of what this handler used to select) — re-exported under this name so every
-// existing caller of GET /api/v1/employee/all keeps working unchanged. Mirrors the same
-// pattern already used for GetTeamAttendanceHeatmap in Manager.controller.js.
-export { HandleGetAllEmployees as HandleAllEmployees } from './Admin.controller.js';
+// ancestor-org rollup — see Docs/API_DEDUPLICATION_PLAN.md §3b). This is now the single
+// source of truth (ancestor+descendant rollup, hrID/employeeID/exactOrg support, the N+1
+// shift-name fix, and a field-select that is a superset of what HandleAllEmployees used
+// to select) — relocated verbatim from Admin.controller.js 2026-09-19
+// (ADMIN_CONTROLLER_MODULARIZATION_PLAN.md Phase 6) and re-exported under the alias below
+// so every existing caller of GET /api/v1/employee/all keeps working unchanged. Mirrors
+// the same pattern already used for GetTeamAttendanceHeatmap in Manager.controller.js.
+export const HandleGetAllEmployees = async (req, res) => {
+    try {
+        // Paginate when the caller asks for it — by page, by limit, or both. Same rule as
+        // the HR list endpoint (Employee.controller HandleAllEmployees) so a caller can
+        // switch between the two without the result set changing shape underneath it.
+        const wantsPagination = !!(req.query.page || req.query.limit);
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 100;
+
+        const { query, callerOrgSet, hrNotFound } = await buildEmployeeListQuery(req);
+        if (hrNotFound) return res.status(404).json({ success: false, message: "HR not found" })
+
+        const totalEmployees = await Employee.countDocuments(query);
+
+        let employeeQuery = Employee.find(query)
+            .populate("department", "name parentDepartment")
+            .populate("designation", "name parentDesignation")
+            .populate("jobGrade", "name level code")
+            .populate("leavePlanID", "name isDefault isActive")
+            .populate("organizationID", "name OrganizationURL")
+            .populate({
+                path: "reportingManagerIDs",
+                select: "firstname lastname empCode organizationID",
+                populate: { path: "organizationID", select: "name" }
+            })
+            .populate({
+                path: "matrixManagerIDs",
+                select: "firstname lastname empCode organizationID",
+                populate: { path: "organizationID", select: "name" }
+            })
+            // currentShiftID was SELECTED but never POPULATED, so the list returned a bare
+            // ObjectId with no shift name. The Shift Assignment page therefore fell back to
+            // one GET /employee-shifts/current/:id PER ROW — 109 employees = 109 requests
+            // (an N+1 that also produced 109 error toasts when any of them 403'd). Populating
+            // it here lets that page read the shift straight off the row it already has.
+            .populate("currentShiftID", "shiftName startTime endTime")
+            .populate("linkedHRID", "email")
+            .select("firstname lastname email contactnumber profilePhoto department designation jobGrade attendance notice salary leaverequest generaterequest isverified empCode joiningDate createdAt organizationID salaryOrganizationID gender maritalStatus resignationDate status role linkedHRID currentShiftID shiftAssignmentType bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber biometricId reportingManagerIDs matrixManagerIDs teamIDs weeklyOffs weeklyOffVersions weeklyOffWorkPolicy holidayWorkPolicy weeklyOffEligibility attendanceTracking attendanceExemptionReason attendanceTrackingVersions payrollApplicable attendanceModeOverride punchModeOverride compOffBalance ot_enabled device leavePlanID confirmationDate probationStatus dateOfBirth bloodGroup nationality fatherName spouseName emergencyContactName emergencyContactPhone emergencyContactRelation currentAddress permanentAddress passportNumber passportExpiry drivingLicenseNumber highestQualification university yearOfPassing previousEmployment noticePeriodDays probationPeriodDays ifscCode bankBranch pfOptOut pfContributionBasis pfEmployerContributionBasis esiManualExempt tdsManualExempt taxRegimePreference employmentType salutation middleName displayName personalEmail alternateContactNumber placeOfBirth religion casteCategory motherName marriageDate physicallyChallenged disabilityType disabilityPercentage internationalWorker covidVaccination voterIDNumber nameAsPerAadhaar nameAsPerPAN accountType paymentMode workLocation costCenter businessUnit dependents separationStatus lastWorkingDay relievingDate exitReason exitReasonCategory rehireEligible noticePeriodShortfallDays")
+            .sort({ createdAt: -1 });
+
+        let employees;
+        let paginationObj = {
+            total: totalEmployees,
+            page: 1,
+            limit: totalEmployees || 1,
+            pages: 1
+        };
+
+        if (wantsPagination) {
+            const skip = (page - 1) * limit;
+            employees = await employeeQuery.skip(skip).limit(limit);
+            paginationObj = {
+                total: totalEmployees,
+                page,
+                limit,
+                pages: Math.ceil(totalEmployees / limit)
+            };
+        } else {
+            employees = await employeeQuery;
+        }
+
+        // Phase 2 (§3, §7.1): badge rows pulled in only via deputation, and redact
+        // SENSITIVE_EMPLOYEE_FIELDS from them unless showDeputedSalaryToHost allows it.
+        // Converted to plain objects first — `delete doc[field]` on a hydrated Mongoose
+        // document does not reliably survive JSON serialization; a plain object does.
+        //
+        // Found 2026-08-06: a root Admin with NO org filter ("All Organizations") left
+        // `callerOrgSet` null, so this whole pass was skipped — a deputed employee still
+        // appeared in the list (nothing had filtered them out) but with no "Deputed In/Out"
+        // badge at all, on the one view that has literally every employee in it. Fixed by
+        // deriving a fallback set from the orgs actually present on THIS PAGE instead of
+        // skipping: every row's own `organizationID` is trivially a member of a set built
+        // from those same rows, so `legalOrgID` always matches for every row and
+        // `canSeeDeputedSalary` (utils/deputationVisibility.js) short-circuits true on that
+        // first check — i.e. Admin still sees pay/PII completely unredacted here, exactly
+        // as everywhere else in the codebase (`guardOrgScope` bypasses Admin
+        // unconditionally), while the badge still resolves correctly per row.
+        employees = employees.map(e => e.toObject());
+        const visibilityOrgSet = callerOrgSet
+            || [...new Set(employees.map(e => e.organizationID?._id || e.organizationID).filter(Boolean).map(String))];
+        if (visibilityOrgSet.length) {
+            await applyDeputationVisibility(employees, visibilityOrgSet);
+        }
+
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — this list can include the
+        // caller's own row incidentally (an Employee/Manager-token caller browsing their scope),
+        // but that's not a designed "view yourself" feature here the way Manager.controller.js's
+        // includeSelf is, so no self-exemption is applied. Masking is resolved the same way for
+        // every caller including Admin — the deputation-visibility comment above documents that
+        // Admin bypasses ORG-SCOPE restrictions (which orgs/employees are visible at all), a
+        // separate axis from field-level masking; resolveMaskedFields has no Admin special-case,
+        // so it responds correctly if an org ever configures maskedFields on an Admin-tier Role
+        // (e.g. a support/junior-admin account) instead of silently never applying to Admin.
+        const maskingContext = await resolveMaskingContext(req);
+        const maskedEmployees = employees.map(emp =>
+            maskResponseData(emp, resolveMaskedFieldsForEmployee(maskingContext, emp))
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: maskedEmployees,
+            // Flat mirror of paginationObj — this handler also backs GET /employee/all
+            // (re-exported under the alias below), whose existing consumers (HR async
+            // reducer) read total/page/limit/totalPages flat.
+            // Additive only: `pagination` stays for existing Admin-side consumers.
+            total: paginationObj.total,
+            page: paginationObj.page,
+            limit: paginationObj.limit,
+            totalPages: paginationObj.pages,
+            type: "AllEmployees",
+            pagination: paginationObj
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message })
+    }
+}
+
+export { HandleGetAllEmployees as HandleAllEmployees };
+
+// Server-side Employees export (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — ONE shared endpoint AND
+// ONE file shape for every caller (Admin/HR/Owner/any other role holding EMPLOYEE_VIEW). The
+// frontend's client-side handleExport already produced an identical shape for both portals
+// (only the branding header's org name ever differed) — unlike Salaries (§8), there was no
+// per-portal format split to reconcile here. Shares `buildEmployeeListQuery` with
+// HandleGetAllEmployees above so the export can never silently show a different employee set
+// than the list (§3) — the org-scope/deputation-union logic is exactly the delicate,
+// easy-to-get-wrong-by-hand part that must not be duplicated. Gated by EMPLOYEE_VIEW: the
+// Export button itself carries no separate PermissionGate today (grepped, confirmed absent),
+// so this mirrors the permission that already gates the whole Employees page route rather than
+// inventing a narrower one. Relocated verbatim from Admin.controller.js 2026-09-19 (Phase 6).
+export const HandleExportEmployees = async (req, res) => {
+    try {
+        const { organizationID } = req.query;
+        const { query, callerOrgSet, hrNotFound } = await buildEmployeeListQuery(req);
+        if (hrNotFound) return res.status(404).json({ success: false, message: "HR not found" })
+
+        let employees = await Employee.find(query)
+            .populate("department", "name")
+            .populate("designation", "name")
+            .populate("organizationID", "name")
+            .populate("jobGrade", "level")
+            .select("firstname lastname email contactnumber department designation organizationID jobGrade costCenter empCode joiningDate status employmentType payrollApplicable bankName bankAccountNumber panNumber uanNumber")
+            .lean();
+
+        if (!employees.length) {
+            return res.status(404).json({ success: false, message: "There are no employees to export" });
+        }
+
+        // Same badge/redact/host-fallback pass HandleGetAllEmployees runs on the list — the
+        // export selects the exact SENSITIVE_EMPLOYEE_FIELDS the list does (bank/PAN/UAN), so a
+        // row the caller sees only BECAUSE of a deputation must come out redacted here exactly
+        // as it would on screen, not unmasked just because this is a bulk download.
+        const visibilityOrgSet = callerOrgSet
+            || [...new Set(employees.map(e => e.organizationID?._id || e.organizationID).filter(Boolean).map(String))];
+        if (visibilityOrgSet.length) {
+            await applyDeputationVisibility(employees, visibilityOrgSet);
+        }
+
+        const maskingContext = await resolveMaskingContext(req);
+        employees = employees.map(emp => maskResponseData(emp, resolveMaskedFieldsForEmployee(maskingContext, emp)));
+
+        // Requested org's name wins, looked up directly — a requested org can have zero DIRECT
+        // rows (every match belongs to a descendant), which would otherwise fall through to
+        // whichever row happens to sort first and put the wrong org's name in the filename.
+        // Falls back to the caller's own home org (HR/Owner with no filter), then "All
+        // Organizations" (Admin, unfiltered) — same precedence the frontend's own orgName
+        // fallback used client-side.
+        let orgName = "All Organizations";
+        if (organizationID && organizationID !== "all") {
+            orgName = (await Organization.findById(organizationID).select("name").lean())?.name || "Organization";
+        } else if (req.ORGID && req.ORGID !== "all") {
+            orgName = (await Organization.findById(req.ORGID).select("name").lean())?.name || "Organization";
+        }
+
+        // PII_SECURITY_HARDENING_PLAN.md — a bulk export of bank/PAN/UAN data is at least as
+        // sensitive as a single-record read; log it the same way HandleExportSalaries does.
+        logAction(req, "READ", "Employee", null, "Employee",
+            { organizationID: (organizationID && organizationID !== "all") ? organizationID : null },
+            { organizationID: (organizationID && organizationID !== "all") ? organizationID : null, exportedCount: employees.length },
+            `Exported Employee Directory — ${orgName} (${employees.length} records)`)
+
+        const workbook = buildEmployeesWorkbook({ employees, orgName });
+        const fileName = `Employees_Export_${orgName.replace(/\s+/g, '_')}_${new Date().toLocaleDateString('en-GB').replace(/\//g, '-')}.xlsx`;
+
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        await workbook.xlsx.write(res);
+        return res.end();
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
+    }
+}
+
+// Create Employee for Admin — relocated verbatim from Admin.controller.js 2026-09-19 (Phase 6).
+// Shared Create-Employee endpoint used by BOTH the Admin and HR create dialogs (registered
+// above the admin-only wall in Admin.route.js, with its own VerifyHRorAdminToken — this
+// handler scopes to req.HRid + req.ORGID via guardOrgScope below).
+export const HandleCreateEmployeeForAdmin = async (req, res) => {
+    const {
+        firstname, lastname, email, password, contactnumber,
+        departmentID, designationID, jobGradeID, joiningDate, gender, maritalStatus,
+        organizationID, bankAccountNumber, bankName, panNumber, aadharNumber, uanNumber,
+        epfNumber, esiNumber, role, reportingManagerID, biometricId,
+        dateOfBirth, bloodGroup, nationality, fatherName, spouseName,
+        emergencyContactName, emergencyContactPhone, emergencyContactRelation,
+        currentAddress, permanentAddress,
+        passportNumber, passportExpiry, drivingLicenseNumber,
+        highestQualification, university, yearOfPassing,
+        previousEmployment, noticePeriodDays, probationPeriodDays,
+        ifscCode, bankBranch, empCode: providedEmpCode,
+        permissionRoleIds, scopeOrganizationIDs, previousSpellEmployeeID, rejoinPolicy, rejoinNotes
+    } = req.body
+    try {
+        if (!firstname) return res.status(400).json({ success: false, message: "First Name is required" })
+        // if (!email) return res.status(400).json({ success: false, message: "Email is required" }) // Made Optional
+        if (!password) return res.status(400).json({ success: false, message: "Password is required" })
+        if (!contactnumber) return res.status(400).json({ success: false, message: "Contact Number is required" })
+        if (!aadharNumber) return res.status(400).json({ success: false, message: "Aadhar Number is required" })
+        if (!organizationID) return res.status(400).json({ success: false, message: "Organization is required" })
+        if (!departmentID) return res.status(400).json({ success: false, message: "Department is required" })
+        if (!designationID) return res.status(400).json({ success: false, message: "Designation is required" })
+
+        // Active-uniqueness checks (email / contact / aadhar) — shared with bulk + import.
+        const dupe = await checkEmployeeDuplicates({ email, contactnumber, aadharNumber }, { requireAadharLength: false });
+        if (!dupe.ok) {
+            return res.status(400).json({ success: false, message: dupe.message });
+        }
+
+        // Rejoin linkage — never trust the client's claim; the prior record must actually
+        // exist and be Inactive (an Active employee can't have a "prior spell" already).
+        // Full doc (not just _id) fetched here since the EmploymentSpell snapshot below needs
+        // its joiningDate/exit fields — one query, reused, instead of re-fetching later.
+        let priorSpellEmployee = null
+        if (previousSpellEmployeeID) {
+            // leaveBalance.leaveType is deliberately left UNPOPULATED — computeModel2Available
+            // (below, at rejoin-time balance restoration) compares `entry.leaveType.toString()`
+            // against a plain leaveTypeId string, which breaks if leaveType is a populated
+            // subdocument instead of a raw ObjectId.
+            priorSpellEmployee = await Employee.findOne({ _id: previousSpellEmployeeID, status: "Inactive" })
+                .select("joiningDate relievingDate lastWorkingDay resignationDate exitReason organizationID leaveBalance leavePlanID")
+            if (!priorSpellEmployee) {
+                return res.status(400).json({ success: false, message: "Selected prior employee record was not found or is not Inactive" })
+            }
+        }
+
+        const organization = await Organization.findById(organizationID)
+        if (!organization) {
+            return res.status(404).json({ success: false, message: "Organization not found" })
+        }
+        // Was missing entirely — organizationID came straight from the request body with
+        // no check the caller may actually write there. Admin bypasses by design; an HR
+        // (or Manager/permitted Employee holding EMPLOYEE_CREATE) is confined to their own
+        // org tree ∪ any explicit scopeOrganizationIDs grant, same as every other write in
+        // this file. See project_employee_create_org_scope_idor_fix.
+        if (!(await guardOrgScope(req, res, organizationID))) return
+
+        // Additional org scope (permission scope beyond the employee's own org) is validated
+        // UP FRONT, before anything is created — never silently dropped or partially applied
+        // after the fact. Every submitted org must be in the SAME group tree as
+        // `organizationID` (fetchEntireTreeIds — root + all descendants; a scope grant
+        // spanning an unrelated tenant/group makes no sense and would be exactly the
+        // cross-tenant leak this codebase's org-scope audit exists to prevent), and — for a
+        // non-Admin caller — must also be within their own resolvable scope.
+        if (Array.isArray(scopeOrganizationIDs) && scopeOrganizationIDs.length > 0) {
+            const groupTreeIds = new Set(await fetchEntireTreeIds(organizationID))
+            const outOfGroup = [...new Set(scopeOrganizationIDs.map(String))].filter(id => !groupTreeIds.has(id))
+            if (outOfGroup.length > 0) {
+                return res.status(400).json({ success: false, message: `Additional organization scope must be within the same group as the employee's organization. Not in that group: ${outOfGroup.join(", ")}` })
+            }
+            if (!req.AdminId) {
+                const callerAllowed = new Set([...(await resolveScopedOrgIds(req))])
+                const outOfCallerScope = [...new Set(scopeOrganizationIDs.map(String))].filter(id => !callerAllowed.has(id))
+                if (outOfCallerScope.length > 0) {
+                    return res.status(403).json({ success: false, message: `You are not authorized to grant scope over: ${outOfCallerScope.join(", ")}` })
+                }
+            }
+        }
+
+        // maxEmployees seat limit check
+        const limitCheck = await checkEmployeeLimit(organizationID, 1)
+        if (!limitCheck.allowed) {
+            return res.status(400).json({
+                success: false,
+                code: 'SEAT_LIMIT_EXCEEDED',
+                message: `Employee seat limit reached. Your plan allows ${limitCheck.limit} active employee(s). Currently ${limitCheck.current} active. Contact your DigitalBrandAI administrator to increase the limit.`,
+                limit: limitCheck.limit,
+                current: limitCheck.current,
+                available: limitCheck.available
+            })
+        }
+
+        // (Per-org active-email check removed — the global active check above already covers same-org actives.)
+
+        const hashedPassword = await bcrypt.hash(password, 10)
+        const verificationcode = GenerateVerificationToken(6)
+
+        // Manual empCode is optional — leave blank to auto-generate from the org's format.
+        // A hand-typed code must be pre-checked against the same scope the generator itself
+        // uses (group-wide when enforceGroupUniqueEmpCodes is on, else just this org), since
+        // the DB index is only {organizationID, empCode} and wouldn't catch a group-scoped
+        // clash. Mirrors the bulk-import path's customEmpCode check.
+        const customEmpCode = providedEmpCode && String(providedEmpCode).trim() ? String(providedEmpCode).trim() : null
+        let empCode
+        if (customEmpCode) {
+            const groupUnique = await resolveInheritedOrgFlag(organizationID, 'enforceGroupUniqueEmpCodes', false)
+            const codeScope = groupUnique ? await fetchEntireTreeIds(organizationID) : [organizationID]
+            const taken = await Employee.findOne({ organizationID: { $in: codeScope }, empCode: customEmpCode }).select('_id').lean()
+            if (taken) {
+                return res.status(400).json({ success: false, message: `Employee code '${customEmpCode}' is already in use${groupUnique ? ' within this organization group' : ' in this organization'}` })
+            }
+            empCode = customEmpCode
+        } else {
+            empCode = await generateEmployeeCode(organizationID, { departmentId: departmentID, designationId: designationID })
+        }
+
+        let managerIDs = []
+        if (req.body.reportingManagerIDs) {
+            managerIDs = Array.isArray(req.body.reportingManagerIDs) ? req.body.reportingManagerIDs : [req.body.reportingManagerIDs]
+        } else if (req.body.reportingManagerID) {
+            managerIDs = [req.body.reportingManagerID]
+        }
+
+        // Filter out empty strings, null, "none"
+        managerIDs = managerIDs.filter(id => id && id !== "none" && id !== "")
+
+        // Cross-org policy validation (HR role gets tree-wide; others follow resolved flag)
+        const effectiveRole = role || "Employee"
+        const mgrCheck = await validateReportingManagers({
+            managerIds: managerIDs,
+            employeeOrgId: organizationID,
+            employeeRole: effectiveRole,
+        })
+        if (!mgrCheck.valid) {
+            return res.status(400).json({ success: false, message: mgrCheck.errors.join(" ") })
+        }
+
+        // Parent-HR sign-off gate: if org requires approval for cross-org assignments,
+        // queue those managers as Pending CrossOrgApproval and exclude from initial write.
+        let pendingCrossOrgApprovals = []
+        let immediateManagerIDs = [...managerIDs]
+        const createGateOn = mgrCheck.crossOrgAssignments.length > 0
+            ? await requiresCrossOrgApproval(organizationID)
+            : false
+        if (createGateOn && mgrCheck.crossOrgAssignments.length > 0) {
+            const crossOrgIds = mgrCheck.crossOrgAssignments.map(a => a.managerId)
+            immediateManagerIDs = managerIDs.filter(id => !crossOrgIds.includes(id.toString()))
+            pendingCrossOrgApprovals = mgrCheck.crossOrgAssignments
+        }
+
+        // Matrix managers (optional, dotted-line) — tree-wide, no org flag gate
+        let matrixIDs = []
+        if (req.body.matrixManagerIDs) {
+            matrixIDs = Array.isArray(req.body.matrixManagerIDs) ? req.body.matrixManagerIDs : [req.body.matrixManagerIDs]
+        }
+        matrixIDs = matrixIDs.filter(id => id && id !== "none" && id !== "")
+        if (matrixIDs.length) {
+            const matrixCheck = await validateMatrixManagers({ managerIds: matrixIDs, employeeOrgId: organizationID })
+            if (!matrixCheck.valid) {
+                return res.status(400).json({ success: false, message: matrixCheck.errors.join(" ") })
+            }
+        }
+
+        // Shared field map (single source of truth for fields + defaults) — same buildEmployeeDoc used by bulk + import.
+        const employeeData = buildEmployeeDoc(
+            {
+                firstname,
+                lastname,
+                email: email || undefined,
+                contactnumber,
+                organizationID: organization._id,
+                joiningDate: (joiningDate && (typeof joiningDate === 'string' ? joiningDate.trim() !== "" : true)) ? new Date(joiningDate) : null,
+                gender, maritalStatus,
+                bankAccountNumber, bankName, panNumber, uanNumber, epfNumber, esiNumber,
+                aadharNumber, biometricId,
+                dateOfBirth: dateOfBirth || null,
+                bloodGroup, nationality, fatherName, spouseName,
+                emergencyContactName, emergencyContactPhone, emergencyContactRelation,
+                currentAddress, permanentAddress,
+                passportNumber, passportExpiry: passportExpiry || null, drivingLicenseNumber,
+                highestQualification, university, yearOfPassing: yearOfPassing || null,
+                previousEmployment, noticePeriodDays, probationPeriodDays,
+                ifscCode, bankBranch,
+                previousSpellEmployeeID: previousSpellEmployeeID || undefined,
+                // Extended greytHR/Keka + policy fields (salutation, covid, dependents, pfOptOut, …)
+                ...normalizeExtendedProfile(req.body),
+            },
+            { department: departmentID, designation: designationID, jobGrade: jobGradeID || null },
+            {
+                passwordHash: hashedPassword,
+                role: effectiveRole,
+                empCode,
+                reportingManagerIDs: immediateManagerIDs,
+                matrixManagerIDs: matrixIDs,
+                verificationtoken: verificationcode,
+                verificationtokenexpires: Date.now() + 5 * 60 * 1000,
+                createdByType: "Admin",
+                createdById: req.AdminId,
+            }
+        )
+
+        const newEmployee = await Employee.create(employeeData)
+
+        // Resolve leave plan via assignment rules. Silent no-op if org has no plans.
+        try {
+            const empForResolve = await Employee.findById(newEmployee._id)
+                .populate("designation", "name")
+                .populate("jobGrade", "name")
+                .populate("department", "name")
+            const resolvedPlan = await resolveLeavePlanForEmployee(empForResolve, organizationID)
+            if (resolvedPlan) {
+                newEmployee.leavePlanID = resolvedPlan._id
+                await newEmployee.save()
+            }
+        } catch (planErr) {
+            // Plan resolution must never block employee creation
+            console.error("[LeavePlan] resolution failed for new employee", newEmployee._id, planErr.message)
+        }
+
+        // Rejoin: create the EmploymentSpell audit record (policy decision + frozen snapshot
+        // of the prior spell), and optionally restore leave balances. Non-fatal — a failure
+        // here must never undo the employee creation that already succeeded above, same
+        // pattern as leave-plan resolution just above.
+        if (priorSpellEmployee) {
+            try {
+                const priorSpellStartDate = priorSpellEmployee.joiningDate || null
+                const priorSpellEndDate = exitDateOf(priorSpellEmployee)
+                const priorTenureDays = computeTenureDays(priorSpellStartDate, priorSpellEndDate)
+
+                const policy = {
+                    restoreTenure: rejoinPolicy?.restoreTenure === true,
+                    restoreBalances: rejoinPolicy?.restoreBalances === true,
+                    resetEligibility: rejoinPolicy?.resetEligibility !== false, // default true
+                }
+
+                const balancesRestoredSnapshot = []
+                if (policy.restoreBalances && Array.isArray(priorSpellEmployee.leaveBalance) && priorSpellEmployee.leaveBalance.length) {
+                    // Resolve the NEW org's leave types once, matched BY NAME to the OLD
+                    // balance entries — exact-org > ancestor > system-default, same 3-tier
+                    // resolver the leave-type bulk imports already use (see
+                    // [[feedback_org_hierarchy_leavetype_resolution]]) — a same-named type at
+                    // a different org level is a DIFFERENT document, must resolve to the
+                    // employee's own org first or the seeded balance silently targets the
+                    // wrong row.
+                    const newOrgAncestorIds = (await fetchAncestorOrganizationIds(organizationID)).map(id => id.toString())
+                    const newOrgScopeIds = [organizationID.toString(), ...newOrgAncestorIds]
+                    const newOrgLeaveTypes = await LeaveType.find({
+                        $or: [{ organizationID: { $in: newOrgScopeIds } }, { isSystemDefault: true }],
+                        isActive: true,
+                        isCompOff: { $ne: true },
+                    })
+                    const resolveNewType = (name) => {
+                        const lname = (name || "").trim().toLowerCase()
+                        if (!lname) return null
+                        const exact = newOrgLeaveTypes.find(lt => !lt.isSystemDefault && lt.organizationID?.toString() === organizationID.toString() && lt.name.trim().toLowerCase() === lname)
+                        if (exact) return exact
+                        const ancestor = newOrgLeaveTypes.find(lt => !lt.isSystemDefault && newOrgScopeIds.includes(lt.organizationID?.toString()) && lt.name.trim().toLowerCase() === lname)
+                        if (ancestor) return ancestor
+                        return newOrgLeaveTypes.find(lt => lt.isSystemDefault && lt.name.trim().toLowerCase() === lname) || null
+                    }
+
+                    // Old employee's own leave types, fetched separately (NOT via populate —
+                    // see the comment on priorSpellEmployee's query above).
+                    const oldTypeIds = [...new Set(priorSpellEmployee.leaveBalance.map(e => e.leaveType?.toString()).filter(Boolean))]
+                    const oldLeaveTypesById = new Map(
+                        (await LeaveType.find({ _id: { $in: oldTypeIds } })).map(lt => [lt._id.toString(), lt])
+                    )
+
+                    const restoredBalanceEntries = []
+                    for (const entry of priorSpellEmployee.leaveBalance) {
+                        const oldType = oldLeaveTypesById.get(entry.leaveType?.toString())
+                        if (!oldType || oldType.isCompOff) continue
+                        const newType = resolveNewType(oldType.name)
+                        if (!newType) continue
+                        // Reuses the SAME Model-2 formula every other balance surface in this
+                        // codebase agrees on (utils/leaveBalanceCore.js) — deliberately NOT
+                        // utils/leaveBalanceList.js's getEmployeeLeaveBalanceList, which
+                        // early-returns empty for any non-Active employee (the old record is
+                        // Inactive by definition here).
+                        const { available } = await computeModel2Available(priorSpellEmployee, oldType, oldType._id, null)
+                        if (available <= 0) continue
+                        restoredBalanceEntries.push({ leaveType: newType._id, openingBalance: available, balance: available, taken: 0, encashedDays: 0 })
+                        balancesRestoredSnapshot.push({ leaveTypeName: newType.name, days: available })
+                    }
+                    if (restoredBalanceEntries.length) {
+                        newEmployee.leaveBalance = restoredBalanceEntries
+                        await newEmployee.save()
+                    }
+                }
+
+                await EmploymentSpell.create({
+                    employeeID: newEmployee._id,
+                    previousSpellEmployeeID,
+                    organizationID,
+                    priorSpellStartDate,
+                    priorSpellEndDate,
+                    priorTenureDays,
+                    exitReason: priorSpellEmployee.exitReason || null,
+                    rejoinDate: newEmployee.joiningDate || new Date(),
+                    rejoinPolicy: policy,
+                    balancesRestoredSnapshot,
+                    notes: rejoinNotes || "",
+                    createdBy: req.AdminId || req.HRid || null,
+                    createdByType: req.AdminId ? "Admin" : (req.HRid ? "HumanResources" : null),
+                })
+            } catch (spellErr) {
+                console.error("[EmploymentSpell] creation failed for rejoin", newEmployee._id, spellErr.message)
+            }
+        }
+
+        logAction(req, "CREATE", "Employee", newEmployee._id, "Employee", null, newEmployee.toObject(), `New Employee Created by Admin: ${newEmployee.firstname} ${newEmployee.lastname}`);
+
+        // Create CrossOrgApproval records for any cross-org managers that were gated
+        if (pendingCrossOrgApprovals.length > 0) {
+            const _createRequesterUser = req.AdminId
+                ? await Admin.findById(req.AdminId).select('firstname lastname').lean()
+                : (req.HRid ? await HumanResources.findById(req.HRid).select('firstname lastname').lean() : null);
+            const _createRequesterName = _createRequesterUser
+                ? `${_createRequesterUser.firstname || ''} ${_createRequesterUser.lastname || ''}`.trim() || req.Role
+                : req.Role || "";
+            for (const a of pendingCrossOrgApprovals) {
+                await CrossOrgApproval.create({
+                    employee: newEmployee._id,
+                    employeeOrgID: organizationID,
+                    manager: a.managerId,
+                    managerOrgID: a.managerOrgId,
+                    mode: "primary",
+                    action: "add",
+                    status: "Pending",
+                    requestedBy: req.AdminId || req.HRid || req.EMid,
+                    requestedByType: req.AdminId ? "Admin" : (req.HRid ? "HumanResources" : "Employee"),
+                    requestedByName: _createRequesterName,
+                    reason: req.body.reason || "",
+                    priorManagerIDs: [],
+                })
+                logAction(req, "CROSS_ORG_MANAGER_ASSIGN", "Employee", newEmployee._id, "Employee", null,
+                    { managerId: a.managerId, managerName: a.managerName, managerOrgId: a.managerOrgId, employeeOrgId: organizationID.toString(), role: effectiveRole, pendingApproval: true },
+                    `Cross-org reporting manager queued for approval on create: ${a.managerName}`);
+                notifyCrossOrgManagerAssigned({
+                    orgID: organizationID,
+                    orgName: organization.name || "",
+                    employeeID: newEmployee._id,
+                    employeeName: `${newEmployee.firstname || ''} ${newEmployee.lastname || ''}`.trim(),
+                    managerID: a.managerId,
+                    managerName: a.managerName,
+                    pendingApproval: true,
+                }).catch(() => {});
+            }
+        } else if (mgrCheck.crossOrgAssignments.length > 0) {
+            // Gate not required — log direct cross-org assignments
+            for (const a of mgrCheck.crossOrgAssignments) {
+                logAction(req, "CROSS_ORG_MANAGER_ASSIGN", "Employee", newEmployee._id, "Employee", null,
+                    { managerId: a.managerId, managerName: a.managerName, managerOrgId: a.managerOrgId, employeeOrgId: organizationID.toString(), role: effectiveRole },
+                    `Cross-org reporting manager assigned on create: ${a.managerName}`);
+                notifyCrossOrgManagerAssigned({
+                    orgID: organizationID,
+                    orgName: organization.name || "",
+                    employeeID: newEmployee._id,
+                    employeeName: `${newEmployee.firstname || ''} ${newEmployee.lastname || ''}`.trim(),
+                    managerID: a.managerId,
+                    managerName: a.managerName,
+                }).catch(() => {});
+            }
+        }
+
+        // Assign all applicable active policies to this new joiner (fire-and-forget)
+        assignPoliciesForNewEmployee(newEmployee)
+
+        // Auto-apply assignment rules for role/dept-based permissions (fire-and-forget)
+        applyAssignmentRulesToUser(newEmployee._id.toString(), 'Employee').catch(err =>
+            console.error('[AUTO-RULES] Failed on employee create', newEmployee._id, err.message)
+        );
+
+        // Assign permission roles if provided
+        let permissionRolesAssigned = 0
+        if (permissionRoleIds && Array.isArray(permissionRoleIds) && permissionRoleIds.length > 0) {
+            try {
+                const validRoles = await Role.find({ _id: { $in: permissionRoleIds }, isActive: true }).select('_id permissions')
+                const validRoleIds = validRoles.map(r => r._id)
+                if (validRoleIds.length > 0) {
+                    // Collect and deduplicate all permissions from the assigned roles
+                    const allPermissions = validRoles.flatMap(r => r.permissions || [])
+                    const flattenedPermissions = [...new Set(allPermissions)]
+
+                    // Additional org scope (beyond the employee's own org) — already validated
+                    // up front (same-group + caller-scope check, right after guardOrgScope), so
+                    // this just merges what was confirmed valid. No re-filtering here: silently
+                    // dropping an invalid id at this stage is exactly what the up-front check
+                    // exists to avoid.
+                    const grantedScopeOrgIds = Array.isArray(scopeOrganizationIDs) && scopeOrganizationIDs.length > 0
+                        ? [...new Set([organizationID.toString(), ...scopeOrganizationIDs.map(String)])]
+                        : [organizationID.toString()]
+
+                    await PermissionAssignment.findOneAndUpdate(
+                        { user: newEmployee._id, userModel: 'Employee' },
+                        {
+                            $set: {
+                                roles: validRoleIds,
+                                flattenedPermissions,
+                                scopeOrganizationIDs: grantedScopeOrgIds,
+                                isActive: true,
+                                lastUpdatedBy: req.AdminId || req.HRid,
+                                lastUpdatedByModel: req.AdminId ? 'Admin' : 'HumanResources'
+                            }
+                        },
+                        { upsert: true, new: true }
+                    )
+                    permissionRolesAssigned = validRoleIds.length
+                }
+            } catch (permErr) {
+                console.error('[PERMISSION-ASSIGN] Failed to assign permission roles on employee create', newEmployee._id, permErr.message)
+            }
+        }
+
+        organization.employees.push(newEmployee._id)
+        await organization.save()
+
+        if (departmentID) {
+            const department = await Department.findOne({ _id: departmentID, organizationID: organizationID })
+            if (department && !department.employees.includes(newEmployee._id)) {
+                department.employees.push(newEmployee._id)
+                await department.save()
+            }
+        }
+
+        // ── Auto-issue the appointment letter, if this org has one bound (non-fatal) ──
+        // `proposed_joining` is a REQUIRED prompt on the shipped appointment letter, so it
+        // is supplied from the employee's own joining date. Without it the letter would be
+        // refused at validation and the auto-issue would silently never work — the exact
+        // failure this feature is meant to remove.
+        try {
+            const { runTrigger } = await import("../services/LetterTrigger.service.js");
+            await runTrigger({
+                event: "employee.hire",
+                employeeID: newEmployee._id,
+                organizationID: newEmployee.organizationID || organizationID,
+                sourceID: newEmployee._id,
+                promptValues: {
+                    proposed_joining: newEmployee.joiningDate,
+                    actual_joining_date: newEmployee.joiningDate,
+                    effective_date: newEmployee.joiningDate,
+                },
+                actorId: req.AdminId || req.HRid,
+                actorType: req.AdminId ? "Admin" : "HR",
+                role: req.Role,
+            });
+        } catch (_) { /* non-fatal — a letter must never fail employee creation */ }
+
+        const createResponse = { success: true, message: "Employee Created Successfully", data: newEmployee, permissionRolesAssigned }
+        if (pendingCrossOrgApprovals.length > 0) {
+            createResponse.pendingApprovalNote = `${pendingCrossOrgApprovals.length} cross-org reporting manager assignment(s) are pending parent-HR approval before they take effect.`
+            createResponse.pendingApprovalCount = pendingCrossOrgApprovals.length
+        }
+        return res.status(201).json(createResponse)
+
+    } catch (error) {
+        // console.error(error)
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message })
+    }
+}
 
 export const HandleAllEmployeesIDS = async (req, res) => {
     try {
@@ -114,7 +980,26 @@ export const HandleAllEmployeesIDS = async (req, res) => {
                 query.organizationID = { $in: [req.query.organizationID, ...scopeDescendants] }
             }
         } else {
-            query = { organizationID: { $in: [...allowedOrgIDs] }, status: "Active" }
+            // An explicit ?organizationID NARROWS within the caller's own scope. It can never
+            // widen it: the requested org (and its descendants) is INTERSECTED with what the
+            // caller may already see, so an org outside that scope resolves to [] and matches
+            // nothing, exactly as before.
+            //
+            // IGNORING IT WAS A REAL BUG, not a simplification. The Admin branch above has
+            // always honoured this parameter, so every picker built on this endpoint narrowed
+            // correctly for a platform Admin and silently did not for an HR or a group Owner —
+            // who are the people who actually run a multi-company group. Choosing one child
+            // company on the Issue / Bulk Issue letter screens still listed its SIBLING's
+            // employees, which is how a letter gets issued to the wrong company's person.
+            let orgIDs = [...allowedOrgIDs]
+            if (req.query.organizationID) {
+                const requested = [
+                    String(req.query.organizationID),
+                    ...(await fetchDescendantOrganizationIds(req.query.organizationID)).map(String),
+                ]
+                orgIDs = requested.filter(id => allowedOrgIDs.has(id))
+            }
+            query = { organizationID: { $in: orgIDs }, status: "Active" }
         }
 
         // Phase 2 (§3, DEPUTATION.md): union in employees deputed INTO this org scope. Same
@@ -149,17 +1034,30 @@ export const HandleAllEmployeesIDS = async (req, res) => {
             }
         }
 
-        const employees = await Employee.find(query)
-            .populate("department", "name parentDepartment")
-            .populate("designation", "name parentDesignation")
-            .populate("jobGrade", "name level code")
-            .populate("organizationID", "name")
-            // `email` is here because pickers built on this endpoint label and search by it —
-            // the Reset Password picker in particular, where "which Ravi Kumar?" is only
-            // answerable from the login e-mail. Without it the label fell back to empCode
-            // alone and searching an e-mail matched nothing.
-            .select("firstname lastname email department designation empCode organizationID status contactnumber")
-            .sort({ createdAt: -1 })
+        // This backs ~15 picker dialogs across the app, each of which opens it fresh and
+        // expects the FULL matching roster back (client-side type-ahead search), so real
+        // pagination isn't a fit here without reworking every one of those pickers into a
+        // server-search combobox. A short-TTL cache keyed by the exact resolved `query`
+        // (which already encodes the caller's own scope) means opening two pickers on the
+        // same page, or reopening one, reuses one fetch instead of rebuilding the roster
+        // from scratch each time. 60s: this list only changes when someone joins/exits.
+        const idsCacheKey = `allEmployeesIDs:${JSON.stringify(query)}`;
+        let employees = memoryCache.get(idsCacheKey);
+        if (!employees) {
+            employees = await Employee.find(query)
+                .populate("department", "name parentDepartment")
+                .populate("designation", "name parentDesignation")
+                .populate("jobGrade", "name level code")
+                .populate("organizationID", "name")
+                // `email` is here because pickers built on this endpoint label and search by it —
+                // the Reset Password picker in particular, where "which Ravi Kumar?" is only
+                // answerable from the login e-mail. Without it the label fell back to empCode
+                // alone and searching an e-mail matched nothing.
+                .select("firstname lastname email department designation empCode organizationID status contactnumber")
+                .sort({ createdAt: -1 })
+            await fillDeputedHostFields(employees)
+            memoryCache.set(idsCacheKey, employees, 1);
+        }
         return res.status(200).json({ success: true, data: employees, type: "AllEmployeesIDS" })
     } catch (error) {
         return res.status(500).json({ success: false, error: error, message: "Internal Server Error" })
@@ -204,30 +1102,55 @@ export const HandleGetOrgChartNode = async (req, res) => {
 
         let self = null
         let rootPeers = null // only set when we fell back to "top of the tree/scope" and found siblings
+        // True only when `self` is the caller's OWN Employee record (the req.EMid branch below)
+        // — never for an explicit employeeID lookup or a scope/tenant-wide "top of tree"
+        // fallback pick. The frontend uses this (not "was an org/department filter picked?",
+        // which can't tell "All Organizations" apart from "nothing picked yet") to decide
+        // whether resolving `self` is worth deep-linking into the URL.
+        let isOwnIdentity = false
 
         if (employeeID) {
             self = await populateNode(Employee.findById(employeeID).select(NODE_SELECT))
             if (!self) return res.status(404).json({ success: false, message: "Employee not found" })
-            if (!inScope(self.organizationID?._id || self.organizationID)) {
+            // Dual-visibility check (docs/DEPUTATION.md §3, "both orgs read"): a deputed-in
+            // employee's home org (`organizationID`) can sit outside the caller's scope even
+            // though they're actively working in — and reporting into a manager inside — an
+            // org the caller CAN see. Checking only the static home-org field would 403 a
+            // legitimately visible deputed-in employee.
+            const selfAssignment = (await resolveAssignmentsBulk([self], new Date())).get(self._id.toString())
+            const selfVisible = selfAssignment
+                ? inScope(selfAssignment.legalOrgID) || inScope(selfAssignment.workingOrgID)
+                : inScope(self.organizationID?._id || self.organizationID)
+            if (!selfVisible) {
                 return res.status(403).json({ success: false, message: "You are not authorized to view this employee's org chart." })
             }
         } else if (!scopedOrgFilter && !scopedDeptFilter && req.EMid) {
             // Default to the caller's own record — but only when they didn't explicitly pick
             // an org/department scope. An explicit filter pick always wins over "my own chart".
             self = await populateNode(Employee.findById(req.EMid).select(NODE_SELECT))
-        }
-
-        if (!self && !scopedOrgFilter && !scopedDeptFilter) {
-            // Nothing to go on: no employeeID, no org/department pick, and no self identity
-            // (Admin/Owner, or an HR token with no linked Employee record). Don't guess an
-            // arbitrary employee tenant-wide — ask the caller to pick a scope or search instead.
-            return res.status(200).json({ success: true, data: { self: null, manager: null, peers: [], directReports: [] } })
+            if (self) isOwnIdentity = true
         }
 
         if (!self) {
-            // An explicit org/department pick was made — start at the top of THAT scope.
+            // No employeeID and no self identity (Admin/Owner, or an HR token with no linked
+            // Employee record) — either because an explicit org/department was picked, or
+            // because nothing was picked at all ("All Organizations"). Either way, start at
+            // the top of whatever scope applies instead of showing a blank screen: an explicit
+            // org always narrows to that subtree; with no pick at all, Admin (who already
+            // bypasses org scoping everywhere else) sees the whole tenant, while a non-Admin
+            // is still confined to their own accessible orgs — never wider than what
+            // resolveScopedOrgIds already grants them.
             const rootQuery = { status: "Active" }
-            if (scopedOrgFilter) rootQuery.organizationID = scopedOrgFilter
+            if (scopedOrgFilter) {
+                // A picked org can be a parent/group company with no employees of its own —
+                // its headcount sits under its child orgs. Expand to the subtree, same as
+                // every other org-filtered list in this codebase (e.g. HandleAllEmployeesIDS),
+                // instead of an exact-match that silently returns nothing for a holding org.
+                const scopeDescendants = (await fetchDescendantOrganizationIds(scopedOrgFilter)).map(String)
+                rootQuery.organizationID = { $in: [scopedOrgFilter, ...scopeDescendants] }
+            } else if (!isAdmin) {
+                rootQuery.organizationID = { $in: [...allowedOrgIDs] }
+            }
             if (scopedDeptFilter) rootQuery.department = scopedDeptFilter
 
             let roots = await populateNode(Employee.find({
@@ -235,11 +1158,10 @@ export const HandleGetOrgChartNode = async (req, res) => {
                 $or: [{ reportingManagerIDs: { $exists: false } }, { reportingManagerIDs: { $size: 0 } }],
             }).select(NODE_SELECT)).sort({ firstname: 1 }).limit(25)
 
-            // A picked org/department rarely contains a literal "no manager" employee (that
-            // person usually sits above/outside it) — rather than come back empty, fall back
-            // to any active employee in the requested scope so the filter always shows
-            // something to navigate from.
-            if (!roots.length && (scopedOrgFilter || scopedDeptFilter)) {
+            // A picked scope rarely contains a literal "no manager" employee (that person
+            // usually sits above/outside it) — rather than come back empty, fall back to any
+            // active employee in scope so there's always something to navigate from.
+            if (!roots.length) {
                 roots = await populateNode(Employee.find(rootQuery).select(NODE_SELECT)).sort({ firstname: 1 }).limit(25)
             }
 
@@ -262,9 +1184,28 @@ export const HandleGetOrgChartNode = async (req, res) => {
         // Manager/peers can sit outside the caller's accessible orgs (e.g. a cross-org
         // reporting line into a company the caller has no grant for) — drop rather than
         // leak, same fail-closed convention as every other guarded read in this codebase.
-        const visibleManager = manager && inScope(manager.organizationID?._id || manager.organizationID) ? manager : null
-        const visiblePeers = peersRaw.filter(p => inScope(p.organizationID?._id || p.organizationID))
-        const visibleDirectReports = directReportsRaw.filter(d => inScope(d.organizationID?._id || d.organizationID))
+        // But that check must be dual-org aware (docs/DEPUTATION.md §3): a deputed-in direct
+        // report's home org (`organizationID`) can be outside the caller's scope even though
+        // they're actively working in — and reporting into a manager inside — an org the
+        // caller CAN see. `resolveAssignmentsBulk` (one query for the whole page, §5.3) gives
+        // each candidate's real legal AND working org; either one being in scope is enough.
+        const scopeCandidates = [manager, ...peersRaw, ...directReportsRaw].filter(Boolean)
+        const assignments = await resolveAssignmentsBulk(scopeCandidates, new Date())
+        const nodeInScope = (emp) => {
+            const a = assignments.get(emp._id.toString())
+            if (!a) return inScope(emp.organizationID?._id || emp.organizationID)
+            return inScope(a.legalOrgID) || inScope(a.workingOrgID)
+        }
+        const visibleManager = manager && nodeInScope(manager) ? manager : null
+        const visiblePeers = peersRaw.filter(nodeInScope)
+        const visibleDirectReports = directReportsRaw.filter(nodeInScope)
+
+        // Same host-side department/designation fallback as the Employees List, Attendance
+        // list and self-dashboard (HandleEmployeeByHR above): a deputed-in card's home-side
+        // department/designation is often deliberately blank (their real job lives at the
+        // host, not the home org), and the card must show the host-side one instead of "—".
+        // Mutates in place, so this must run before `shapeNode` reads these fields below.
+        await fillDeputedHostFields([self, ...scopeCandidates])
 
         // One aggregate for every returned card's own direct-report COUNT (the
         // expand-affordance badge) instead of a per-card count query.
@@ -304,6 +1245,7 @@ export const HandleGetOrgChartNode = async (req, res) => {
                 manager: shapeNode(visibleManager),
                 peers: visiblePeers.map(shapeNode),
                 directReports: visibleDirectReports.map(shapeNode),
+                isOwnIdentity,
             },
         })
     } catch (error) {
@@ -318,7 +1260,7 @@ export const HandleEmployeeByHR = async (req, res) => {
         // employee in the LIST but got 404 opening their detail, and a granted sibling org was
         // unreachable entirely. Scope check moved below to the shared isOrgInScope guard.
         const employee = await Employee.findOne({ _id: employeeId })
-            .select("firstname lastname email contactnumber department designation attendance notice salary leaverequest generaterequest empCode joiningDate gender maritalStatus bankAccountNumber bankName panNumber aadharNumber biometricId uanNumber epfNumber esiNumber role linkedHRID attendanceModeOverride punchModeOverride reportingManagerIDs weeklyOffs ot_enabled device leavePlanID confirmationDate organizationID " + SEPARATION_READ_FIELDS)
+            .select("firstname lastname email contactnumber department designation attendance notice salary leaverequest generaterequest empCode joiningDate gender maritalStatus employmentType bankAccountNumber bankName panNumber aadharNumber biometricId uanNumber epfNumber esiNumber role linkedHRID attendanceModeOverride punchModeOverride reportingManagerIDs weeklyOffs ot_enabled device leavePlanID confirmationDate organizationID costCenter " + SEPARATION_READ_FIELDS)
             .populate("reportingManagerIDs", "firstname lastname empCode")
             .populate("leavePlanID", "name isDefault isActive organizationID")
             .populate("linkedHRID", "email")
@@ -332,10 +1274,83 @@ export const HandleEmployeeByHR = async (req, res) => {
             return res.status(404).json({ success: false, message: "employee not found" })
         }
 
-        return res.status(200).json({ success: true, data: employee, type: "GetEmployee" })
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — this is HR/Admin looking up
+        // SOMEONE ELSE via :employeeId (the self-view twin, HandleEmployeeByEmployee below, uses
+        // req.EMid and is never masked). ABAC (department/cost-center) layered on top of the
+        // role-based masking — resolveMaskedFieldsForEmployee is a no-op beyond the base list
+        // for any caller with no scopeDepartmentIDs/scopeCostCenters grant configured.
+        const maskingContext = await resolveMaskingContext(req)
+        const maskedFields = resolveMaskedFieldsForEmployee(maskingContext, employee)
+        const data = maskResponseData(employee, maskedFields)
+
+        return res.status(200).json({ success: true, data, type: "GetEmployee" })
     }
     catch (error) {
         return res.status(404).json({ success: false, error: error, message: "employee not found" })
+    }
+}
+
+// PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2/3 — the reveal counterpart to masking.
+// A masked response (maskResponseData, above) simply omits the field; this is the one explicit,
+// re-authenticated action that gets the real value back, and the one call site where the
+// Phase 3 "who viewed this" audit log actually belongs.
+const REVEALABLE_PII_FIELDS = new Set(["panNumber", "aadharNumber", "bankAccountNumber", "ifscCode"])
+
+export const HandleRevealPii = async (req, res) => {
+    try {
+        const { employeeId } = req.params
+        const { field, password } = req.body
+
+        if (!REVEALABLE_PII_FIELDS.has(field)) {
+            return res.status(400).json({ success: false, message: "Invalid field" })
+        }
+        if (!password || typeof password !== "string") {
+            return res.status(400).json({ success: false, message: "Password is required" })
+        }
+        // Self never needs this — a person already gets their own real values.
+        if (req.EMid && employeeId === req.EMid) {
+            return res.status(400).json({ success: false, message: "Not applicable to your own profile" })
+        }
+
+        const employee = await Employee.findById(employeeId)
+            .select(`organizationID firstname lastname empCode ${field}`)
+            .lean()
+        if (!employee) {
+            return res.status(404).json({ success: false, message: "employee not found" })
+        }
+        // Same fail-closed org-scope guard HandleEmployeeByHR uses above — 404 rather than 403
+        // so the endpoint does not confirm the id exists to a caller outside its scope.
+        if (!(await isOrgInScope(req, employee.organizationID))) {
+            return res.status(404).json({ success: false, message: "employee not found" })
+        }
+
+        // Re-authenticate the CALLER (not the target) against whichever of Employee/HR/Admin
+        // they're signed in as — identical bcrypt.compare shape to
+        // GenerateRequest.controller.js's HandleRequestDeviceChange.
+        const callerId = req.EMid || req.HRid || req.AdminId
+        const CallerModel = req.EMid ? Employee : req.HRid ? HumanResources : Admin
+        const caller = callerId ? await CallerModel.findById(callerId).select("password").lean() : null
+        if (!caller || !caller.password) {
+            return res.status(401).json({ success: false, message: "Unable to verify identity" })
+        }
+        const isMatch = await bcrypt.compare(password.trim(), caller.password)
+        if (!isMatch) {
+            return res.status(401).json({ success: false, message: "Incorrect password" })
+        }
+
+        const employeeName = `${employee.firstname || ""} ${employee.lastname || ""}`.trim() || employee.empCode || employeeId
+        // { organizationID } passed via oldData/newData (not just relying on req.ORGID) because
+        // Admin callers carry no req.ORGID at all (feedback_admin_no_orgid) — logAction silently
+        // drops non-Authentication entries with no resolvable organizationID, which would make
+        // this exact audit log vanish for the Admin-tier caller. Same pattern Admin.controller.js
+        // already uses for its own Admin-initiated logAction calls (e.g. HandleResetEmployeePassword).
+        logAction(req, "READ", "Employee", employeeId, "Employee",
+            { organizationID: employee.organizationID }, { organizationID: employee.organizationID },
+            `Viewed ${field} for ${employeeName}`)
+
+        return res.status(200).json({ success: true, field, value: employee[field] || "" })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message })
     }
 }
 
@@ -364,7 +1379,7 @@ export const HandleEmployeeByEmployee = async (req, res) => {
         }
 
         let employee = await Employee.findOne({ _id: req.EMid })
-            .select("firstname lastname email contactnumber profilePhoto department designation attendance notice salary leaverequest generaterequest empCode joiningDate gender maritalStatus bankAccountNumber bankName panNumber aadharNumber biometricId uanNumber epfNumber esiNumber role attendanceModeOverride punchModeOverride reportingManagerIDs weeklyOffs ot_enabled device liveTrackingEnabled " + SEPARATION_SELF_READ_FIELDS)
+            .select("firstname lastname email contactnumber profilePhoto department designation attendance notice salary leaverequest generaterequest empCode joiningDate gender maritalStatus employmentType bankAccountNumber bankName ifscCode bankBranch panNumber aadharNumber biometricId uanNumber epfNumber esiNumber pfOptOut role attendanceModeOverride punchModeOverride shiftAssignmentType defaultWorkingHours reportingManagerIDs weeklyOffs ot_enabled device liveTrackingEnabled status dateOfBirth bloodGroup nationality fatherName spouseName personalEmail emergencyContactName emergencyContactPhone emergencyContactRelation currentAddress permanentAddress passportNumber passportExpiry drivingLicenseNumber highestQualification university yearOfPassing previousEmployment " + SEPARATION_SELF_READ_FIELDS)
             .populate("reportingManagerIDs", "firstname lastname empCode")
             .populate("department", "name description parentDepartment")
             .populate({
@@ -465,7 +1480,7 @@ export const HandleEmployeeByEmployee = async (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PROFILE PHOTO UPLOAD — POST /api/v1/employee/photo  (multipart, field "file")
-// Binary upload straight to disk (utils/fileStore.saveFile, category "profile-photos")
+// Binary upload straight to blob (utils/fileStore.saveFile, category "profile-photos")
 // — NO base64. Same efficient path documents use, just image-scoped.
 //
 // Unlike other profile fields (which route through createProfileUpdateRequest for
@@ -536,6 +1551,14 @@ export const HandleUpdateEmployeePhoto = async (req, res) => {
     }
 }
 
+// Also backs PATCH /admin/employee/update (Admin.route.js, VerifyAdminToken-only) — that
+// route used to call its own near-duplicate copy in Admin.controller.js. Per
+// Docs/API_DEDUPLICATION_PLAN.md §3c this handler was already made a strict superset of that
+// copy in an earlier session (organizationID mutability gated to req.AdminId, active-duplicate
+// checks, cross-org approval gating, manager-orphan cleanup — all ported in); the only thing
+// left undone was actually retiring the duplicate BODY, done 2026-09-19 (Phase 6) once a fresh
+// read confirmed every remaining difference (IMMUTABLE_FIELDS coverage, flat-body-shape
+// support via the `rawUpdate` fallback below) was already reconciled.
 export const HandleEmployeeUpdate = async (req, res) => {
     try {
         // Support both payload shapes:
@@ -562,6 +1585,11 @@ export const HandleEmployeeUpdate = async (req, res) => {
             // has no equivalent validation, so leaving it mutable here would let an arbitrary
             // ObjectId — active employee or nonexistent — overwrite a validated link.
             'previousSpellEmployeeID',
+            // PII_SECURITY_HARDENING_PLAN.md Workstream A — server-computed ciphertext mirrors.
+            // Only buildPiiEncMirror(), derived from the plaintext field in the SAME payload,
+            // may set these; a client-supplied value here would be unvalidated garbage (or
+            // worse, a value crafted to decrypt to something the plaintext field disagrees with).
+            'panNumberEnc', 'aadharNumberEnc', 'bankAccountNumberEnc', 'ifscCodeEnc',
         ]
         // organizationID is immutable for HR/Employee callers (moving an employee is its own
         // dedicated Transfer flow with its own approvals) but stays writable for Admin, matching
@@ -651,7 +1679,7 @@ export const HandleEmployeeUpdate = async (req, res) => {
         const effectiveOrg = updateData.organizationID || checkeemployee.organizationID
 
         // Profile photo: client may send an inline base64 data-URI — convert to a
-        // stored ref (category "profile-photos") before persisting, same pattern as
+        // blob ref (category "profile-photos") before persisting, same pattern as
         // selfies/org logos. Already-a-ref / http(s) / empty values pass through.
         if (typeof updateData.profilePhoto !== 'undefined') {
             updateData.profilePhoto = await storeImageIfInline(updateData.profilePhoto, { category: 'profile-photos', subpath: employeeId })
@@ -943,12 +1971,22 @@ export const HandleEmployeeUpdate = async (req, res) => {
 
         if (weeklyOffVersionsToSet) setPayload.weeklyOffVersions = weeklyOffVersionsToSet
 
+        // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+        // Workstream A) — dual-write the ciphertext siblings whenever this edit touches
+        // panNumber/aadharNumber/bankAccountNumber. The plaintext fields in setPayload above
+        // are untouched.
+        Object.assign(setPayload, buildPiiEncMirror(setPayload))
+        // Workstream A step 7 — dependents[].aadhaarNumber is a different shape (per-element,
+        // not a flat field), its own helper. $set replaces the WHOLE dependents array, so every
+        // element's aadhaarNumberEnc is recomputed from that same element's aadhaarNumber.
+        if (Array.isArray(setPayload.dependents)) setPayload.dependents = buildDependentsPiiEncMirror(setPayload.dependents)
+
         const mongoUpdate = { $set: setPayload }
         if (Object.keys(unsetPayload).length > 0) mongoUpdate.$unset = unsetPayload
         if (trackingVersionToAppend) mongoUpdate.$push = { attendanceTrackingVersions: trackingVersionToAppend }
 
         const employee = await Employee.findByIdAndUpdate(employeeId, mongoUpdate, { new: true })
-            .select("firstname lastname email contactnumber profilePhoto department empCode joiningDate bankAccountNumber bankName panNumber aadharNumber biometricId uanNumber epfNumber esiNumber role status organizationID salaryOrganizationID attendanceModeOverride punchModeOverride reportingManagerIDs currentShiftID compOffBalance device dateOfBirth bloodGroup nationality fatherName spouseName emergencyContactName emergencyContactPhone emergencyContactRelation currentAddress permanentAddress passportNumber passportExpiry drivingLicenseNumber highestQualification university yearOfPassing previousEmployment noticePeriodDays probationPeriodDays probationStatus ifscCode bankBranch pfOptOut pfContributionBasis pfEmployerContributionBasis esiManualExempt tdsManualExempt taxRegimePreference attendanceTracking attendanceExemptionReason attendanceTrackingVersions payrollApplicable weeklyOffs weeklyOffVersions weeklyOffEligibility salutation middleName displayName personalEmail alternateContactNumber placeOfBirth religion casteCategory motherName marriageDate physicallyChallenged disabilityType disabilityPercentage internationalWorker covidVaccination voterIDNumber nameAsPerAadhaar nameAsPerPAN accountType paymentMode workLocation costCenter businessUnit dependents " + SEPARATION_READ_FIELDS)
+            .select("firstname lastname email contactnumber profilePhoto department empCode joiningDate bankAccountNumber bankName panNumber aadharNumber biometricId uanNumber epfNumber esiNumber role status organizationID salaryOrganizationID attendanceModeOverride punchModeOverride reportingManagerIDs currentShiftID compOffBalance device dateOfBirth bloodGroup nationality fatherName spouseName emergencyContactName emergencyContactPhone emergencyContactRelation currentAddress permanentAddress passportNumber passportExpiry drivingLicenseNumber highestQualification university yearOfPassing previousEmployment noticePeriodDays probationPeriodDays probationStatus ifscCode bankBranch pfOptOut pfContributionBasis pfEmployerContributionBasis esiManualExempt tdsManualExempt taxRegimePreference employmentType attendanceTracking attendanceExemptionReason attendanceTrackingVersions payrollApplicable weeklyOffs weeklyOffVersions weeklyOffEligibility salutation middleName displayName personalEmail alternateContactNumber placeOfBirth religion casteCategory motherName marriageDate physicallyChallenged disabilityType disabilityPercentage internationalWorker covidVaccination voterIDNumber nameAsPerAadhaar nameAsPerPAN accountType paymentMode workLocation costCenter businessUnit dependents " + SEPARATION_READ_FIELDS)
             .populate("department designation jobGrade organizationID reportingManagerIDs")
 
         // LOGGING
@@ -977,19 +2015,13 @@ export const HandleEmployeeUpdate = async (req, res) => {
                 logAction(req, "CROSS_ORG_MANAGER_ASSIGN", "Employee", employee._id, "Employee", null,
                     { managerId: a.managerId, managerName: a.managerName, managerOrgId: a.managerOrgId, employeeOrgId: effectiveOrg?.toString(), role: effectiveRole },
                     `Cross-org reporting manager assigned on update: ${a.managerName}`)
-                NotificationService.emit({
-                    type: 'crossOrgManagerAssigned',
-                    isCrossOrg: true,
-                    crossOrgSourceOrgID: effectiveOrg,
-                    recipients: [
-                        { user: a.managerId, userModel: 'Employee' },
-                        { user: employee._id, userModel: 'Employee' }
-                    ],
-                    data: {
-                        employeeName: `${employee.firstname || ''} ${employee.lastname || ''}`.trim(),
-                        managerName: a.managerName,
-                        orgName: _updateOrgName
-                    }
+                notifyCrossOrgManagerAssigned({
+                    orgID: effectiveOrg,
+                    orgName: _updateOrgName,
+                    employeeID: employee._id,
+                    employeeName: `${employee.firstname || ''} ${employee.lastname || ''}`.trim(),
+                    managerID: a.managerId,
+                    managerName: a.managerName,
                 }).catch(() => {});
             }
         }
@@ -1057,7 +2089,13 @@ export const HandleEmployeeUpdate = async (req, res) => {
             }
         }
 
-        return res.status(200).json({ success: true, data: employee })
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — this endpoint is reachable only
+        // via VerifyHRorAdminToken (routes/Employee.route.js), never a plain Employee token, so
+        // there is no self-edit path here to exempt — always someone else's record.
+        const maskingContext = await resolveMaskingContext(req)
+        const data = maskResponseData(employee, resolveMaskedFieldsForEmployee(maskingContext, employee))
+
+        return res.status(200).json({ success: true, data })
 
     } catch (error) {
         return res.status(500).json({ success: false, error: error, message: "Internal Server Error" })
@@ -1083,8 +2121,79 @@ const BULK_UPDATE_ELIGIBLE_FIELDS = [
     'emergencyContactName', 'emergencyContactPhone', 'emergencyContactRelation',
     // Education
     'highestQualification', 'university', 'yearOfPassing',
+    // Identity documents
+    'passportNumber', 'passportExpiry', 'drivingLicenseNumber',
+    // Statutory opt-outs / tax
+    'pfOptOut', 'esiManualExempt', 'tdsManualExempt', 'taxRegimePreference',
+    'pfContributionBasis', 'pfEmployerContributionBasis',
+    // Employment / work
+    'employmentType', 'costCenter', 'businessUnit', 'workLocation', 'noticePeriodDays', 'probationPeriodDays',
+    'weeklyOffWorkPolicy', 'holidayWorkPolicy',
+    // Device
+    'biometricId',
+    // Personal details
+    'salutation', 'middleName', 'displayName', 'gender', 'maritalStatus', 'dateOfBirth',
+    'placeOfBirth', 'nationality', 'marriageDate', 'physicallyChallenged', 'disabilityType',
+    'disabilityPercentage', 'internationalWorker',
+    // COVID vaccination — flat keys, mapped to the nested Employee.covidVaccination subdoc
+    // server-side only, same reasoning as the address fields below.
+    'covidVaccinated', 'covidVaccineName', 'covidDoses', 'covidFirstDoseDate', 'covidSecondDoseDate', 'covidBoosterDate',
+    // Address — exposed as flat (non-dotted) keys: express-mongo-sanitize strips any request-body
+    // key containing a literal "." (see feedback_no_dotted_keys_in_request_body), so these are
+    // mapped to the real nested Employee.currentAddress/permanentAddress path server-side only,
+    // via NESTED_FIELD_PATH_MAP below — never as a dotted key on the wire.
+    'currentAddressStreet', 'currentAddressCity', 'currentAddressState', 'currentAddressPincode', 'currentAddressCountry',
+    'permanentAddressStreet', 'permanentAddressCity', 'permanentAddressState', 'permanentAddressPincode', 'permanentAddressCountry',
 ]
 
+// Boolean fields arrive from the Excel sheet as "Yes"/"No" strings (SELECT_FIELDS on the
+// frontend) — same Yes/No convention and same permissive parsing as employeeFactory.js's
+// normalizeExtendedProfile toBool (an unrecognized value silently becomes false, matching
+// every other Yes/No field in this app).
+const BULK_UPDATE_BOOLEAN_FIELDS = ['pfOptOut', 'esiManualExempt', 'tdsManualExempt', 'physicallyChallenged', 'internationalWorker', 'covidVaccinated']
+const toBool = (v) => v === true || v === "true" || v === "TRUE" || v === "Yes" || v === "yes" || v === 1 || v === "1"
+
+// Date fields that arrive as "" for "clear this date" rather than a real value — see the
+// blank-handling branch in the sanitize loop below, and the matching FORMAT_RULES entries.
+const BULK_UPDATE_DATE_FIELDS = ['passportExpiry', 'dateOfBirth', 'marriageDate', 'covidFirstDoseDate', 'covidSecondDoseDate', 'covidBoosterDate']
+
+// Enum fields whose Employee.model.js `enum` has no '' member — unlike accountType/
+// bloodGroup/casteCategory, which do, and so can take a blank cell as-is. A blank here must
+// resolve to the schema's own default (same idiom as employmentType/DEFAULT_EMPLOYMENT_TYPE
+// below) rather than bulkWrite silently writing an enum value its skipped validators would
+// otherwise reject.
+const BULK_UPDATE_ENUM_DEFAULTS = {
+    paymentMode: 'Bank',
+    pfContributionBasis: 'Default',
+    pfEmployerContributionBasis: 'Default',
+    weeklyOffWorkPolicy: 'Default',
+    holidayWorkPolicy: 'Default',
+}
+
+// See the comment on BULK_UPDATE_ELIGIBLE_FIELDS above — these flat keys are only ever
+// resolved to a dotted Mongo path here, in server code, never sent as a dotted key in req.body.
+const NESTED_FIELD_PATH_MAP = {
+    currentAddressStreet: 'currentAddress.street',
+    currentAddressCity: 'currentAddress.city',
+    currentAddressState: 'currentAddress.state',
+    currentAddressPincode: 'currentAddress.pincode',
+    currentAddressCountry: 'currentAddress.country',
+    permanentAddressStreet: 'permanentAddress.street',
+    permanentAddressCity: 'permanentAddress.city',
+    permanentAddressState: 'permanentAddress.state',
+    permanentAddressPincode: 'permanentAddress.pincode',
+    permanentAddressCountry: 'permanentAddress.country',
+    covidVaccinated: 'covidVaccination.vaccinated',
+    covidVaccineName: 'covidVaccination.vaccineName',
+    covidDoses: 'covidVaccination.doses',
+    covidFirstDoseDate: 'covidVaccination.firstDoseDate',
+    covidSecondDoseDate: 'covidVaccination.secondDoseDate',
+    covidBoosterDate: 'covidVaccination.boosterDate',
+}
+
+// bulkWrite() applies schema-based casting but not `enum`/`min` validators (those only run
+// with `runValidators: true`, which this handler doesn't set) — so enum/numeric fields need
+// an explicit rule here or an invalid value would write straight through uncaught.
 // Mirrors importValidation.js's FORMAT_RULES on the frontend — kept in sync by hand, the
 // same relationship that file documents for its own aadharNumber/email/contactnumber rules.
 const BULK_UPDATE_FORMAT_RULES = {
@@ -1092,6 +2201,23 @@ const BULK_UPDATE_FORMAT_RULES = {
     uanNumber: (v) => (/^\d{12}$/.test(v) ? null : "Must be exactly 12 digits"),
     aadharNumber: (v) => (/^\d{12}$/.test(v) ? null : "Must be exactly 12 digits"),
     ifscCode: (v) => (/^[A-Z]{4}0[A-Z0-9]{6}$/i.test(v) ? null : "Must be a valid IFSC (e.g. HDFC0001234)"),
+    employmentType: (v) => (EMPLOYMENT_TYPES.includes(v) ? null : `Must be one of: ${EMPLOYMENT_TYPES.join(', ')}`),
+    taxRegimePreference: (v) => (['New', 'Old'].includes(v) ? null : "Must be 'New' or 'Old'"),
+    noticePeriodDays: (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? null : "Must be a non-negative number"),
+    probationPeriodDays: (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? null : "Must be a non-negative number"),
+    // Every BULK_UPDATE_DATE_FIELDS entry gets the same "is this parseable" check.
+    ...Object.fromEntries(BULK_UPDATE_DATE_FIELDS.map((f) => [f, (v) => (!isNaN(new Date(v).getTime()) ? null : "Not a valid date")])),
+    // These mirror importValidation.js's SELECT_FIELDS options on the frontend — same
+    // "bulkWrite skips enum validators" reasoning as employmentType/taxRegimePreference above.
+    gender: (v) => (['Male', 'Female', 'Other'].includes(v) ? null : "Must be one of: Male, Female, Other"),
+    maritalStatus: (v) => (['Single', 'Married', 'Divorced', 'Widowed'].includes(v) ? null : "Must be one of: Single, Married, Divorced, Widowed"),
+    salutation: (v) => (['Mr', 'Ms', 'Mrs', 'Dr', 'Prof'].includes(v) ? null : "Must be one of: Mr, Ms, Mrs, Dr, Prof"),
+    pfContributionBasis: (v) => (['Default', 'Ceiling', 'Actual', 'Flat'].includes(v) ? null : "Must be one of: Default, Ceiling, Actual, Flat"),
+    pfEmployerContributionBasis: (v) => (['Default', 'Ceiling', 'Actual', 'Flat'].includes(v) ? null : "Must be one of: Default, Ceiling, Actual, Flat"),
+    weeklyOffWorkPolicy: (v) => (['Pay', 'Comp-Off', 'Default'].includes(v) ? null : "Must be one of: Pay, Comp-Off, Default"),
+    holidayWorkPolicy: (v) => (['Pay', 'Comp-Off', 'Default'].includes(v) ? null : "Must be one of: Pay, Comp-Off, Default"),
+    disabilityPercentage: (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) <= 100 ? null : "Must be a number between 0 and 100"),
+    covidDoses: (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? null : "Must be a non-negative number"),
 }
 
 /**
@@ -1112,13 +2238,11 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
             return res.status(400).json({ success: false, message: "updates array is required" })
         }
 
-        // HR must be authorized for the target organization itself; Admin is unrestricted.
-        if (req.HRid) {
-            const hrAllowed = await resolveScopedOrgIds(req)
-            if (!hrAllowed.has(String(organizationID))) {
-                return res.status(403).json({ success: false, message: "Unauthorized access to this organization's data" })
-            }
-        }
+        // HR's own authorized org tree — resolved once, checked per-employee below
+        // (not as a single up-front gate) so a deputed-in employee's HOST-side HR can
+        // still be authorized even though the batch's own `organizationID` is that
+        // employee's HOME org (see the deputation comment below). Admin is unrestricted.
+        const hrAllowed = req.HRid ? await resolveScopedOrgIds(req) : null
 
         // Every targeted employee must actually belong to this org (or a descendant) —
         // re-verified here rather than trusted from the client payload.
@@ -1128,8 +2252,19 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
         ])
 
         const employeeIds = updates.map(u => u.employeeID).filter(Boolean)
-        const employees = await Employee.find({ _id: { $in: employeeIds } }).select('organizationID')
+        const employees = await Employee.find({ _id: { $in: employeeIds } }).select('organizationID salaryOrganizationID')
         const employeeById = new Map(employees.map(e => [String(e._id), e]))
+
+        // Deputation-aware scope: a deputed-in employee's home organizationID sits
+        // outside the host's tree by design, but the host HR who manages them day to day
+        // must still be able to bulk-correct their record (explicit product decision — the
+        // alternative, home-org-only, is what the deputation model's own `statutoryOrgID`
+        // comment would otherwise suggest for the Statutory fields in this same list; the
+        // user asked for host access across every eligible field, not just non-statutory
+        // ones). `workingOrgID` is `hostOrganizationID` while an in-force deputation exists,
+        // else the employee's own organizationID — resolved in ONE bulk call (§5.3 of
+        // DEPUTATION.md bans resolving this per-employee in a loop).
+        const resolvedAssignments = await resolveAssignmentsBulk(employees, new Date())
 
         // ── Pass 1: validate the WHOLE batch before writing anything ──────────────
         const failures = []
@@ -1141,8 +2276,18 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
                 failures.push({ employeeID, reason: "Employee not found" })
                 continue
             }
-            if (!scopeOrgIds.has(String(emp.organizationID))) {
+            const workingOrgID = resolvedAssignments.get(String(employeeID))?.workingOrgID
+            const empOrgID = String(emp.organizationID)
+            if (!scopeOrgIds.has(empOrgID) && !(workingOrgID && scopeOrgIds.has(String(workingOrgID)))) {
                 failures.push({ employeeID, reason: "Employee is outside this organization's scope" })
+                continue
+            }
+            // HR must be authorized for the employee's HOME org OR their current
+            // deputation-host org — not necessarily the batch's own `organizationID`
+            // value, which the client sets from the employee's home org regardless of
+            // which org the caller actually manages them from.
+            if (hrAllowed && !hrAllowed.has(empOrgID) && !(workingOrgID && hrAllowed.has(String(workingOrgID)))) {
+                failures.push({ employeeID, reason: "Unauthorized access to this employee's data" })
                 continue
             }
             if (!changes || typeof changes !== 'object' || Object.keys(changes).length === 0) {
@@ -1158,7 +2303,7 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
                     rowFailed = true
                     break
                 }
-                const value = typeof rawValue === 'string' ? rawValue.trim() : rawValue
+                let value = typeof rawValue === 'string' ? rawValue.trim() : rawValue
                 const formatRule = BULK_UPDATE_FORMAT_RULES[field]
                 if (value !== '' && value !== null && value !== undefined && formatRule) {
                     const err = formatRule(String(value))
@@ -1168,6 +2313,31 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
                         break
                     }
                 }
+                if (BULK_UPDATE_BOOLEAN_FIELDS.includes(field)) {
+                    value = toBool(value)
+                } else if (field === 'noticePeriodDays' || field === 'probationPeriodDays' || field === 'covidDoses') {
+                    // A blank cell resets to the schema default (0) rather than sending an
+                    // empty string, which Mongoose's Number caster would reject with a
+                    // CastError that aborts the whole bulkWrite.
+                    value = value === '' ? 0 : Number(value)
+                } else if (field === 'disabilityPercentage') {
+                    // Model default is null (not 0) — a blank cell clears it, same idiom as
+                    // the zero-default numeric fields above but with the field's own default.
+                    value = value === '' ? null : Number(value)
+                } else if (BULK_UPDATE_DATE_FIELDS.includes(field) && value === '') {
+                    value = null
+                } else if (field === 'employmentType' && value === '') {
+                    // Employee.model.js's enum has no '' member (unlike taxRegimePreference) —
+                    // blank resolves to the same default the create/import path uses
+                    // (employeeFactory.js resolveEmploymentType).
+                    value = DEFAULT_EMPLOYMENT_TYPE
+                } else if (field in BULK_UPDATE_ENUM_DEFAULTS && value === '') {
+                    value = BULK_UPDATE_ENUM_DEFAULTS[field]
+                } else if (field === 'biometricId') {
+                    // The partial-unique index matches ANY string incl. "" — normalize blank to
+                    // null like the single-employee edit path does (HandleEmployeeUpdate above).
+                    value = (value === '' || value === null || value === undefined) ? null : String(value).trim()
+                }
                 sanitized[field] = value
             }
             if (rowFailed) continue
@@ -1176,6 +2346,14 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
                 const dup = await findActiveAadharDuplicate(employeeID, sanitized.aadharNumber)
                 if (dup) {
                     failures.push({ employeeID, reason: `Aadhar Number already active on another employee (${dup.organizationID?.name || 'Unknown org'})` })
+                    continue
+                }
+            }
+
+            if (sanitized.biometricId) {
+                const dup = await findBiometricIdDuplicate(employeeID, emp.organizationID, sanitized.biometricId)
+                if (dup) {
+                    failures.push({ employeeID, reason: `Biometric ID "${sanitized.biometricId}" is already assigned to another employee in this organization` })
                     continue
                 }
             }
@@ -1192,9 +2370,23 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
         }
 
         // ── Pass 2: whole batch is clean — commit as one bulkWrite ────────────────
-        const ops = [...sanitizedByEmployee.entries()].map(([employeeID, changes]) => ({
-            updateOne: { filter: { _id: employeeID }, update: { $set: changes } }
-        }))
+        // Staged migration to field-level encryption (Docs/PII_SECURITY_HARDENING_PLAN.md,
+        // Workstream A) — dual-write the ciphertext siblings for any row whose changes touch
+        // panNumber/aadharNumber/bankAccountNumber. bulkWrite fires no Mongoose middleware at
+        // all, so this has to happen explicitly here rather than relying on a schema hook.
+        // Address sub-fields resolve through NESTED_FIELD_PATH_MAP to their real dotted Mongo
+        // path here (not before — buildPiiEncMirror/aadhar-dup checks above key off the flat
+        // names), so only the touched sub-field is $set and siblings (e.g. city when only
+        // street changed) are left untouched.
+        const ops = [...sanitizedByEmployee.entries()].map(([employeeID, changes]) => {
+            const mongoSet = {}
+            for (const [field, value] of Object.entries(changes)) {
+                mongoSet[NESTED_FIELD_PATH_MAP[field] || field] = value
+            }
+            return {
+                updateOne: { filter: { _id: employeeID }, update: { $set: { ...mongoSet, ...buildPiiEncMirror(changes) } } }
+            }
+        })
 
         if (ops.length === 0) {
             return res.status(400).json({ success: false, message: "Nothing to update — every row was unchanged" })
@@ -1202,7 +2394,12 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
 
         await Employee.bulkWrite(ops)
 
-        const fieldsTouched = [...new Set(ops.flatMap(o => Object.keys(o.updateOne.update.$set)))]
+        // Excludes the *Enc mirror keys — the audit log should name what HR actually changed
+        // (panNumber), not the internal ciphertext sibling dual-written alongside it.
+        const fieldsTouched = [...new Set(
+            ops.flatMap(o => Object.keys(o.updateOne.update.$set))
+                .filter(f => !f.endsWith('Enc'))
+        )]
         const perRow = [...sanitizedByEmployee.entries()].map(([employeeID, changes]) => ({ employeeID, changes }))
         logAction(
             req, "BULK_UPDATE", "Employee", null, "Employee",
@@ -1224,13 +2421,20 @@ export const HandleBulkUpdateEmployeeFields = async (req, res) => {
     }
 }
 
+// Also backs POST /admin/employee/reset-password (Admin.route.js, VerifyAdminToken-only) —
+// that route used to call its own near-duplicate copy in Admin.controller.js; merged into this
+// one 2026-09-19 (Phase 6) since the differences didn't justify keeping two bodies:
+// isOrgInScope below bypasses unconditionally for req.AdminId (utils/orgScopeGuard.js), so the
+// Admin route loses nothing by going through the org-scope check, and this handler's targeted
+// $set/$unset write is strictly safer than the old copy's employee.save() (which could 500 a
+// legacy doc missing a since-required field for a reason that had nothing to do with the
+// password — project_save_revalidates_whole_document).
 export const HandleResetEmployeePassword = async (req, res) => {
     try {
-        // Accept both body spellings. The retired Admin twin
-        // (POST /admin/employee/reset-password, Admin.controller.js HandleResetEmployeePassword)
-        // used {employeeID, newPassword}; this one has always used {employeeId, password}.
-        // Taking either keeps older mobile builds working after the frontend was pointed
-        // here — same both-shapes pattern HandleEmployeeUpdate already uses for employeeId.
+        // Accept both body spellings — the Admin route above used {employeeID, newPassword};
+        // this endpoint has always used {employeeId, password}. Taking either keeps both
+        // routes (and older mobile builds pointed at either) working — same both-shapes
+        // pattern HandleEmployeeUpdate already uses for employeeId.
         const employeeId = req.body.employeeId || req.body.employeeID
         const password = req.body.password || req.body.newPassword
 
@@ -1534,7 +2738,9 @@ export const HandleGetEmployeeLeaveBalances = async (req, res) => {
         }
 
         // Which statuses count as "taken" is org-configurable (WorkingHours.leaveApprovalMode).
-        const onLeaveStatuses = getOnLeaveStatuses(await WorkingHours.getActiveConfig(req.ORGID));
+        // Resolved from the EMPLOYEE (their `leavePolicyOrgID`), not `req.ORGID`: a deputed
+        // employee's token carries their home org while their leave policy sits with the host.
+        const onLeaveStatuses = await getOnLeaveStatusesForEmployee(req.EMid);
 
         const employee = await Employee.findOne({ _id: req.EMid })
             .populate({
@@ -1773,8 +2979,18 @@ export const HandleGetAllEmployeesLeaveBalances = async (req, res) => {
             widestStart = w.start; widestEnd = w.end;
         }
 
+        // Paginate when the caller asks for it — same convention as HandleGetAllEmployees
+        // (Admin.controller.js): by page, by limit, or both; unpaginated when neither is
+        // sent, so existing callers keep getting the full set. At 3000+ employees this was
+        // the worst-scaling endpoint in the app — every call built full leave-balance rows
+        // for the WHOLE org, unbounded.
+        const wantsPagination = !!(req.query.page || req.query.limit);
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 100;
+        const totalEmployees = await Employee.countDocuments(query);
+
         // Get all employees for the organization hierarchy
-        const employees = await Employee.find(query)
+        let employeesQuery = Employee.find(query)
             .populate({
                 path: "leaveBalance.leaveType",
                 select: "name description maxDays isPaid allocationMode accrualFrequency encashmentEnabled maxEncashableDays carryForwardPeriod"
@@ -1792,7 +3008,22 @@ export const HandleGetAllEmployeesLeaveBalances = async (req, res) => {
             // built into each row below. Without this, organizationID stays a raw ObjectId.
             .populate("organizationID", "name")
             .select("firstname lastname empCode email contactnumber department designation gender maritalStatus leaveBalance leaverequest compOffBalance organizationID leavePlanID joiningDate confirmationDate")
+            .sort({ createdAt: -1 })
             .lean()
+
+        let paginationObj = {
+            total: totalEmployees,
+            page: 1,
+            limit: totalEmployees || 1,
+            pages: 1
+        };
+        if (wantsPagination) {
+            const skip = (page - 1) * limit;
+            employeesQuery = employeesQuery.skip(skip).limit(limit);
+            paginationObj = { total: totalEmployees, page, limit, pages: Math.ceil(totalEmployees / limit) };
+        }
+        const employees = await employeesQuery;
+        await fillDeputedHostFields(employees)
 
         // Get all active leave types for ALL orgs in scope (parent + descendants)
         const leaveTypeQuery = scopeOrgIDs ? { organizationID: { $in: scopeOrgIDs }, isActive: true } : { isActive: true };
@@ -1829,15 +3060,13 @@ export const HandleGetAllEmployeesLeaveBalances = async (req, res) => {
         });
 
 
-        // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group config cascades
-        // to children). Derived from the orgs actually present in the result set, not from
-        // the caller's scope — `allowedOrgIDs` is EMPTY for an Admin token, so keying off it
-        // meant every employee silently fell back to the default approval mode on the Admin
-        // path. Mirrors what the retired Admin handler did.
-        const _resolverOrgIds = [...new Set(
-            employees.map(e => e.organizationID?._id?.toString() || e.organizationID?.toString()).filter(Boolean)
-        )];
-        const onLeaveStatusesFor = await buildOnLeaveStatusResolver(_resolverOrgIds);
+        // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group config cascades to
+        // children). Derived from the employees actually in the result set, not from the
+        // caller's scope — `allowedOrgIDs` is EMPTY for an Admin token, so keying off it meant
+        // every employee silently fell back to the default approval mode on the Admin path.
+        // Per-employee rather than per-org so a deputed employee is judged by the org that owns
+        // their leave policy (`leavePolicyOrgID`), not by their home org.
+        const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees);
 
         // Process each employee's leave balances
         const employeesLeaveBalances = employees.map(employee => {
@@ -1906,7 +3135,7 @@ export const HandleGetAllEmployeesLeaveBalances = async (req, res) => {
                 const approvedLeaves = (employee.leaverequest || []).filter(leave => {
                     if (!leave) return false // null entries from populate match filtering
                     const leaveTypeId = leave.leaveType?._id?.toString() || leave.leaveType?.toString()
-                    if (leaveTypeId !== leaveType._id.toString() || !onLeaveStatusesFor(empOrgId).includes(leave.status)) return false
+                    if (leaveTypeId !== leaveType._id.toString() || !onLeaveStatusesFor(employee._id).includes(leave.status)) return false
                     const sd = new Date(leave.startdate)
                     return sd >= empWindow.start && sd <= empWindow.end
                 })
@@ -1990,7 +3219,12 @@ export const HandleGetAllEmployeesLeaveBalances = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "All employees leave balances retrieved successfully",
-            data: employeesLeaveBalances
+            data: employeesLeaveBalances,
+            total: paginationObj.total,
+            page: paginationObj.page,
+            limit: paginationObj.limit,
+            totalPages: paginationObj.pages,
+            pagination: paginationObj
         })
     } catch (error) {
         return res.status(500).json({

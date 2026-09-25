@@ -86,7 +86,7 @@ console.log('── Designation targeting exists everywhere it has to ──');
         'the documented response shape includes designation_notices');
 
     // The Admin twin of HandleAllNotice — same drift risk, different file.
-    const admin = readCode('controllers/Admin.controller.js');
+    const admin = readCode('controllers/LegacyAdminReads.controller.js');
     const twin = admin.slice(admin.indexOf('HandleGetAllNoticesForAdmin'), admin.indexOf('HandleGetAllNoticesForAdmin') + 1500);
     assert(/populate\(["']designations["']/.test(twin),
         'the Admin notices twin populates designations',

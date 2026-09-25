@@ -9,6 +9,7 @@ import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds, guardOrgScope } from "../utils/orgScopeGuard.js"
 import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js"
 import { deputedInEmployeeIDs } from "../utils/assignmentResolver.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { logAction } from "../utils/logger.js"
 import NotificationService from "../utils/NotificationService.js"
 import {
@@ -933,6 +934,7 @@ export const HandleNoticeAcknowledgments = async (req, res) => {
                 .limit(limit)
                 .lean(),
         ])
+        await fillDeputedHostFields(employees)
 
         const data = employees.map(e => {
             const r = byEmp.get(String(e._id))

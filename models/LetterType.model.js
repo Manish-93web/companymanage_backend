@@ -167,6 +167,17 @@ const policySchema = new mongoose.Schema({
     // "your document is ready, log in to view" convention (utils/emailService.js) —
     // NOT an attachment, because the PDF may not be materialized yet (plan §6).
     emailOnIssue:           { type: Boolean, default: false },
+    /**
+     * HOLD THE LETTER BACK FROM THE EMPLOYEE UNTIL SOMEONE RELEASES IT.
+     *
+     * For a letter that is complete the moment it renders, `issued` means "given" and this
+     * stays false — every letter behaves exactly as before. For one that is printed, signed
+     * by hand, scanned and only then handed over, `issued` means "generated": the subject
+     * must not see it until the signed copy exists. Issue → print → sign → scan → Release.
+     *
+     * Snapshotted onto each letter at issue time (IssuedLetter.release.heldFromSubject).
+     */
+    holdForRelease:         { type: Boolean, default: false },
     requiresAcknowledgement:{ type: Boolean, default: false },
     // File a copy into the employee's document vault when the PDF materializes.
     storeToVault:           { type: Boolean, default: true },

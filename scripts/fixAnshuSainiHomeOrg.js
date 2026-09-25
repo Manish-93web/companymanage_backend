@@ -41,7 +41,7 @@
  * Pass --apply to write. Uses updateOne (targeted $set), not .save(), so it can't be blocked
  * by unrelated pre-existing schema drift on this record.
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/fixAnshuSainiHomeOrg.js            # dry run
  *   node scripts/fixAnshuSainiHomeOrg.js --apply    # writes
  */

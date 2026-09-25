@@ -22,8 +22,10 @@ import {
     HandleOverrideAttendanceStatus,
     HandleBulkOverrideAttendanceStatus
 } from '../controllers/Attendance.controller.js'
+import { HandlePreviewRealtimeAttendance, HandleCommitRealtimeAttendance } from '../controllers/AttendanceRealtimeImport.controller.js'
 import { VerifyEmployeeToken, VerifyHRToken, VerifyEmployeeOrHRToken, VerifyHRorAdminToken } from '../middlewares/Auth.middleware.js'
 import { authorizeOrRole, authorize } from '../middlewares/authorizePermission.js'
+import { upload } from '../middlewares/upload.middleware.js'
 
 const router = express.Router()
 
@@ -54,6 +56,12 @@ router.get("/:attendanceID", VerifyEmployeeOrHRToken, HandleGetAttendance)
 
 // HR routes - Delete attendance (Maybe Admin too?)
 router.delete("/:attendanceID", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_EDIT", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleDeleteAttendance)
+
+// Realtime (biometric device monthly report) import — preview a diff against current
+// records, then commit only the rows the reviewer confirmed/edited (see feature build
+// 2026-09-05: "Import Realtime Attendance" on the Attendance Calendar page).
+router.post("/import-realtime/preview", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_EDIT", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), upload.single('file'), HandlePreviewRealtimeAttendance)
+router.post("/import-realtime/commit", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_EDIT", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleCommitRealtimeAttendance)
 
 // Approvals (Manager, HR, Admin)
 router.post("/approve", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_APPROVAL", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleApproveAttendance)

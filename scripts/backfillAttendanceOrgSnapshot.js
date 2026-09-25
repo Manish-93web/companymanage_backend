@@ -30,7 +30,7 @@
  * SAFETY: default (no flags) = DRY RUN, prints per-employee counts before/after, writes
  * nothing. Pass --apply to write. Uses updateMany (targeted $set on organizationID only).
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/backfillAttendanceOrgSnapshot.js            # dry run
  *   node scripts/backfillAttendanceOrgSnapshot.js --apply    # writes
  */

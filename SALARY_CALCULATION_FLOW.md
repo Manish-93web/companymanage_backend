@@ -1,4 +1,4 @@
-# Salary Calculation Flow — Digital BrandAI HRMS
+# Salary Calculation Flow — DigitalBrandAI HRMS
 
 > Last Updated: 2026-03-05  
 > Covers: Single Calculate, Bulk Calculate, Salary Slip  

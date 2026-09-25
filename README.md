@@ -1,6 +1,6 @@
-# Digital BrandAI HRMS — Backend
+# DigitalBrandAI HRMS — Backend
 
-Node.js + Express + MongoDB API powering the SAINT HRMS platform: a multi-tenant, organization-tree-aware HRMS built for Indian compliance (PF / ESI / PT / TDS), salary processing, leave & attendance, appraisals, document generation, and approval workflows.
+Node.js + Express + MongoDB API powering the DigitalBrandAI HRMS platform: a multi-tenant, organization-tree-aware HRMS built for Indian compliance (PF / ESI / PT / TDS), salary processing, leave & attendance, appraisals, document generation, and approval workflows.
 
 The companion React web app and the React Native mobile app (Android / iOS) consume this API.
 
@@ -54,7 +54,7 @@ PORT=4000
 NODE_ENV=development
 
 # Database
-MONGODB_URI=mongodb://localhost:27017/saint_hrms
+MONGODB_URI=mongodb://localhost:27017/digitalbrandai_hrms
 
 # Auth
 JWT_SECRET=replace-with-a-long-random-string
@@ -62,7 +62,7 @@ JWT_TOKEN_EXPIRATION=7d
 
 # CORS — allowed frontends
 CLIENT_LOCAL_URL=http://localhost:5173
-CLIENT_LIVE_URL=http://localhost:5173
+CLIENT_LIVE_URL=https://hrms.kuexa.com
 API_LIVE_URL=https://sainthrmsapi.kuexa.com
 
 # Email (Brevo)
@@ -131,4 +131,4 @@ npm run migrate:legacy-transfers    # migrate pre-refactor transfer records
 
 ## License
 
-MIT © Digital BrandAI
+MIT © DigitalBrandAI

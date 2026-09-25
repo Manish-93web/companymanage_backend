@@ -2,6 +2,8 @@ import { ExitChecklist, letterKeyForItem } from '../models/ExitChecklist.model.j
 import { Resignation } from '../models/Resignation.model.js';
 import { HumanResources } from '../models/HR.model.js';
 import { Employee } from '../models/Employee.model.js';
+import { AssetAssignment } from '../models/AssetAssignment.model.js';
+import { performAssetReturn } from '../utils/assetReturnCore.js';
 import { guardOrgScope, resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
 import { logAction } from '../utils/logger.js';
 
@@ -22,7 +24,16 @@ export const HandleGetChecklistByResignation = async (req, res) => {
     try {
         const checklist = await ExitChecklist.findOne({ resignation: req.params.resignationId })
             .populate('employee', 'firstname lastname empCode organizationID')
-            .populate('resignation', 'confirmedLastDay status');
+            .populate('resignation', 'confirmedLastDay status')
+            // §A4.1 / feedback_user_perspective_no_multiscreen_side_by_side: the context an
+            // asset-bound item needs to render its "1 pending: AST-IT-0041 (Dell 5420, SN
+            // X7…)" line comes back WITH the checklist itself, so the completion UI never
+            // needs a second round trip (or a route change) just to show what is outstanding.
+            .populate({
+                path: 'items.assetAssignmentIDs',
+                select: 'status returnedAt assetID',
+                populate: { path: 'assetID', select: 'assetCode name make model serialNumber condition' },
+            });
 
         if (!checklist) return res.status(404).json({ success: false, message: 'Checklist not found' });
         if (!(await guardOrgScope(req, res, checklist.organizationID))) return;
@@ -67,6 +78,9 @@ export const HandleUpdateChecklistItem = async (req, res) => {
     try {
         const { status, remarks } = req.body;
         if (!status) return res.status(400).json({ success: false, message: 'Status is required' });
+        if (!['Pending', 'Completed', 'NA'].includes(status)) {
+            return res.status(400).json({ success: false, message: 'status must be one of: Pending, Completed, NA' });
+        }
 
         const checklist = await ExitChecklist.findById(req.params.checklistId);
         if (!checklist) return res.status(404).json({ success: false, message: 'Checklist not found' });
@@ -86,6 +100,82 @@ export const HandleUpdateChecklistItem = async (req, res) => {
         }
 
         const wasCompleted = item.status === 'Completed';
+
+        // ═══ Closing the "Mark N/A" loophole around the block below ═══
+        // N/A means "this item doesn't apply" — that is factually false while a real open
+        // AssetAssignment still sits against it. Without this check, HR could silently mark
+        // "Laptop / Desktop Returned" N/A with the laptop still out, the checklist would reach
+        // 'Completed' (N/A items are excluded from that computation — ExitChecklist.model.js's
+        // pre-save hook), and HandleRelieveEmployee's checklist gate would wave the employee
+        // through with the asset never returned and no recovery ever created — exactly the
+        // §A1 failure this module exists to close, reopened through a side door.
+        if (status === 'NA' && item.assetAssignmentIDs?.length) {
+            const stillOpenCount = await AssetAssignment.countDocuments({
+                _id: { $in: item.assetAssignmentIDs },
+                status: { $in: ['issued', 'acknowledged'] },
+            });
+            if (stillOpenCount > 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: `This item has ${stillOpenCount} asset(s) still outstanding — return or waive them (mark Completed) instead of N/A`,
+                });
+            }
+        }
+
+        // ═══ Asset-bound items: ticking Completed PERFORMS the return (§A4.1) ═══
+        // Same rule as the letter binding below — the tick is the action, not a claim that
+        // someone already did it by hand. Ticking with assets still outstanding must not be
+        // silently blocked (the item just never completes) or silently allowed (data loss) —
+        // the caller must supply, per outstanding assignment, either a recoveryAmount or an
+        // explicit `{ waiveRecovery: true, waiveReason }`, and that decision is what actually
+        // gets recorded.
+        if (status === 'Completed' && !wasCompleted && item.assetAssignmentIDs?.length) {
+            const openAssignments = await AssetAssignment.find({
+                _id: { $in: item.assetAssignmentIDs },
+                status: { $in: ['issued', 'acknowledged'] },
+            }).select('_id assetID');
+
+            if (openAssignments.length) {
+                const decisions = Array.isArray(req.body.assetReturns) ? req.body.assetReturns : [];
+                const decisionByAssignment = new Map(decisions.map(d => [String(d.assignmentID), d]));
+                const missing = openAssignments.filter(a => !decisionByAssignment.has(String(a._id)));
+                if (missing.length) {
+                    return res.status(400).json({
+                        success: false,
+                        message: 'Outstanding assets must be returned or explicitly waived before completing this item',
+                        data: { pendingAssignmentIDs: missing.map(a => a._id) },
+                    });
+                }
+                const invalid = openAssignments.find(a => {
+                    const d = decisionByAssignment.get(String(a._id));
+                    return !(Number(d.recoveryAmount) > 0) && !d.waiveRecovery;
+                });
+                if (invalid) {
+                    return res.status(400).json({ success: false, message: 'Each outstanding asset needs either a recoveryAmount or an explicit waiveRecovery + waiveReason' });
+                }
+
+                const returnResults = [];
+                for (const a of openAssignments) {
+                    const d = decisionByAssignment.get(String(a._id));
+                    try {
+                        const { asset } = await performAssetReturn({
+                            assetID: a.assetID, actorID: actorId, actorModel: actorType,
+                            returnCondition: d.returnCondition, note: d.note, outcome: d.outcome || 'in_stock',
+                            recoveryAmount: d.recoveryAmount, recoveryReason: d.recoveryReason,
+                            waiveRecovery: !!d.waiveRecovery, waiveReason: d.waiveReason,
+                        });
+                        logAction(req, 'UPDATE', 'Asset', asset._id, 'Asset', { status: 'assigned' }, { status: asset.status }, `Asset ${asset.assetCode} returned via exit checklist item "${item.itemName}"`);
+                        returnResults.push({ assignmentID: a._id, ok: true });
+                    } catch (e) {
+                        returnResults.push({ assignmentID: a._id, ok: false, error: e.message });
+                    }
+                }
+                const failed = returnResults.filter(r => !r.ok);
+                if (failed.length) {
+                    return res.status(409).json({ success: false, message: 'Some assets could not be returned — item not completed', data: { returnResults } });
+                }
+            }
+        }
 
         item.status          = status;
         item.remarks         = remarks || item.remarks;
@@ -176,6 +266,16 @@ export const HandleUpdateChecklistItem = async (req, res) => {
             } catch (_) { /* non-fatal */ }
         }
 
+        // Same populate as HandleGetChecklistByResignation — without it, the response would
+        // silently drop every item's asset/letter context back to bare ObjectIds, and the
+        // Redux slice replaces `activeChecklist` wholesale with THIS response (upsertChecklist),
+        // losing the enriched detail for every OTHER item on screen, not just this one.
+        await checklist.populate({
+            path: 'items.assetAssignmentIDs',
+            select: 'status returnedAt assetID',
+            populate: { path: 'assetID', select: 'assetCode name make model serialNumber condition' },
+        });
+
         return res.status(200).json({ success: true, message: 'Checklist item updated', data: checklist });
     } catch (error) {
         return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
@@ -201,6 +301,11 @@ export const HandleAddChecklistItem = async (req, res) => {
 
         checklist.items.push({ department, itemName, status: 'Pending' });
         await checklist.save();
+        await checklist.populate({
+            path: 'items.assetAssignmentIDs',
+            select: 'status returnedAt assetID',
+            populate: { path: 'assetID', select: 'assetCode name make model serialNumber condition' },
+        });
 
         return res.status(200).json({ success: true, message: 'Item added', data: checklist });
     } catch (error) {
@@ -221,6 +326,11 @@ export const HandleRemoveChecklistItem = async (req, res) => {
 
         checklist.items = checklist.items.filter(i => i._id.toString() !== req.params.itemId);
         await checklist.save();
+        await checklist.populate({
+            path: 'items.assetAssignmentIDs',
+            select: 'status returnedAt assetID',
+            populate: { path: 'assetID', select: 'assetCode name make model serialNumber condition' },
+        });
 
         return res.status(200).json({ success: true, message: 'Item removed', data: checklist });
     } catch (error) {

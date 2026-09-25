@@ -23,6 +23,7 @@ import { HumanResources } from '../models/HR.model.js';
 import { Admin } from '../models/Admin.model.js';
 import { fetchDescendantOrganizationIds } from '../utils/hierarchy.js';
 import { guardOrgScope, isOrgInScope, resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
+import { fillDeputedHostFields } from '../utils/deputationVisibility.js';
 import { logAction } from '../utils/logger.js';
 import { notifyProbationConfirmed } from '../utils/probationNotifier.js';
 import { applyRelieveSideEffects } from '../utils/separationEffects.js';
@@ -190,7 +191,10 @@ const collectRows = async (req) => {
         Probation.find({
             ...orgScope,
             ...(searchIdArray ? { employee: { $in: searchIdArray } } : {}),
-        }).populate(POPULATE_ROW).lean(),
+        }).populate(POPULATE_ROW).lean().then(async (docs) => {
+            await fillDeputedHostFields(docs.map(d => d.employee).filter(Boolean));
+            return docs;
+        }),
         // Every employee that already owns a document — including Confirmed and
         // Terminated ones, so a completed employee can never reappear as a derived
         // "on probation" row just because Employee.probationStatus went stale.
@@ -233,6 +237,7 @@ const collectRows = async (req) => {
         .select(EMPLOYEE_ROW_FIELDS)
         .populate(EMPLOYEE_SUB_POPULATE)
         .lean();
+    await fillDeputedHostFields(candidates);
 
     const derived = [];
     for (const emp of candidates) {
@@ -605,6 +610,7 @@ export const HandleGetProbation = async (req, res) => {
                 .populate('department', 'name').populate('designation', 'name').lean();
             if (!employee) return res.status(404).json({ success: false, message: 'Employee not found' });
             if (!(await guardOrgScope(req, res, employee.organizationID))) return;
+            await fillDeputedHostFields([employee]);
 
             const policy = await buildOrgProbationPolicyMap();
             const row = deriveProbationRow(employee, policy, policy.byId);
@@ -1735,9 +1741,11 @@ export const HandleGetEmployeeProbationHistory = async (req, res) => {
             .lean();
         if (!employee) return res.status(404).json({ success: false, message: 'Employee not found' });
         if (!(await guardOrgScope(req, res, employee.organizationID?._id || employee.organizationID))) return;
+        await fillDeputedHostFields([employee]);
 
         const policy = await buildOrgProbationPolicyMap();
         const docs = await Probation.find({ employee: employeeId }).populate(POPULATE_ROW).lean();
+        await fillDeputedHostFields(docs.map(d => d.employee).filter(Boolean));
 
         // No stored document — the employee is still on the policy-derived cycle.
         let cycles = sortCyclesOldestFirst(docs);
@@ -1872,6 +1880,7 @@ export const HandleEmployeeGetMyProbation = async (req, res) => {
             .select(EMPLOYEE_ROW_FIELDS)
             .populate('department', 'name').populate('designation', 'name').lean();
         if (!employee) return res.status(404).json({ success: false, message: 'No probation record found' });
+        await fillDeputedHostFields([employee]);
 
         const policy = await buildOrgProbationPolicyMap();
         const row = deriveProbationRow(employee, policy, policy.byId);

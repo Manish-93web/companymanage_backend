@@ -10,6 +10,7 @@ import {
     HandlePortfolioStatus,
     HandlePortfolioStatusDetail,
     HandleManagerBehaviour,
+    HandleGrievanceAnalytics,
     HandleGetScoreConfig,
     HandleUpdateScoreConfig,
     HandleListReportViews,
@@ -86,7 +87,13 @@ router.get("/portfolio-status-detail", VerifyHRorAdminToken, allowedRoles, Handl
 // and the Tier D Favouritism/Neglect scores computed from the org's own configurable weights.
 router.get("/manager-behaviour", VerifyHRorAdminToken, allowedRoles, HandleManagerBehaviour);
 
-// Scoring weights, resolved exact-org → nearest ancestor → Digital BrandAI defaults. Same
+// GRIEVANCE_MODULE_PLAN.md §7.1/§7.2 — per-manager grievance facts and the Conflict
+// Probability score built from them. Same EXEC_INSIGHTS_VIEW gate as manager-behaviour, not
+// GRIEVANCE_VIEW — this is a separate, Owner-only read of aggregated facts, never the
+// underlying grievance documents themselves.
+router.get("/grievance-analytics", VerifyHRorAdminToken, allowedRoles, HandleGrievanceAnalytics);
+
+// Scoring weights, resolved exact-org → nearest ancestor → DigitalBrandAI defaults. Same
 // EXEC_INSIGHTS_VIEW gate as everything else here: an Owner who can see the scores is the
 // same person entitled to set what they mean for their own org tree.
 router.get("/score-config", VerifyHRorAdminToken, allowedRoles, HandleGetScoreConfig);

@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { tenantModel } from '../utils/modelRegistry.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Candidate (talent pool) — an EXTERNAL person, NOT a Digital BrandAI user/employee.
+//  Candidate (talent pool) — an EXTERNAL person, NOT a DigitalBrandAI user/employee.
 //  Ported from RecruitHub's JobSeeker. Carries its own email-OTP fields for the
 //  public career-portal apply flow (replaces RecruitHub's separate OtpToken).
 //  Org-scoped via organizationID.

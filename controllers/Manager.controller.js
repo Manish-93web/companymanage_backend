@@ -6,7 +6,7 @@ import { Attendance } from "../models/Attendance.model.js"
 import { Leave } from "../models/Leave.model.js"
 import { buildHolidayIndex } from "../utils/holidayResolver.js"
 import { WorkingHours } from "../models/WorkingHours.model.js"
-import { getOnLeaveStatuses, buildLeaveStatusMatch } from "../utils/leaveStatus.js"
+import { buildLeaveStatusMatchForEmployees } from "../utils/leaveStatus.js"
 import { logAction } from "../utils/logger.js"
 import { Resignation } from '../models/Resignation.model.js'
 import { WFHODRequest } from "../models/WFHODRequest.model.js"
@@ -19,31 +19,54 @@ import { Appraisal } from "../models/Appraisal.model.js"
 import { activeProbationRowsForEmployees, pickCurrentCycle } from "../utils/probationResolver.js"
 import { Probation } from "../models/Probation.model.js"
 import { isOrgInScope } from "../utils/orgScopeGuard.js"
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from "../utils/authUtils.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
+
+const TEAM_MEMBER_FIELDS = "firstname lastname email empCode profilePhoto department designation contactnumber joiningDate resignationDate gender maritalStatus role status bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber weeklyOffs weeklyOffVersions organizationID costCenter lastlogin currentShiftID reportingManagerIDs matrixManagerIDs separationInitiated probationStatus probationManagerReview";
+
+const withTeamMemberPopulates = (q) => q
+    .select(TEAM_MEMBER_FIELDS)
+    .populate("department", "name")
+    .populate("designation", "name")
+    .populate("reportingManagerIDs", "firstname lastname empCode")
+    .populate("matrixManagerIDs", "firstname lastname empCode")
+    .populate("currentShiftID", "shiftName startTime endTime")
+    .populate("organizationID", "name _id");
 
 // Get My Team — includes both primary and matrix subordinates regardless of org
 // (cross-org relationships are authoritative per the cross-org manager policy).
-// Each returned member is tagged with `relationship: "primary" | "matrix"` so the
+// Each returned member is tagged with `relationship: "primary" | "matrix" | "self"` so the
 // UI can show approval actions only for primaries.
+// Query params: `includeSelf=true` appends the calling manager's own record.
 export const HandleGetMyTeam = async (req, res) => {
     try {
         const managerID = req.EMid;
+        // Opt-in: roster screens (Attendance Calendar) show the manager's OWN row alongside
+        // the team — a manager marks attendance like anyone else, and leaving them out made
+        // their own month invisible on the only calendar their portal offers. Off by default
+        // so approval/action screens (Team Leaves, Team Requests) keep listing subordinates
+        // only — a manager is never their own approver.
+        const includeSelf = req.query.includeSelf === "true" || req.query.includeSelf === true;
 
-        const teamMembers = await Employee.find({
+        const teamMembers = await withTeamMemberPopulates(Employee.find({
             $or: [
                 { reportingManagerIDs: managerID },
                 { matrixManagerIDs: managerID }
             ],
             status: "Active"
-        })
-            .select("firstname lastname email empCode department designation contactnumber joiningDate resignationDate gender maritalStatus role status bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber weeklyOffs weeklyOffVersions organizationID lastlogin currentShiftID reportingManagerIDs matrixManagerIDs separationInitiated probationStatus probationManagerReview")
-            .populate("department", "name")
-            .populate("designation", "name")
-            .populate("reportingManagerIDs", "firstname lastname empCode")
-            .populate("matrixManagerIDs", "firstname lastname empCode")
-            .populate("currentShiftID", "shiftName startTime endTime")
-            .populate("organizationID", "name _id")
+        }))
             .sort({ firstname: 1 })
             .lean();
+
+        if (includeSelf && !teamMembers.some(m => m._id.toString() === managerID?.toString())) {
+            const self = await withTeamMemberPopulates(Employee.findById(managerID)).lean();
+            if (self) teamMembers.push(self);
+        }
+
+        // Deputed-in members otherwise show their own (home-side) department/designation
+        // even when blank — fill from the host-side deputation fields, same as the
+        // Employees list, Attendance and HR Reports lists do (utils/deputationVisibility.js).
+        await fillDeputedHostFields(teamMembers);
 
         // Probation end date is NOT a field on Employee — it is joining date plus
         // the resolved org policy, or the stored Probation document once HR has
@@ -57,18 +80,29 @@ export const HandleGetMyTeam = async (req, res) => {
 
         const mgrIdStr = managerID?.toString();
         const tagged = teamMembers.map(m => {
+            const isSelf = m._id.toString() === mgrIdStr;
             const isPrimary = (m.reportingManagerIDs || []).some(r => (r?._id || r)?.toString() === mgrIdStr);
             const probation = probationByEmp.get(String(m._id)) || null;
             return {
                 ...m,
-                relationship: isPrimary ? "primary" : "matrix",
+                relationship: isSelf ? "self" : (isPrimary ? "primary" : "matrix"),
                 // Effective end date — an extension moves it, so `extendedUntil` wins.
                 probationEndDate: probation ? (probation.extendedUntil || probation.probationEndDate) : null,
                 probationRecordStatus: probation?.status || null,
             };
         });
 
-        return res.status(200).json({ success: true, data: tagged });
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — `tagged` can include the
+        // manager's OWN row (relationship: "self", opt-in via includeSelf above), which must
+        // never be masked regardless of the caller's role config: masking hides OTHER people's
+        // PII, not a person's own. ABAC (department/cost-center) masks PER ROW, not with one
+        // flat list for the whole team, since each member can be in a different department.
+        const maskingContext = await resolveMaskingContext(req);
+        const maskedTagged = tagged.map(row =>
+            row.relationship === "self" ? row : maskResponseData(row, resolveMaskedFieldsForEmployee(maskingContext, row))
+        );
+
+        return res.status(200).json({ success: true, data: maskedTagged });
     } catch (error) {
         return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message });
     }
@@ -172,10 +206,10 @@ export const HandleManagerDashboard = async (req, res) => {
         const presentIDSet = new Set(presentAttendances.map(a => String(a.employee)));
         const presentToday = presentIDSet.size;
 
-        // 4. On leave today — count team members whose leave counts under THEIR org's
-        // leaveApprovalMode (team can span orgs for cross-org managers; hierarchy-aware).
-        const dashTeamOrgIds = await Employee.find({ _id: { $in: teamIDs } }).distinct("organizationID");
-        const dashLeaveMatch = await buildLeaveStatusMatch(dashTeamOrgIds);
+        // 4. On leave today — count team members whose leave counts under THEIR OWN
+        // leaveApprovalMode (team can span orgs for cross-org managers, and a deputed member's
+        // policy follows `leavePolicyOrgID`, not the org on their Leave rows; hierarchy-aware).
+        const dashLeaveMatch = await buildLeaveStatusMatchForEmployees(teamIDs, startOfDay);
         const onLeaveRecords = await Leave.find({
             employee: { $in: teamIDs },
             ...dashLeaveMatch,
@@ -200,6 +234,7 @@ export const HandleManagerDashboard = async (req, res) => {
             pendingRegularization,
             pendingCompOff,
             pendingResignations,
+            pendingAppraisalReviews,
             recentLeaves,
             probationDueEmployees,
         ] = await Promise.all([
@@ -208,6 +243,7 @@ export const HandleManagerDashboard = async (req, res) => {
             RegularizationRequest.countDocuments({ employee: { $in: teamIDs }, status: "Pending" }),
             CompOffRequest.countDocuments({ employee: { $in: teamIDs }, status: "Pending" }),
             Resignation.countDocuments({ employee: { $in: teamIDs }, status: "Pending" }),
+            Appraisal.countDocuments({ employeeID: { $in: teamIDs }, status: "Manager-Pending" }),
             Leave.find({ employee: { $in: teamIDs } })
                 .sort({ createdAt: -1 })
                 .limit(8)
@@ -241,6 +277,7 @@ export const HandleManagerDashboard = async (req, res) => {
                 pendingRegularization,
                 pendingCompOff,
                 pendingResignations,
+                pendingAppraisalReviews,
                 probationDue: probationDueSoon.length,
                 probationDueEmployees: probationDueSoon,
                 recentLeaves,
@@ -427,6 +464,7 @@ export const HandleGetOrganizationAttendance = async (req, res) => {
         if (!teamMembers || teamMembers.length === 0) {
             return res.status(200).json({ success: true, data: [] });
         }
+        await fillDeputedHostFields(teamMembers);
 
         const teamIDs = teamMembers.map(m => m._id);
 
@@ -439,13 +477,15 @@ export const HandleGetOrganizationAttendance = async (req, res) => {
         // Holidays resolved per TEAM MEMBER (department/designation/location calendars).
         const holidayIndex = await buildHolidayIndex(teamMembers, targetDate, endOfDay);
 
-        // Get WorkingHours config (weekly-off fallback + leaveApprovalMode for this org).
+        // Get WorkingHours config (weekly-off fallback for this org).
         const workingHoursConfig = await WorkingHours.getActiveConfig(organizationID);
 
-        // Fetch on-leave members overlapping the target date — statuses per org leaveApprovalMode.
+        // Fetch on-leave members overlapping the target date — statuses per MEMBER's own
+        // leaveApprovalMode, so a deputed team member is judged by their leave-policy org.
+        const dayLeaveMatch = await buildLeaveStatusMatchForEmployees(teamIDs, targetDate);
         const leaveRecords = await Leave.find({
             employee: { $in: teamIDs },
-            status: { $in: getOnLeaveStatuses(workingHoursConfig) },
+            ...dayLeaveMatch,
             startdate: { $lte: endOfDay },
             enddate:   { $gte: targetDate }
         }).select('employee').lean();
@@ -534,9 +574,9 @@ export const GetTeamLeaveCalendar = async (req, res) => {
         const teamIDs = team.map(m => m._id);
         const empMap  = Object.fromEntries(team.map(m => [m._id.toString(), m]));
 
-        // Per-org "on leave" statuses (team can span orgs; hierarchy-aware, group config cascades).
-        const calTeamOrgIds = [...new Set(team.map(m => (m.organizationID?._id || m.organizationID)?.toString()).filter(Boolean))];
-        const calLeaveMatch = await buildLeaveStatusMatch(calTeamOrgIds);
+        // Per-MEMBER "on leave" statuses (team can span orgs, and a deputed member resolves
+        // through `leavePolicyOrgID`; hierarchy-aware, group config cascades).
+        const calLeaveMatch = await buildLeaveStatusMatchForEmployees(team, monthStart);
 
         const leaves = await Leave.find({
             employee: { $in: teamIDs },
@@ -600,10 +640,10 @@ export const GetTeamLeaveBalances = async (req, res) => {
         const yrStart = new Date(new Date().getFullYear(), 0, 1);
         const yrEnd   = new Date(new Date().getFullYear(), 11, 31, 23, 59, 59, 999);
 
-        // Per-org-correct "taken" status set (each member's org leaveApprovalMode, hierarchy-aware).
-        // Team can span orgs (cross-org managers), so resolve per member org.
-        const teamOrgIds = [...new Set(team.map(m => (m.organizationID?._id || m.organizationID)?.toString()).filter(Boolean))];
-        const teamStatusMatch = await buildLeaveStatusMatch(teamOrgIds);
+        // Per-MEMBER-correct "taken" status set (each member's own leaveApprovalMode,
+        // hierarchy-aware). Team can span orgs (cross-org managers) and may include deputed
+        // members whose policy org is neither their home org nor this manager's.
+        const teamStatusMatch = await buildLeaveStatusMatchForEmployees(team, yrStart);
 
         // Aggregate leave days taken per employee per leaveType for current year
         const takenAgg = await Leave.aggregate([
@@ -906,6 +946,7 @@ export const HandleGetEmployeeSnapshot = async (req, res) => {
             .populate("matrixManagerIDs", "firstname lastname empCode")
             .populate("currentShiftID", "shiftName startTime endTime")
             .lean();
+        await fillDeputedHostFields(employees);
 
         // Some requested-and-allowed ids may not resolve to a doc (deleted) — report them.
         const foundSet = new Set(employees.map(e => e._id.toString()));

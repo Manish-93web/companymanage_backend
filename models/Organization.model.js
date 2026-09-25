@@ -431,7 +431,7 @@ const OrganizationSchema = new Schema({
 
     // ── Group A: Multi-Tenant Identity ────────────────────────────────────
     // tenantCode: short unique code for this client — used as mobile "Company Code"
-    // and as subdomain slug (e.g. "ACME" → acme.kuexahrms.com).
+    // and as subdomain slug (e.g. "ACME" → acme.digitalbrandaihrms.com).
     // Auto-generated from org name on creation; admin can override.
     // Uniqueness enforced via partial index below (only when value is a string).
     tenantCode: {
@@ -535,7 +535,7 @@ const OrganizationSchema = new Schema({
 
     // Per-org UI branding overrides. Empty string = inherit from parent org;
     // if no ancestor sets it either, frontend falls back to app default.
-    // brandLogo: URL/data-URI shown in Topbar instead of "HRMS by Digital BrandAI" text.
+    // brandLogo: URL/data-URI shown in Topbar instead of "HRMS by DigitalBrandAI" text.
     brandLogo: {
         type: String,
         default: "",
@@ -766,7 +766,7 @@ const OrganizationSchema = new Schema({
     },
 
     // ── Suspension Policy ─────────────────────────────────────────────────
-    // Configured by Digital BrandAI super-admin per client.
+    // Configured by DigitalBrandAI super-admin per client.
     // BlockAll      → all APIs blocked when org is Suspended/Expired
     // BlockHRAdmin  → only HR/Admin APIs blocked; employees can view own data
     // WarnOnly      → APIs pass but response includes orgWarning flag
@@ -779,7 +779,7 @@ const OrganizationSchema = new Schema({
     // ── Hierarchy Depth Limit ─────────────────────────────────────────────
     // Set on the root org — defines how many levels of child orgs are allowed.
     // null = unlimited. Example: 3 means root(0) → child(1) → grandchild(2) → great-grandchild(3) only.
-    // Digital BrandAI super-admin can increase this via the subscription update endpoint.
+    // DigitalBrandAI super-admin can increase this via the subscription update endpoint.
     maxHierarchyDepth: {
         type: Number,
         default: null,
@@ -790,7 +790,7 @@ const OrganizationSchema = new Schema({
     // Set on the root org — caps the TOTAL number of companies (child orgs) allowed
     // in the group, regardless of depth. null = unlimited.
     // Example: 5 means the root + at most 5 descendant orgs may exist under this tenant.
-    // SAINT super-admin sets this via the subscription update endpoint.
+    // DigitalBrandAI super-admin sets this via the subscription update endpoint.
     maxGroupCompanies: {
         type: Number,
         default: null,

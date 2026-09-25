@@ -154,8 +154,15 @@ const resolveActorNames = async (ids) => {
     const probe = async (modelName, role) => {
         try {
             const docs = await getModel(modelName).find({ _id: { $in: objectIds } })
-                .select("firstname lastname name email").lean();
-            return docs.map(d => [String(d._id), { name: fullName(d) || d.email || "", role }]);
+                .select("firstname lastname name email organizationID")
+                .populate("organizationID", "name")
+                .lean();
+            return docs.map(d => [String(d._id), {
+                name: fullName(d) || d.email || "",
+                role,
+                organizationID: d.organizationID?._id || d.organizationID || null,
+                organizationName: d.organizationID?.name || null,
+            }]);
         } catch { return []; }
     };
 
@@ -833,6 +840,11 @@ export const HandleWaiverByActor = async (req, res) => {
                     // separately so their impact is disclosed as "unknown", never folded
                     // into daysWaived/amountWaived as an implicit, wrong zero.
                     unknownImpactActions: 0,
+                    // Per-action rows behind this actor's totals — "who exactly, doing what,
+                    // when" — for the drill-down. Not paginated: bounded by one actor's one-
+                    // month action count, same reasoning as Executive Insights' own status
+                    // drill-downs (an SME tenant's month, not a standalone report).
+                    detail: [],
                 });
             }
             const a = agg.get(key);
@@ -849,6 +861,13 @@ export const HandleWaiverByActor = async (req, res) => {
                 if (!a.firstAt || t < a.firstAt) a.firstAt = t;
                 if (!a.lastAt  || t > a.lastAt)  a.lastAt  = t;
             }
+            a.detail.push({
+                employee: patch.employee ? String(patch.employee) : null,
+                type: patch.type || null, source: patch.source || null, at: patch.at || null,
+                days: patch.unknown ? null : (patch.days || 0),
+                amount: patch.unknown ? null : (patch.amount || 0),
+                unknown: !!patch.unknown,
+            });
         };
 
         // One revise/bulk/quick call can write MULTIPLE audit-event rows — e.g. a manual LOP
@@ -925,6 +944,14 @@ export const HandleWaiverByActor = async (req, res) => {
                 bulkActions: a.bulkActions,
                 byType:   Object.entries(a.byType).map(([k, v]) => ({ key: k, label: EVENT_LABELS[k] || k, count: v })),
                 bySource: Object.entries(a.bySource).map(([k, v]) => ({ key: k, label: SOURCE_LABELS[k] || k, count: v })),
+                detail: a.detail
+                    .map(d => ({
+                        employee: empDescriptor(d.employee ? empMap.get(d.employee) : null, d.employee),
+                        type: d.type, typeLabel: EVENT_LABELS[d.type] || d.type,
+                        source: d.source, sourceLabel: SOURCE_LABELS[d.source] || d.source,
+                        at: d.at, days: d.days, amount: d.amount, unknown: d.unknown,
+                    }))
+                    .sort((x, y) => new Date(y.at || 0) - new Date(x.at || 0)),
                 firstAt: a.firstAt, lastAt: a.lastAt,
             };
         }).sort((x, y) => y.amountWaived - x.amountWaived || y.actions - x.actions);
@@ -1948,8 +1975,16 @@ export const HandleReportFilters = async (req, res) => {
                 // appears as a real, filterable row in the audit trail and By Approver
                 // reports — "can't find the approver" while their actions are visible
                 // elsewhere is exactly the kind of gap that erodes trust in the report.
+                // `organizationName` lets the frontend disambiguate two same-named approvers
+                // from different child companies when `orgIDs` (above) spans more than one org —
+                // null for Admin actors, who aren't tied to a single org.
                 actors: allActorIds
-                    .map(id => ({ _id: id, name: actorMap.get(id)?.name || "Unknown user", role: actorMap.get(id)?.role || "" }))
+                    .map(id => ({
+                        _id: id,
+                        name: actorMap.get(id)?.name || "Unknown user",
+                        role: actorMap.get(id)?.role || "",
+                        organizationName: actorMap.get(id)?.organizationName || null,
+                    }))
                     .sort((a, b) => a.name.localeCompare(b.name)),
                 eventTypes: Object.entries(EVENT_LABELS).map(([key, label]) => ({ key, label })),
             },

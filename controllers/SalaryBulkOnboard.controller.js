@@ -1,18 +1,22 @@
 // Simplified Bulk Salary Onboarding (CTC-driven, dynamic SalarySets)
 // ──────────────────────────────────────────────────────────────────
-// Single sheet, pre-filled with all active employees of the org.
-// Per row, admin/HR fills:
-//   • Monthly CTC ₹       (required to onboard that row — blank = skip)
-//   • One-time Bonus ₹    (optional — becomes a one-shot Incentive for the period)
+// Single sheet, pre-filled with all active employees of the org. The .xlsx itself is parsed
+// CLIENT-SIDE (BulkSalaryOnboardDialog.jsx + salaryBulkOnboardImport.js, ExcelJS) into an
+// editable preview grid — this endpoint only ever receives the resulting structured rows,
+// never a file. Per row:
+//   • ctc              (required to onboard that row — null/blank = skip)
+//   • bonus            (optional — becomes a one-shot Incentive for the period)
+//   • manualComponents { [SalarySet name]: amount } — per-employee rupee figures for Flat
+//     Earning components that have no org-wide defaultValue (see distributeCTCAcrossEarnings)
 //
-// Identity: an "Identifier" column (Contact No. / Emp Code / Email — same fallback order
+// Identity: an "identifier" field (Contact No. / Emp Code / Email — same fallback order
 // and matching rule as the Incentive bulk import), NOT a raw Mongo ObjectId — a human
 // looking at the sheet has to be able to tell whose row it is.
 //
 // Breakup:
 //   Server walks every ACTIVE Earning SalarySet for the org and computes per-component
-//   amounts using each set's own calcType + defaultValue:
-//     • calcType=Flat       → amount = defaultValue (fixed ₹, ignores CTC)
+//   amounts using each set's own calcType + defaultValue (or the row's manual figure):
+//     • calcType=Flat       → amount = manualComponents[name] ?? defaultValue (fixed ₹)
 //     • calcType=Percentage → amount = CTC × defaultValue / 100
 //     • calcType=Formula    → amount = 0 (skipped here; engine handles it at calc time)
 //   Deductions are NOT touched here — the statutory engine layers them on at calc time.
@@ -20,7 +24,6 @@
 // Two-phase: dryRun=true validates and reports errors per row WITHOUT writing.
 //            dryRun=false applies all changes (per-row failures don't block other rows).
 
-import XLSX from "xlsx"
 import { SalarySet } from "../models/SalarySet.model.js"
 import { Salary } from "../models/Salary.model.js"
 import { Employee } from "../models/Employee.model.js"
@@ -29,10 +32,10 @@ import { IncentiveType } from "../models/IncentiveType.model.js"
 import { Organization } from "../models/Organization.model.js"
 import { fetchAncestorOrganizationIds, fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { logAction } from "../utils/logger.js"
 import { breakupFromComponents } from "../services/CtcBreakup.service.js"
 
-const SHEET_NAME = "Salaries"
 const DEFAULT_BONUS_TYPE = "Performance Bonus"
 
 // Per-employee overrides CtcBreakup.service.js's finaliseBreakup reads as `employeeFlags` —
@@ -40,12 +43,6 @@ const DEFAULT_BONUS_TYPE = "Performance Bonus"
 // service's own comment on why). Selected alongside the base employee projection so the
 // preview breakdown matches what the live Salaries page would show for the same person.
 const STATUTORY_FLAG_FIELDS = 'pfOptOut pfContributionBasis pfEmployerContributionBasis esiManualExempt tdsManualExempt taxRegimePreference'
-
-// HandleDownloadOnboardTemplate appends read-only reference/breakdown columns AFTER
-// BONUS (index 5) — this parser only ever reads columns 0-5 by fixed index, so those extra
-// columns are informational only and safely ignored on upload; the real breakdown is
-// recomputed fresh at dry-run time via CtcBreakup.service.js, never sourced from the sheet.
-const COL = { ORG: 0, ID: 1, NAME: 2, DEPT: 3, CTC: 4, BONUS: 5 }
 
 const parseNumber = (s) => {
     if (s === '' || s === null || s === undefined) return null
@@ -55,19 +52,59 @@ const parseNumber = (s) => {
 }
 const round2 = (n) => Math.round(n * 100) / 100
 
+// A component can only take a share of the CTC if it says what that share IS — a rupee figure
+// for Flat, a percentage for Percentage. Returns that figure, or null for "never configured".
+//
+// `Number.isFinite(Number(x))` is NOT that test: `Number(null)` and `Number('')` are both 0,
+// not NaN, so `defaultValue: null` — the ordinary state of a component nobody has set a default
+// on — read as a perfectly valid zero and priced the component at ₹0. An explicit 0 lands in
+// the same place, and is treated the same: either way the component takes no share.
+const usableDefault = (raw) => {
+    if (raw === null || raw === undefined || String(raw).trim() === '') return null
+    const n = Number(raw)
+    return Number.isFinite(n) && n !== 0 ? n : null
+}
+
 // Compute per-Earning-SalarySet amount given a CTC.
 // Returns array of { set, value, amount } shaped for Salary.salarySets.
-const distributeCTCAcrossEarnings = (ctc, earningSets) => {
+// Exported because the Salaries page's "Salary Not Set" quick-assign prices a CTC exactly
+// the same way — a second implementation there would be free to drift from what the bulk
+// onboard sheet produces for the same employee and the same number.
+//
+// A component with no usable default is left OUT of the structure rather than written at ₹0
+// — UNLESS `manualAmounts` supplies one. A Flat component often has no ORG-WIDE default
+// because its rupee figure is inherently per-employee (a Children Education Allowance can't
+// default to one number for everyone) — the bulk onboard sheet gives HR a real column for
+// exactly this case, keyed by SalarySet id. Percentage/Formula are unaffected: a missing
+// Percentage default stays excluded, since a per-employee RATE (not a rupee amount) is not
+// what this sheet's manual column is for.
+//
+// A ₹0 line is not harmless dead weight: it shows as a "0 INR" column against every onboarded
+// employee on the Salaries page, and it makes the component permanently un-inactivatable,
+// because checkSalarySetUsage (SalarySet.controller.js) counts a line's PRESENCE in the
+// structure, never its amount. HR adds such a component per employee from the Update Salary
+// dialog, when there is actually a figure to put in it.
+//
+// Callers must handle an empty/zero result — see the `<= 0` refusals at both call sites.
+export const distributeCTCAcrossEarnings = (ctc, earningSets, manualAmounts = {}) => {
     const entries = []
     for (const s of earningSets) {
-        const dv = Number(s.defaultValue)
         if (s.calcType === 'Flat') {
-            const amount = Number.isFinite(dv) ? round2(dv) : 0
-            entries.push({ set: s._id, value: amount, amount, name: s.name, calcType: s.calcType })
+            const manual = manualAmounts[String(s._id)]
+            const hasManual = manual !== undefined && manual !== null && manual !== '' && Number.isFinite(Number(manual)) && Number(manual) > 0
+            const dv = usableDefault(s.defaultValue)
+            if (hasManual) {
+                const amount = round2(Number(manual))
+                entries.push({ set: s._id, value: amount, amount, name: s.name, calcType: s.calcType })
+            } else if (dv !== null) {
+                const amount = round2(dv)
+                entries.push({ set: s._id, value: amount, amount, name: s.name, calcType: s.calcType })
+            }
         } else if (s.calcType === 'Percentage') {
-            const pct = Number.isFinite(dv) ? dv : 0
-            const amount = round2(ctc * pct / 100)
-            entries.push({ set: s._id, value: pct, amount, name: s.name, calcType: s.calcType })
+            const dv = usableDefault(s.defaultValue)
+            if (dv === null) continue
+            const amount = round2(ctc * dv / 100)
+            entries.push({ set: s._id, value: dv, amount, name: s.name, calcType: s.calcType })
         }
         // Formula sets are skipped here — they'll be evaluated by the engine at salary-calc time.
     }
@@ -76,7 +113,7 @@ const distributeCTCAcrossEarnings = (ctc, earningSets) => {
 
 // Pull all SalarySets visible to this org: own + every ancestor up the parent-org chain + system defaults.
 // Dedupes by lowercase name with this priority: own org > nearer ancestor > system default.
-const fetchScopedEarningSets = async (organizationID) => {
+export const fetchScopedEarningSets = async (organizationID) => {
     const ancestors = await fetchAncestorOrganizationIds(organizationID)
     const orgScope = [organizationID, ...ancestors.map(id => id.toString())]
     const all = await SalarySet.find({
@@ -147,13 +184,14 @@ const ensureBonusType = async (organizationID) => {
 // ─── POST /api/v1/salary-bulk-onboard ───────────────────────────────────────
 export const HandleBulkOnboardSalaries = async (req, res) => {
     try {
-        if (!req.file) return res.status(400).json({ success: false, message: "No file uploaded" })
-
-        const { organizationID, defaultMonth, defaultYear, dryRun } = req.body
+        const { organizationID, defaultMonth, defaultYear, dryRun, rows: submittedRows } = req.body
         const isDryRun = String(dryRun) === 'true' || dryRun === true
 
         if (!organizationID) {
             return res.status(400).json({ success: false, message: "organizationID is required" })
+        }
+        if (!Array.isArray(submittedRows) || submittedRows.length === 0) {
+            return res.status(400).json({ success: false, message: "No rows to onboard" })
         }
         const month = parseInt(defaultMonth)
         const year = parseInt(defaultYear)
@@ -167,32 +205,6 @@ export const HandleBulkOnboardSalaries = async (req, res) => {
             if (!allowed.includes(String(organizationID))) {
                 return res.status(403).json({ success: false, message: "Not authorized for this organization" })
             }
-        }
-
-        let workbook
-        try {
-            workbook = XLSX.read(req.file.buffer, { type: 'buffer', cellDates: true, cellFormula: false })
-        } catch {
-            return res.status(400).json({ success: false, message: "Could not read XLSX file. Is it a valid Excel workbook?" })
-        }
-        const sheet = workbook.Sheets[SHEET_NAME] || workbook.Sheets[workbook.SheetNames[0]]
-        if (!sheet) {
-            return res.status(400).json({ success: false, message: `Sheet "${SHEET_NAME}" not found` })
-        }
-        const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: '' })
-
-        // Finds the header row by CONTENT, not a hardcoded row count — the frontend now
-        // builds this sheet (ExcelJS + utils/excelExport.js branding, whose row count isn't
-        // fixed: it varies with whether a period line is written), and a fixed-count skip
-        // is exactly the class of bug that made "Apply Onboarding" silently unusable before
-        // this fix (see the file-level comment above `HandleBulkOnboardSalaries`). Two
-        // markers must BOTH match on the same row to avoid a stray data cell false-triggering.
-        const HEADER_MARKERS = { [COL.ORG]: 'organization', [COL.CTC]: 'monthly ctc' }
-        const headerRowIdx = rows.findIndex(row => row && Object.entries(HEADER_MARKERS).every(
-            ([idx, marker]) => String(row[Number(idx)] || '').toLowerCase().includes(marker)
-        ))
-        if (headerRowIdx === -1) {
-            return res.status(400).json({ success: false, message: 'Could not find the header row in this file (expected "Organization" and "Monthly CTC" columns). Please re-download the template and try again.' })
         }
 
         // Org + every descendant — a Group login's sheet covers every child org's employees.
@@ -235,12 +247,11 @@ export const HandleBulkOnboardSalaries = async (req, res) => {
         const pushSkip = (row, employee, reason) => skipped.push({ row, employee, reason })
 
         const ops = []
-        for (let i = headerRowIdx + 1; i < rows.length; i++) {
-            const row = rows[i]
-            if (!row || row.every(c => c === undefined || c === null || String(c).trim() === '')) continue
+        for (let i = 0; i < submittedRows.length; i++) {
+            const row = submittedRows[i] || {}
             const rowNum = i + 1
 
-            const idCell = String(row[COL.ID] || '').trim()
+            const idCell = String(row.identifier || '').trim()
             if (!idCell) continue
             const emp = findEmployeeByIdentifier(idCell)
             if (!emp) {
@@ -249,7 +260,7 @@ export const HandleBulkOnboardSalaries = async (req, res) => {
             }
             const empName = `${emp.firstname} ${emp.lastname || ''}`.trim()
 
-            const ctcRaw = String(row[COL.CTC] ?? '').trim()
+            const ctcRaw = String(row.ctc ?? '').trim()
             if (ctcRaw === '') {
                 // Explicitly reported, not a bare `continue` — the template's own instructions
                 // say blank = skip, but that must be VISIBLE in the result, not silent.
@@ -262,7 +273,7 @@ export const HandleBulkOnboardSalaries = async (req, res) => {
                 continue
             }
 
-            const bonusRaw = String(row[COL.BONUS] ?? '').trim()
+            const bonusRaw = String(row.bonus ?? '').trim()
             let bonus = 0
             if (bonusRaw !== '') {
                 const b = parseNumber(bonusRaw)
@@ -280,8 +291,45 @@ export const HandleBulkOnboardSalaries = async (req, res) => {
                 continue
             }
 
-            const distributed = distributeCTCAcrossEarnings(ctc, earningSets)
+            // `manualComponents` is name-keyed — the only handle a spreadsheet round-trip (or
+            // the preview grid's column headers) can carry. Resolved to id-keyed HERE, against
+            // THIS employee's own org's earning sets, so a name shared across orgs with
+            // different ids (or different calcTypes) can never cross-apply — same principle
+            // componentNamesOrdered already relies on in HandleDownloadOnboardTemplate.
+            const manualByName = row.manualComponents && typeof row.manualComponents === 'object' ? row.manualComponents : {}
+            const manualById = {}
+            let manualError = null
+            for (const s of earningSets) {
+                const raw = manualByName[s.name]
+                if (raw === undefined || raw === null || String(raw).trim() === '') continue
+                const n = parseNumber(String(raw).trim())
+                if (!Number.isFinite(n) || n < 0) {
+                    manualError = `${s.name}: must be 0 or a positive number, got "${raw}"`
+                    break
+                }
+                if (n > 0) manualById[String(s._id)] = n
+            }
+            if (manualError) {
+                pushErr(rowNum, 'Manual component', manualError)
+                continue
+            }
+
+            const distributed = distributeCTCAcrossEarnings(ctc, earningSets, manualById)
             const totalEarnings = round2(distributed.reduce((sum, e) => sum + e.amount, 0))
+            // The under-shoot half of the guard below, and the one that matters: an org whose
+            // Earning components carry no defaults can't split a CTC at all, so this row would
+            // otherwise write a structure summing to nothing while silently ignoring the CTC —
+            // a zero-rupee salary that looks successful and only surfaces as a blank payslip at
+            // month end. Refused with a reason instead, the same way /salary/quick-assign
+            // already refuses it. (A partial under-shoot, where some components DO have
+            // defaults, stays accepted — that is this sheet's existing semantics.)
+            if (totalEarnings <= 0) {
+                pushErr(rowNum, 'Monthly CTC',
+                    `${empName}'s organization has no Earning components with default values, ` +
+                    `so a single CTC figure cannot be split across them. Set defaults on the ` +
+                    `Salary Sets page, or give this employee a structure from the Salaries page instead.`)
+                continue
+            }
             if (totalEarnings > ctc + 0.5) {
                 pushErr(rowNum, 'Monthly CTC',
                     `Components sum to ₹${totalEarnings} which exceeds CTC ₹${ctc}. ` +
@@ -460,29 +508,48 @@ export const HandleDownloadOnboardTemplate = async (req, res) => {
                 .sort({ firstname: 1 })
                 .lean(),
         ])
+        await fillDeputedHostFields(employees)
         const getEarningSets = makeEarningSetsResolver()
         const topLevelEarningSets = await getEarningSets(organizationID)
 
         // Reverse-engineer each employee's existing CTC from their existing Salary doc,
         // priced against THEIR OWN org's Earning sets (a Group-org sheet can span children
         // with different structures — see makeEarningSetsResolver).
+        //
+        // Salary is a live "current structure" doc, not a per-month snapshot: HandleCreateSalary
+        // and HandleQuickAssign (the Add Salary dialog / inline "Salary Not Set" assign — the two
+        // paths that create almost every real record) never stamp month/year at all, and
+        // HandleUpdateSalary edits the SAME doc in place rather than versioning it. Only a Salary
+        // created by THIS controller's own bulk-onboard submit stamps month/year (to the run's own
+        // period). Filtering this lookup by the current month/year therefore missed every
+        // employee onboarded any other way — which is nearly everyone — so the sheet showed ₹0
+        // and blank CTC for people who already have a real salary configured. Match on
+        // employee (+ org) alone, sorted oldest-first so the Map below keeps the newest doc if an
+        // employee somehow has more than one.
         const existingSalaries = await Salary.find({
             organizationID: { $in: orgScopeIds },
             employee: { $in: employees.map(e => e._id) },
-            month, year
-        }).lean()
+        }).sort({ createdAt: 1 }).lean()
         const existingCTCByEmp = new Map()
+        // setId → amount, per employee — feeds the manual (no-default Flat) columns below so
+        // re-running onboard for someone who already carries e.g. Children Education Allowance
+        // pre-fills what they have instead of showing blank.
+        const existingComponentAmountsByEmp = new Map()
         for (const sal of existingSalaries) {
             const emp = employees.find(e => String(e._id) === String(sal.employee))
             if (!emp) continue
             const earningSetIds = new Set((await getEarningSets(emp.organizationID?._id || emp.organizationID)).map(s => s._id.toString()))
             let ctc = 0
+            const bySetId = new Map()
             for (const s of sal.salarySets || []) {
                 if (earningSetIds.has(s.set?.toString())) {
-                    ctc += Number(s.amount ?? s.value ?? 0)
+                    const amount = Number(s.amount ?? s.value ?? 0)
+                    ctc += amount
+                    bySetId.set(String(s.set), amount)
                 }
             }
             if (ctc > 0) existingCTCByEmp.set(String(sal.employee), round2(ctc))
+            existingComponentAmountsByEmp.set(String(sal.employee), bySetId)
         }
 
         // Note: the FULL statutory-inclusive breakdown (employer PF/ESI/LWF, employee
@@ -508,23 +575,55 @@ export const HandleDownloadOnboardTemplate = async (req, res) => {
         // Impavido's Flat "Basic Pay" both render under the same "Basic Pay" column, each
         // row using its own employee's rule) — same principle as pricing already applied
         // throughout this file (see makeEarningSetsResolver).
+        // A Percentage component with no usable default gets NO column — a per-employee RATE
+        // (not a rupee amount) has nothing sensible to type into a bulk sheet cell for it.
+        // A Flat component with no default DOES get a column: it's editable, actually read on
+        // upload, and actually saved (see distributeCTCAcrossEarnings's `manualAmounts` and the
+        // "manual"/`hasDefault: false` column BulkSalaryOnboardDialog.jsx renders for it) — a
+        // Flat rupee figure with no org-wide default is exactly the case a per-employee
+        // allowance needs (Children Education/Hostel Allowance can't default to one number for
+        // everyone). Formula components keep their "Auto (see payslip)" column: they legitimately
+        // have no defaultValue and are priced by the engine at payroll time, not by this sheet.
+        const sheetPriceable = (s) => s.calcType !== 'Percentage' || usableDefault(s.defaultValue) !== null
         const componentNamesOrdered = []
         const componentsByEmp = new Map()
+        const firstSeenSet = new Map()   // name -> the SalarySet that first introduced it, for the sort below
         for (const e of employees) {
-            const sets = await getEarningSets(e.organizationID?._id || e.organizationID)
+            const sets = (await getEarningSets(e.organizationID?._id || e.organizationID)).filter(sheetPriceable)
             componentsByEmp.set(String(e._id), sets)
-            for (const s of sets) if (!componentNamesOrdered.includes(s.name)) componentNamesOrdered.push(s.name)
+            for (const s of sets) {
+                if (componentNamesOrdered.includes(s.name)) continue
+                componentNamesOrdered.push(s.name)
+                firstSeenSet.set(s.name, s)
+            }
         }
+        // Basic Pay, then HRA, then everything else — the order a payslip/breakdown reads in,
+        // not the Flat-before-Percentage order makeEarningSetsResolver's cache sorts by for its
+        // OWN purpose (distributeCTCAcrossEarnings). `category` distinguishes Basic (no 'HRA'
+        // category exists — see config/enums.js SALARY_SET_CATEGORIES — so HRA is name-matched,
+        // same fallback isBasicLine in utils/salaryListMeta.js uses for Basic).
+        const isBasicSet = (s) => s?.category === 'Basic' || /^basic\s*pay$/i.test(s?.name || '')
+        const isHRASet = (s) => /^hra$/i.test(s?.name || '') || /house\s*rent/i.test(s?.name || '')
+        const displayPriority = (name) => {
+            const s = firstSeenSet.get(name)
+            if (isBasicSet(s)) return 0
+            if (isHRASet(s)) return 1
+            return 2
+        }
+        componentNamesOrdered.sort((a, b) => displayPriority(a) - displayPriority(b))
 
         const orgName = org?.name || 'Organization'
         const monthLabel = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][month]
 
         // Build a one-line preview of how each component is computed, from the SELECTED
         // org's own structure — a caveat is added below when child orgs may differ.
-        const breakupHint = topLevelEarningSets.length > 0
-            ? topLevelEarningSets.map(s => {
+        // Same `sheetPriceable` filter as the columns: a component the sheet cannot set must
+        // not be advertised here as "Incentive=₹0" either, which reads as a real rule.
+        const hintSets = topLevelEarningSets.filter(sheetPriceable)
+        const breakupHint = hintSets.length > 0
+            ? hintSets.map(s => {
                 const dv = Number(s.defaultValue) || 0
-                if (s.calcType === 'Flat') return `${s.name}=₹${dv}`
+                if (s.calcType === 'Flat') return usableDefault(s.defaultValue) !== null ? `${s.name}=₹${dv}` : `${s.name}=manual per employee`
                 if (s.calcType === 'Percentage') return `${s.name}=${dv}% of CTC`
                 return `${s.name}=Formula`
             }).join('  ·  ')
@@ -545,12 +644,19 @@ export const HandleDownloadOnboardTemplate = async (req, res) => {
                 name: `${e.firstname} ${e.lastname || ''}`.trim(),
                 department: e.department?.name || '',
                 existingCTC: existingCTCByEmp.get(String(e._id)) || null,
-                // Per column in componentNamesOrdered: null if this employee's org doesn't
-                // have that name at all, else { calcType, defaultValue } to drive a live
-                // Excel formula (Percentage) or static value (Flat) on their row.
+                // Per column in componentNamesOrdered: null if this employee's org doesn't have
+                // that name at all, else { calcType, defaultValue, hasDefault, existingAmount }.
+                // `hasDefault: false` on a Flat component is what tells the frontend to render a
+                // blank/editable "manual" cell instead of a live formula — `existingAmount`
+                // pre-fills it from what this employee already has saved, if anything.
                 components: componentNamesOrdered.map(name => {
                     const c = compsByName.get(name)
-                    return c ? { calcType: c.calcType, defaultValue: Number(c.defaultValue) || 0 } : null
+                    if (!c) return null
+                    const hasDefault = usableDefault(c.defaultValue) !== null
+                    const existingAmount = (!hasDefault && c.calcType === 'Flat')
+                        ? (existingComponentAmountsByEmp.get(String(e._id))?.get(String(c._id)) ?? null)
+                        : null
+                    return { calcType: c.calcType, defaultValue: Number(c.defaultValue) || 0, hasDefault, existingAmount }
                 }),
             }
         })

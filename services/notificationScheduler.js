@@ -168,10 +168,34 @@ const runProbationAlertJob = async () => {
 
             if (!probations.length) continue;
 
-            // Get HR users for this org
-            const { HumanResources } = await import('../models/HR.model.js');
-            const hrs = await HumanResources.find({ organizationID: config.organizationID }).select("_id").lean();
-            if (!hrs.length) continue;
+            // `roles` was schema-only until now — this job always notified every HR in the
+            // org regardless of what was configured. It now honours the chosen audience
+            // (HR / Admin / Owner), resolved through the same helper the WhatsApp digest
+            // uses so the audience keys mean one thing across the app.
+            //
+            // requirePhone:false because this is an IN-APP notification: a recipient with no
+            // contactnumber still has an inbox, and the digest's phone-required default would
+            // silently drop them.
+            //
+            // Empty/absent `roles` keeps the old "every HR" behaviour, so no org that never
+            // configured this sees a change.
+            let recipients;
+            const wantRoles = Array.isArray(config.probationAlert?.roles) ? config.probationAlert.roles : [];
+            if (wantRoles.length) {
+                const { resolveOrgWideRecipients } = await import('../utils/digestRecipients.js');
+                const { sanitizeAudienceRoles } = await import('../config/digestAudiences.js');
+                const roles = sanitizeAudienceRoles(wantRoles);
+                if (!roles.length) continue;   // configured, but every key was unknown
+                const people = await resolveOrgWideRecipients(
+                    config.organizationID, roles, {}, { requirePhone: false }
+                );
+                recipients = people.map(r => ({ user: r.userId })).filter(r => r.user);
+            } else {
+                const { HumanResources } = await import('../models/HR.model.js');
+                const hrs = await HumanResources.find({ organizationID: config.organizationID }).select("_id").lean();
+                recipients = hrs.map(h => ({ user: h._id }));
+            }
+            if (!recipients.length) continue;
 
             const names = probations.slice(0, 3).map(p => p.employee?.firstname || "?").join(", ");
             const more = probations.length > 3 ? ` +${probations.length - 3} more` : "";
@@ -181,7 +205,7 @@ const runProbationAlertJob = async () => {
                 orgID: config.organizationID,
                 title: `${probations.length} probation(s) ending soon`,
                 body: `${names}${more} — probation ends within ${daysBefore} days`,
-                recipients: hrs.map(h => ({ user: h._id })),
+                recipients,
                 link: "/probation",
                 priority: "high",
                 expiresAt: new Date(Date.now() + daysBefore * 86400000),
@@ -1142,6 +1166,117 @@ const runDeputationSweepJob = async () => {
     }
 };
 
+// ── Job: Appraisal Deadline Reminders (Daily 9 AM IST) ─────────────────────
+// Chases an employee whose self-assessment is still open as their cycle's
+// selfAssessmentDeadline approaches, and a manager whose team review is still open as
+// managerReviewDeadline approaches. Config-gated per org, off by default like every
+// other opt-in reminder here. `scope: 'group'` lets one Group-level config also cover
+// every descendant org's cycles — same split as whatsapp.attendanceDigest.scope.
+export const runAppraisalDeadlineReminderJob = async () => {
+    try {
+        const { Appraisal } = await import('../models/Appraisal.model.js');
+        const { AppraisalCycle } = await import('../models/AppraisalCycle.model.js');
+
+        const configs = await NotificationConfig.find({ 'appraisalDeadlineReminder.enabled': true }).lean();
+        if (!configs.length) return;
+
+        const todayStart = normalizeDate(new Date());
+        let reminderCount = 0;
+
+        for (const config of configs) {
+            const cfg = config.appraisalDeadlineReminder || {};
+            const daysBefore = cfg.daysBefore || 3;
+
+            // `roles` was schema-only until now. This reminder's recipients are inherently
+            // per-person — the employee owes a self-assessment, their manager owes a review —
+            // so `roles` selects WHICH of those two tiers gets reminded rather than naming an
+            // org-wide audience the way probationAlert's does.
+            //   []                       → both (every existing org: nothing changes)
+            //   ["Employee"]             → self-assessment reminders only
+            //   ["Manager"]              → manager-review reminders only
+            const wantRoles = Array.isArray(cfg.roles) ? cfg.roles : [];
+            const remindEmployee = !wantRoles.length || wantRoles.includes('Employee');
+            const remindManager  = !wantRoles.length || wantRoles.includes('Manager');
+            if (!remindEmployee && !remindManager) continue;   // enabled, but nobody selected
+            const targetDayStart = new Date(todayStart.getTime() + daysBefore * 86400000);
+            const targetDayEnd = new Date(targetDayStart.getTime() + 86400000);
+
+            let orgIDs = [config.organizationID];
+            if (cfg.scope === 'group') {
+                const { fetchDescendantOrganizationIds } = await import('../utils/hierarchy.js');
+                orgIDs = [config.organizationID, ...(await fetchDescendantOrganizationIds(config.organizationID))];
+            }
+
+            const cycles = await AppraisalCycle.find({
+                organizationID: { $in: orgIDs },
+                status: 'Active',
+                $or: [
+                    { selfAssessmentDeadline: { $gte: targetDayStart, $lt: targetDayEnd } },
+                    { managerReviewDeadline: { $gte: targetDayStart, $lt: targetDayEnd } },
+                ],
+            }).lean();
+
+            for (const cycle of cycles) {
+                const selfDue = cycle.selfAssessmentDeadline && cycle.selfAssessmentDeadline >= targetDayStart && cycle.selfAssessmentDeadline < targetDayEnd;
+                const mgrDue = cycle.managerReviewDeadline && cycle.managerReviewDeadline >= targetDayStart && cycle.managerReviewDeadline < targetDayEnd;
+
+                if (selfDue && remindEmployee) {
+                    const pending = await Appraisal.find({ appraisalCycleID: cycle._id, status: 'Self-Pending' })
+                        .select('employeeID').lean();
+                    for (const a of pending) {
+                        const aggKey = `appraisalDeadlineSelf_${a._id}_${daysBefore}`;
+                        if (await isAlreadyNotified(aggKey)) continue;
+                        await NotificationService.emit({
+                            type: 'appraisalDeadlineReminder',
+                            orgID: cycle.organizationID,
+                            title: 'Self-assessment due soon',
+                            body: `Your self-assessment for ${cycle.name} is due in ${daysBefore} day(s).`,
+                            recipients: [{ user: a.employeeID }],
+                            link: '/dashboard/my-appraisal',
+                            priority: 'high',
+                            aggregationKey: aggKey,
+                        });
+                        reminderCount++;
+                    }
+                }
+
+                if (mgrDue && remindManager) {
+                    const pending = await Appraisal.find({ appraisalCycleID: cycle._id, status: 'Manager-Pending' })
+                        .select('employeeSnapshot.reportingManagerID').lean();
+                    // Group by manager so one manager with several reports gets one message.
+                    const byManager = new Map();
+                    for (const a of pending) {
+                        const mgrID = a.employeeSnapshot?.reportingManagerID;
+                        if (!mgrID) continue;
+                        const key = String(mgrID);
+                        if (!byManager.has(key)) byManager.set(key, { mgrID, count: 0 });
+                        byManager.get(key).count++;
+                    }
+                    for (const { mgrID, count } of byManager.values()) {
+                        const aggKey = `appraisalDeadlineMgr_${mgrID}_${cycle._id}_${daysBefore}`;
+                        if (await isAlreadyNotified(aggKey)) continue;
+                        await NotificationService.emit({
+                            type: 'appraisalDeadlineReminder',
+                            orgID: cycle.organizationID,
+                            title: `${count} manager review(s) due soon`,
+                            body: `${count} team appraisal review(s) for ${cycle.name} are due in ${daysBefore} day(s).`,
+                            recipients: [{ user: mgrID }],
+                            link: '/dashboard/team-appraisals',
+                            priority: 'high',
+                            aggregationKey: aggKey,
+                        });
+                        reminderCount++;
+                    }
+                }
+            }
+        }
+
+        if (reminderCount) console.log(`[NotifCron] Appraisal deadline reminders: ${reminderCount} sent`);
+    } catch (error) {
+        console.error("[NotifCron] Appraisal deadline reminder error:", error.message);
+    }
+};
+
 // Lazy-import wrapper — managerTeamScope is only needed by a couple of jobs.
 const resolveEmployeeManagersLazy = async (employeeOrId) => {
     const { resolveEmployeeManagers } = await import('../utils/managerTeamScope.js');
@@ -1206,7 +1341,7 @@ export const runAttendanceDigestJob = async () => {
         const { WhatsAppLog } = await import('../models/WhatsAppLog.model.js');
         const { resolveAbsentCutoffMinutes } = await import('../utils/graceBands.js');
         const { isWeeklyOffForEmployee } = await import('../utils/monthlyAttendanceEngine.js');
-        const { buildOnLeaveStatusResolver } = await import('../utils/leaveStatus.js');
+        const { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees } = await import('../utils/leaveStatus.js');
         const { resolveOrgWideRecipients, resolveManagerRecipients } = await import('../utils/digestRecipients.js');
         const { sanitizeAudienceRoles, MANAGER_AUDIENCE } = await import('../config/digestAudiences.js');
 
@@ -1337,7 +1472,9 @@ export const runAttendanceDigestJob = async () => {
             // i.e. up to 4 minutes early, which reads wrong when the message stamps its own time.
             if (!(nowMin >= sendAtMin && nowMin < sendAtMin + 5)) continue;
 
-            const onLeaveStatusesFor = await buildOnLeaveStatusResolver([orgID]);
+            // Per-EMPLOYEE, not per-org: an employee deputed into this org is governed by their
+            // `leavePolicyOrgID`, which may run a different leaveApprovalMode than `orgID`.
+            const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees, todayNorm);
 
             {
                 // Idempotency — this send is billable, so an overlapping tick, a restart, or a
@@ -1353,18 +1490,25 @@ export const runAttendanceDigestJob = async () => {
                         date: { $gte: todayNorm, $lt: tomorrowNorm },
                     }).select('employee').lean(),
                     Leave.find({
+                        // Superset at the DB; narrowed per employee when building `onLeaveIds`
+                        // below, since the status set is now per-employee.
                         employee: { $in: allIds },
-                        status: { $in: onLeaveStatusesFor(orgID) },
+                        status: { $in: ON_LEAVE_STATUSES },
                         // Overlap against the IST day range, NOT a point compare. Leaves are stored
                         // at UTC midnight (e.g. 18T00:00Z) while todayNorm is IST midnight
                         // (17T18:30Z); `startdate <= todayNorm` would miss a leave that STARTS today
                         // and wrongly bucket that employee as Absent. Mirrors the attendance range.
                         startdate: { $lt: tomorrowNorm },
                         enddate: { $gte: todayNorm },
-                    }).select('employee').lean(),
+                    }).select('employee status').lean(),
                 ]);
                 const checkedIn = new Set(attendance.map(a => a.employee.toString()));
-                const onLeaveIds = new Set(leaves.map(l => (l.employee?._id || l.employee).toString()));
+                const onLeaveIds = new Set(
+                    leaves
+                        .map(l => [(l.employee?._id || l.employee).toString(), l.status])
+                        .filter(([empId, status]) => onLeaveStatusesFor(empId).includes(status))
+                        .map(([empId]) => empId)
+                );
 
                 // Classify. Precedence mirrors the attendance engine: Week-Off > Leave >
                 // Present (has a check-in) > Absent.
@@ -1605,6 +1749,9 @@ export const startNotificationScheduler = () => {
     // Deputation sweep: Daily 7 AM IST (docs/DEPUTATION.md §6/§12.4 — stuck-acceptance
     // alerts, auto-repatriation on endDate, 30/15/7-day expiry reminders)
     cron.schedule('0 7 * * *', sweepAllTenants('deputation-sweep', runDeputationSweepJob), { timezone: 'Asia/Kolkata' });
+
+    // Appraisal deadline reminders: Daily at 9:00 AM IST
+    cron.schedule('0 9 * * *', sweepAllTenants('appraisal-deadline-reminder', runAppraisalDeadlineReminderJob), { timezone: 'Asia/Kolkata' });
 
     // Notice schedule sweep: every 5 min — publishes scheduled notices, expires past ones.
     // 5 minutes rather than hourly because a notice scheduled for "9:00 AM Monday" that

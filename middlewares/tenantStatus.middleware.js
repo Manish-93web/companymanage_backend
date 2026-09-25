@@ -126,7 +126,7 @@ export const checkTenantActive = async (req, res, next) => {
  * does not depend on each router's own VerifyXToken having run yet.
  *
  *   - No token / invalid token  → next() (the route's own auth middleware will reject)
- *   - Admin token (no ORGID)    → next() (Digital BrandAI super-admin always passes)
+ *   - Admin token (no ORGID)    → next() (DigitalBrandAI super-admin always passes)
  *   - Org-scoped token          → enforce root org status per suspensionPolicy
  *
  * Keeps login/refresh (mounted above it) and Admin operations unaffected.

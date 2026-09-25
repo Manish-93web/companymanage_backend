@@ -11,6 +11,7 @@ import { buildHolidayIndex } from "../utils/holidayResolver.js"
 import { fetchAncestorOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js"
 import { getWeeklyOffTypeForEmployee } from "../utils/weeklyOffs.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { tenantModel } from "../utils/modelRegistry.js"
 
 // Days before expiry at which the warning banner starts showing (≤3 = critical/red).
@@ -24,7 +25,7 @@ const SUBSCRIPTION_WARN_DAYS = 7
  */
 export const HandleSubscriptionStatus = async (req, res) => {
     try {
-        // Digital BrandAI super-admin has no single org context — nothing to warn about.
+        // DigitalBrandAI super-admin has no single org context — nothing to warn about.
         if (req.AdminId || !req.ORGID) {
             return res.status(200).json({ success: true, data: { isAdmin: true, show: false } })
         }
@@ -166,6 +167,7 @@ export const HandleHRDashboard = async (req, res) => {
         .populate("department", "name")
         .populate("designation", "name")
         .populate("organizationID", "name");
+        await fillDeputedHostFields(allEmployees);
 
         // Fetch WorkingHours configs for these organizations
         const workingHoursConfigs = await WorkingHours.find({ 

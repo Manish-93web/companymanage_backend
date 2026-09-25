@@ -18,7 +18,7 @@ import { logAction } from '../utils/logger.js';
 import { validateTemplateSyntax, bustTemplateCache } from '../services/TemplateEngine.service.js';
 import { snapshotVersion } from '../services/VersionManager.service.js';
 import { getVersionHistory, rollbackToVersion } from '../services/VersionManager.service.js';
-import { TEMPLATE_VARIABLE_REGISTRY, getRegistryByGroup } from '../utils/templateVariableRegistry.js';
+import { TEMPLATE_VARIABLE_REGISTRY, getRegistryByGroup, getRegistryForLetterType } from '../utils/templateVariableRegistry.js';
 import { LetterType } from '../models/LetterType.model.js';
 import {
     LETTER_BLOCK_CATALOG, RECIPIENT_FIELD_KEYS,
@@ -97,9 +97,20 @@ const templateReadDenial = async (req, template) => {
  * Resolve the letter type a block-authored template renders, scoped to what this
  * caller's org may actually USE (own → ancestors → system default, utils/letterScope.js).
  * Without the scope check, any org could bind a template to another tenant's letter type.
+ *
+ * ⚠️ `forOrgID` scopes by the org the letter is FOR rather than by the caller, and it is
+ * what makes this work for a platform Admin — who has no `req.ORGID` at all, so
+ * `resolveOrgID` returns null, `resolveLetterScopeOrgIds(null)` returns [], and the filter
+ * becomes `organizationID: { $in: [] }`, matching NOTHING. Every letter type then reads as
+ * "not available to this organisation" for the one role that can see every tenant.
+ *
+ * `IssuedLetter.controller.js` already resolves by the SUBJECT'S org for exactly this
+ * reason; the preview did not, so an Admin could issue a letter they were unable to
+ * preview. A caller passing `forOrgID` must have established the caller may see that org
+ * first — this function scopes, it does not authorise.
  */
-const resolveScopedLetterType = async (req, letterTypeID) => {
-    const scopeOrgIds = await resolveLetterScopeOrgIds(await resolveOrgID(req));
+const resolveScopedLetterType = async (req, letterTypeID, forOrgID = null) => {
+    const scopeOrgIds = await resolveLetterScopeOrgIds(forOrgID || await resolveOrgID(req));
     return LetterType.findOne({
         _id: letterTypeID,
         ...buildLetterTypeScopeFilter(scopeOrgIds),
@@ -411,11 +422,6 @@ export const HandlePreviewBlocks = async (req, res) => {
             return res.status(400).json({ success: false, message: 'letterTypeID is required' });
         }
 
-        const letterType = await resolveScopedLetterType(req, letterTypeID);
-        if (!letterType) {
-            return res.status(404).json({ success: false, message: 'Letter type not found, or not available to this organisation' });
-        }
-
         const effectiveBlocks = (Array.isArray(blocks) && blocks.length) ? blocks : defaultLetterBlocks();
         const blockErrors = validateBlocks(effectiveBlocks);
         if (blockErrors.length) {
@@ -425,20 +431,42 @@ export const HandlePreviewBlocks = async (req, res) => {
         // Real-data preview: the named employee must be inside the caller's own org
         // hierarchy. Without this, any HR could render another tenant's employee and read
         // their salary, bank account and PAN back out of the preview HTML.
+        //
+        // ⚠️ THIS RUNS BEFORE THE LETTER TYPE IS RESOLVED, and must. The type is now scoped
+        // by the SUBJECT'S org (below), so resolving it first would let a caller probe
+        // whether a letter type exists in another tenant by naming one of their employees —
+        // answered by a 404-vs-403 difference before this check ever ran.
         const wantsRealData = useMock === false && !!employeeID;
-        if (wantsRealData && req.Role !== 'Admin') {
-            if (!req.ORGID) {
-                return res.status(400).json({ success: false, message: 'Organization context required' });
-            }
-            const allowedOrgIds = [...(await resolveScopedOrgIds(req))];  // own tree ∪ grant — docs/ORG_SCOPE.md
-
+        let subjectOrgID = null;
+        if (wantsRealData) {
             const subject = await Employee.findById(employeeID).select('organizationID').lean();
-            if (!subject || !allowedOrgIds.includes(String(subject.organizationID))) {
-                return res.status(403).json({
-                    success: false,
-                    message: 'You can only preview letters for employees in your organisation or its sub-organisations.',
-                });
+            if (req.Role !== 'Admin') {
+                if (!req.ORGID) {
+                    return res.status(400).json({ success: false, message: 'Organization context required' });
+                }
+                const allowedOrgIds = [...(await resolveScopedOrgIds(req))];  // own tree ∪ grant — docs/ORG_SCOPE.md
+
+                if (!subject || !allowedOrgIds.includes(String(subject.organizationID))) {
+                    return res.status(403).json({
+                        success: false,
+                        message: 'You can only preview letters for employees in your organisation or its sub-organisations.',
+                    });
+                }
             }
+            subjectOrgID = subject?.organizationID ? String(subject.organizationID) : null;
+        }
+
+        // WHICH ORG THIS PREVIEW IS FOR — the subject's own org first, exactly as issuance
+        // resolves it (IssuedLetter.controller.js keys off the subject, not the caller), so
+        // the preview cannot resolve a different letter type from the one that will issue.
+        // Falling back to the org picked in the builder / on the Issue page, then to the
+        // caller's own. For a platform Admin the last of those is null, which is what made
+        // every preview 404 with "not available to this organisation".
+        const previewOrgID = subjectOrgID || (await resolveOrgID(req));
+
+        const letterType = await resolveScopedLetterType(req, letterTypeID, previewOrgID);
+        if (!letterType) {
+            return res.status(404).json({ success: false, message: 'Letter type not found, or not available to this organisation' });
         }
 
         const content = composeLetterHtml({
@@ -451,7 +479,7 @@ export const HandlePreviewBlocks = async (req, res) => {
             content,
             useMock: !wantsRealData,
             employeeID,
-            orgID: await resolveOrgID(req),
+            orgID: previewOrgID,
             hrID: req.HRid || null,
             letterTypeID,
             brandProfileID,
@@ -1019,13 +1047,23 @@ export const HandleRollbackTemplate = async (req, res) => {
 
 export const HandleGetVariableRegistry = async (req, res) => {
     try {
+        // Letter-agnostic callers (the Payslip template editor) still get the static
+        // catalogue only. A letter builder passes its letterTypeID so the picker also
+        // offers THAT type's own prompt fields — otherwise a client-specific field like
+        // "Bonus" or "Arrears from" has no way into the click-to-insert list at all, and
+        // whoever writes the body still has to be told the exact {{key}} by a developer.
+        const { letterTypeID } = req.query;
+        const letterType = letterTypeID
+            ? await LetterType.findById(letterTypeID).select('promptFields').lean()
+            : null;
+        const { flat, grouped } = letterType
+            ? getRegistryForLetterType(letterType)
+            : { flat: TEMPLATE_VARIABLE_REGISTRY, grouped: getRegistryByGroup() };
+
         return res.status(200).json({
             success: true,
             message: 'Variable registry fetched',
-            data: {
-                flat:    TEMPLATE_VARIABLE_REGISTRY,
-                grouped: getRegistryByGroup(),
-            },
+            data: { flat, grouped },
             type: 'VariableRegistry',
         });
     } catch (error) {

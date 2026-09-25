@@ -3,8 +3,8 @@
  *
  * KYC / statutory / education / experience document management for the Employee Master
  * Report (§G). Files go through the unified secure-upload stack (utils/fileStore.js —
- * local disk storage), category "employee-docs", namespaced per employee, and are
- * served ONLY via the authenticated GET /api/v1/secure-file route.
+ * Azure Blob in prod, disk fallback), category "employee-docs", namespaced per employee,
+ * and are served ONLY via the authenticated GET /api/v1/secure-file route.
  *
  * Access model (mirrors EmployeeReport.controller.canAccessEmployee):
  *   • Admin  (no req.ORGID)          → any employee
@@ -69,10 +69,10 @@ export const HandleUploadEmployeeDocument = async (req, res) => {
         const empId = employee._id;
         const orgId = employee.organizationID?._id ?? employee.organizationID;
         // organizationID is required on EmployeeDocument but NOT on Employee — guard BEFORE
-        // writing the file so a null-org employee can't orphan a file on a failed create().
+        // writing the file so a null-org employee can't orphan a blob on a failed create().
         if (!orgId) return res.status(400).json({ success: false, message: "Employee has no organization assigned; cannot file a document." });
 
-        // Persist the file to disk, namespaced per employee.
+        // Persist the file (Azure Blob / disk), namespaced per employee.
         const { ref: fileUrl, filename, contentType } = await saveFile({
             buffer: req.file.buffer,
             category: "employee-docs",

@@ -34,6 +34,15 @@ const TYPE_CONFIG_MAP = {
     attendanceMissing: "attendanceMissing",
     probationAlert: "probationAlert",
     probationConfirmed: "probationConfirmed",
+    // Deliberately NOT mapped here, unlike every sibling above. This job already gates
+    // itself up front (`NotificationConfig.find({'appraisalDeadlineReminder.enabled': true})`
+    // in runAppraisalDeadlineReminderJob) — including the `scope: 'group'` case, where the
+    // enabled config belongs to the GROUP org but the notification's `orgID` is a CHILD org's.
+    // If this were mapped, emit()'s own gate below would re-check `getOrgConfig(orgID)` against
+    // the CHILD org's own (likely default-disabled) config and silently swallow every group-
+    // scoped send — the exact scenario the `scope` field exists to support. See
+    // Docs/APPRAISAL_MODULE_ROADMAP.md §5a.
+    // appraisalDeadlineReminder: intentionally absent from TYPE_CONFIG_MAP
     birthdayWishes: "birthdayWishes",
     // One shared toggle for every deputation lifecycle transition (docs/DEPUTATION.md §7's
     // notification row) — submit/release/accept/reject/activate/repatriate all read this
@@ -51,12 +60,25 @@ const TYPE_CONFIG_MAP = {
     deputationRepatriated: "deputationUpdate",
     // HR notices (models/Notice.model.js). Points at its OWN config key, NOT the existing
     // `announcements` one, even though that key was already declared and inert. The
-    // Announcements tab in AdminSidebarConfigPage is the product "What's New" feed — Digital BrandAI
+    // Announcements tab in AdminSidebarConfigPage is the product "What's New" feed — DigitalBrandAI
     // telling every tenant about a new release — while a notice is one company telling its
     // own staff about a holiday. Sharing the key would mean an org that mutes release notes
     // also mutes its own HR announcements, with nothing in either UI to explain why.
     noticePublished: "notices",
     shiftRosterPublished: "shiftRosterPublished",
+    // One shared toggle for every grievance lifecycle signal — see grievanceUpdates in
+    // NotificationConfig.model.js for the "why one, not four" reasoning.
+    grievanceRaised: "grievanceUpdates",
+    grievanceAssigned: "grievanceUpdates",
+    grievanceResolved: "grievanceUpdates",
+    grievanceReopened: "grievanceUpdates",
+    // §8's "escalated" — added once PATCH /:id/escalate existed to raise it. Same shared
+    // toggle, not a 5th one — grievanceUpdates' own reasoning ("one toggle for a whole
+    // module's launch") applies just as much to this later-added event.
+    grievanceEscalated: "grievanceUpdates",
+    // The "stays put" outcomes (§4.2: no further stage configured, or one that resolved to
+    // nobody) — GRIEVANCE_MANAGE holders need to know a case did NOT move, same toggle again.
+    grievanceEscalationBlocked: "grievanceUpdates",
 };
 
 /**
@@ -257,6 +279,9 @@ class NotificationService {
             regularizationApplied: "regularization",
             regularizationApproved: "regularization",
             regularizationRejected: "regularization",
+            wfhodApplied: "attendance",
+            wfhodApproved: "attendance",
+            wfhodRejected: "attendance",
             holidayTomorrow: "holiday",
             checkinReminder: "checkin_reminder",
             checkoutReminder: "checkout_reminder",
@@ -472,7 +497,7 @@ class NotificationService {
                 console.warn("[NotificationService] org logo fetch failed:", e.message);
             }
         }
-        // 3. Ultimate fallback — SAINT HRMS default app icon (env-configurable).
+        // 3. Ultimate fallback — DigitalBrandAI HRMS default app icon (env-configurable).
         // PNG preferred over JPEG for transparency support (no white box around logo
         // in notification preview).
         const defaultIcon = process.env.DEFAULT_PUSH_IMAGE_URL || "/uploads/saint-hrms-logo.png";

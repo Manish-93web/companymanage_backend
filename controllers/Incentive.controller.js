@@ -17,6 +17,17 @@ const isPeriodLocked = async (employeeID, month, year) => {
 }
 const lockedMessage = (m, y) => `Salary for ${m}/${y} is already locked — unlock it on the Salary Calculation page before changing incentives for this period.`
 
+// Parses a client-supplied "Already Paid" date. An invalid string (bad manual input, a stray
+// non-date query param) must fail loudly — assigning an Invalid Date to a Mongoose Date path
+// silently persists as null, which would look identical to "never set" and hide the corruption.
+// Returns { error } when unparseable so callers can 400 instead of saving garbage.
+const parsePaidDate = (value) => {
+    if (!value) return { date: new Date() }
+    const d = new Date(value)
+    if (isNaN(d.getTime())) return { error: "alreadyPaidAt must be a valid date" }
+    return { date: d }
+}
+
 // Shared: resolves IncentiveType by name for the given org scope (own + ancestor/descendant
 // orgs + system defaults) — reuses the SAME buildOrgScope the /incentive-type/active picker
 // uses, so a type visible in the dropdown/template can never be rejected here as "unknown"
@@ -60,7 +71,7 @@ const resolveType = async (typeName, organizationID) => {
 //   remarks, date    (optional)
 export const HandleCreateIncentive = async (req, res) => {
     try {
-        const { incentiveID, employeeID, incentiveTypeName, amount, rate, dayCount, month, year, remarks, spreadMonths, date, includeInSalaryCalc } = req.body
+        const { incentiveID, employeeID, incentiveTypeName, amount, rate, dayCount, month, year, remarks, spreadMonths, date, includeInSalaryCalc, alreadyPaidAt } = req.body
 
         // ─── Edit path: an existing row's _id was sent — update that ONE document in place,
         // not upsert-by-(employee,month,year,type). That composite key isn't unique for
@@ -86,11 +97,33 @@ export const HandleCreateIncentive = async (req, res) => {
             existing.amount = amt
             if (remarks !== undefined) existing.remarks = remarks || ""
             if (date !== undefined) existing.date = date || null
-            if (includeInSalaryCalc !== undefined) existing.includeInSalaryCalc = includeInSalaryCalc !== false
+            if (includeInSalaryCalc !== undefined) {
+                const wasIncluded = existing.includeInSalaryCalc !== false
+                existing.includeInSalaryCalc = includeInSalaryCalc !== false
+                if (existing.includeInSalaryCalc) {
+                    existing.alreadyPaidAt = null
+                } else if (alreadyPaidAt !== undefined) {
+                    // Explicit date given (inline Paid-At picker) — always honor it.
+                    const { date: paidDate, error: paidDateError } = parsePaidDate(alreadyPaidAt)
+                    if (paidDateError) return res.status(400).json({ success: false, message: paidDateError })
+                    existing.alreadyPaidAt = paidDate
+                } else if (wasIncluded) {
+                    // Genuine In-Payroll → Already-Paid transition, no explicit date — stamp now.
+                    existing.alreadyPaidAt = new Date()
+                }
+                // else: was already "Already Paid" and stays so with no explicit date (e.g. an
+                // amount/remarks-only resave from EditIncentiveEntryDialog, which always resends
+                // the current includeInSalaryCalc value) — leave the existing paid date untouched.
+            } else if (alreadyPaidAt !== undefined && existing.includeInSalaryCalc === false) {
+                // Correcting just the paid date, independent of the payroll toggle.
+                const { date: paidDate, error: paidDateError } = parsePaidDate(alreadyPaidAt)
+                if (paidDateError) return res.status(400).json({ success: false, message: paidDateError })
+                existing.alreadyPaidAt = paidDate
+            }
             await existing.save()
 
             logAction(req, "UPDATE", "Incentive", existing._id, "Incentive", null,
-                { amount: amt, remarks: existing.remarks, date: existing.date, includeInSalaryCalc: existing.includeInSalaryCalc },
+                { amount: amt, remarks: existing.remarks, date: existing.date, includeInSalaryCalc: existing.includeInSalaryCalc, alreadyPaidAt: existing.alreadyPaidAt },
                 `Incentive "${existing.incentiveTypeName || 'Other'}" entry updated to ₹${amt}`)
 
             return res.status(200).json({ success: true, message: "Incentive entry updated.", created: 0, updated: 1, recordCount: 1 })
@@ -180,6 +213,7 @@ export const HandleCreateIncentive = async (req, res) => {
                 direction: type.direction === 'debit' ? 'debit' : 'credit',
                 payslipDisplayMode: type.payslipDisplayMode === 'Itemized' ? 'Itemized' : 'Summed',
                 includeInSalaryCalc: includeInSalaryCalc !== false,
+                alreadyPaidAt: includeInSalaryCalc === false ? new Date() : null,
                 remarks: remarks || "",
                 createdByType: req.AdminId ? "Admin" : "HR",
                 createdById: req.AdminId || req.HRid
@@ -236,7 +270,10 @@ export const HandleCreateIncentive = async (req, res) => {
 // `isTaxable`, so no caller can drift from another (see [[project_four_module_parity_build]]-style
 // audit note: HandleBulkImportIncentives used to hand-roll this separately and silently dropped
 // `direction`, which flipped debit-type incentives into credits for anyone importing via CSV).
-// Args: { incentiveTypeName, month, year, rows: [{employeeID, amount|rate|dayCount, remarks?}], skipExisting, req }
+// Args: { incentiveTypeName, month, year, rows: [{employeeID, amount|rate|dayCount, remarks?,
+//        includeInSalaryCalc?, alreadyPaidAt?}], skipExisting, req } — alreadyPaidAt is optional
+// and only used when includeInSalaryCalc is false on that row; omit it to keep an already-paid
+// row's existing timestamp untouched on a resubmit, or to auto-stamp now on a fresh transition.
 // Returns: { error } on validation failure, else { type, results } where results matches the
 // existing per-row response shape ({created, updated, skipped, failed, perRow}).
 export const createIncentivesForType = async ({ incentiveTypeName, month, year, rows, skipExisting, req }) => {
@@ -334,6 +371,26 @@ export const createIncentivesForType = async ({ incentiveTypeName, month, year, 
             continue
         }
 
+        // Same three-way precedence as HandleCreateIncentive's edit branch: an explicit date on
+        // THIS row always wins (the inline Paid-At picker); otherwise keep an already-paid row's
+        // existing timestamp untouched (this same $set runs on every resubmit of the whole sheet,
+        // including rows the user didn't touch); otherwise a genuine In-Payroll → Already-Paid
+        // transition with no explicit date stamps now.
+        let paidDate = null
+        if (r.includeInSalaryCalc === false) {
+            if (r.alreadyPaidAt !== undefined) {
+                const { date: parsed, error: paidDateError } = parsePaidDate(r.alreadyPaidAt)
+                if (paidDateError) {
+                    results.failed++
+                    results.perRow.push({ employeeID: empID, status: 'failed', reason: paidDateError })
+                    continue
+                }
+                paidDate = parsed
+            } else {
+                paidDate = (had && had.includeInSalaryCalc === false) ? had.alreadyPaidAt : new Date()
+            }
+        }
+
         let amt, ratePerDay = null, resolvedDayCount = null
         if (isAutoAttendance) {
             ratePerDay = Number(r.rate)
@@ -359,6 +416,7 @@ export const createIncentivesForType = async ({ incentiveTypeName, month, year, 
             direction: type.direction === 'debit' ? 'debit' : 'credit',
             payslipDisplayMode: type.payslipDisplayMode === 'Itemized' ? 'Itemized' : 'Summed',
             includeInSalaryCalc: r.includeInSalaryCalc !== false,
+            alreadyPaidAt: paidDate,
             remarks: r.remarks || '',
             createdByType: req.AdminId ? "Admin" : "HR",
             createdById: req.AdminId || req.HRid
@@ -405,7 +463,8 @@ export const createIncentivesForType = async ({ incentiveTypeName, month, year, 
 // Body:
 //   incentiveTypeName (required) — must resolve in catalog (own org or system)
 //   month, year       (required)
-//   rows              (required) — [{ employeeID, amount, remarks? }, …] amounts must be > 0
+//   rows              (required) — [{ employeeID, amount, remarks?, includeInSalaryCalc?,
+//                                  alreadyPaidAt? }, …] amounts must be > 0
 //   skipExisting      (optional) — when true, employees who already have this type for this period are skipped
 //                                  instead of overwritten (default: overwrite)
 //
@@ -499,9 +558,11 @@ export const HandleListIncentives = async (req, res) => {
 //   month, year      (required) — every entries[].day must fall inside this month
 //   entries          (required) — [{ day: 1-31, amount }, …] — days with amount<=0 are skipped
 //   remarks          (optional) — applied to every created entry
+//   alreadyPaidAt    (optional) — only used when includeInSalaryCalc is false; defaults to now
+//   (same "explicit date given — always honor it" contract as HandleCreateIncentive's edit branch)
 export const HandleCreateDailyLog = async (req, res) => {
     try {
-        const { employeeID, incentiveTypeName, month, year, entries, remarks, includeInSalaryCalc } = req.body
+        const { employeeID, incentiveTypeName, month, year, entries, remarks, includeInSalaryCalc, alreadyPaidAt } = req.body
         if (!employeeID) return res.status(400).json({ success: false, message: "employeeID is required" })
         const m = parseInt(month), y = parseInt(year)
         if (!m || m < 1 || m > 12) return res.status(400).json({ success: false, message: "month must be 1–12" })
@@ -544,6 +605,13 @@ export const HandleCreateDailyLog = async (req, res) => {
             return res.status(400).json({ success: false, message: "No entries with a valid day and positive amount — nothing to create" })
         }
 
+        let paidDate = null
+        if (includeInSalaryCalc === false) {
+            const { date: parsed, error: paidDateError } = parsePaidDate(alreadyPaidAt)
+            if (paidDateError) return res.status(400).json({ success: false, message: paidDateError })
+            paidDate = parsed
+        }
+
         const records = cleanEntries.map(e => ({
             employee: employeeID,
             organizationID: employee.organizationID,
@@ -555,6 +623,7 @@ export const HandleCreateDailyLog = async (req, res) => {
             direction: type.direction === 'debit' ? 'debit' : 'credit',
             payslipDisplayMode: type.payslipDisplayMode === 'Itemized' ? 'Itemized' : 'Summed',
             includeInSalaryCalc: includeInSalaryCalc !== false,
+            alreadyPaidAt: paidDate,
             remarks: remarks || '',
             createdByType: req.AdminId ? "Admin" : "HR",
             createdById: req.AdminId || req.HRid

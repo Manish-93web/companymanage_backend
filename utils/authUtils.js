@@ -3,6 +3,7 @@ import { Permission } from "../models/Permission.model.js";
 import { PermissionAssignment } from "../models/PermissionAssignment.model.js";
 import { AuthAuditLog } from "../models/AuthAuditLog.model.js";
 import { AssignmentRule } from "../models/AssignmentRule.model.js";
+import { Employee } from "../models/Employee.model.js";
 import { getModel } from "./modelRegistry.js";
 import mongoose from 'mongoose';
 
@@ -24,46 +25,202 @@ export const resolveAllRolePermissions = async (roleId, visited = new Set()) => 
     return perms;
 };
 
+// PII_SECURITY_HARDENING_PLAN.md Workstream A, Session 2 re-audit — legacy-role fallback for
+// resolveMaskedFields below. `authorize()`'s own masked-fields step (this file's sibling logic
+// inside authorizePermission.js) never runs for a caller with no PermissionAssignment document,
+// which is most real traffic today (routes lean on authorizeOrRole's legacy-role bypass, or have
+// no permission middleware at all — see the plan doc's "Session 2 re-audit" section). Without
+// this fallback, every user still on the fixed-role system would never be masked no matter what
+// a Role document says. Keyed on req.Role exactly as Auth.middleware.js sets it.
+// Manager -> these 3 fields is a confirmed decision (asked explicitly before relying on it),
+// not just a placeholder — Managers should not see direct reports' PAN/Aadhaar/bank account by
+// default; an org can still override per-role via the existing Role management UI's
+// maskedFields input for anyone who DOES have a PermissionAssignment.
+const LEGACY_ROLE_DEFAULT_MASKED_FIELDS = {
+    Manager: ['panNumber', 'aadharNumber', 'bankAccountNumber'],
+};
+
+/**
+ * Resolves which Employee fields should be hidden from the current caller's response,
+ * independent of whichever auth middleware ran on this route. Does the same
+ * PermissionAssignment -> Role.maskedFields lookup authorize() does internally (also already
+ * used standalone in SystemSettings.controller.js's HandleGetMyPermissions), but callable
+ * directly by any controller — so it works uniformly whether the route uses authorize(),
+ * authorizeOrRole() (which can skip the lookup entirely via its legacy-role bypass), or no
+ * permission middleware at all (e.g. Manager/Team's self-scoped "my team" routes).
+ */
+export const resolveMaskedFields = async (req) => {
+    try {
+        const userId = req.userId || req.EMid || req.HRid || req.AdminId;
+        if (!userId) return [];
+
+        const assignment = await PermissionAssignment.findOne({ user: userId })
+            .populate('roles', 'maskedFields')
+            .lean();
+
+        if (assignment) {
+            return [...new Set(assignment.roles.flatMap(r => r.maskedFields || []))];
+        }
+
+        // No PermissionAssignment (legacy fixed-role user) — fall back to the hardcoded default
+        // for their role string, if one exists.
+        return LEGACY_ROLE_DEFAULT_MASKED_FIELDS[req.Role] || [];
+    } catch (error) {
+        console.error("[resolveMaskedFields] Error:", error.message);
+        return [];
+    }
+};
+
+// ABAC PII fields — same fields the rest of this workstream masks. Department/cost-center
+// scope force-masks these specifically (not a role's whole maskedFields list) for a target
+// outside the grant, on top of whatever the role's own list already says. `aadhaarNumber`
+// (double-a, step 7) is the DEPENDENT'S own field, distinct from the employee's own
+// `aadharNumber` (single-a) — maskResponseData matches by name at any nesting depth, so listing
+// it here reaches dependents[].aadhaarNumber wherever it's present in a response, same as the
+// top-level fields, with no extra plumbing.
+const ABAC_SCOPED_PII_FIELDS = ['panNumber', 'aadharNumber', 'bankAccountNumber', 'ifscCode', 'aadhaarNumber'];
+
+// Salary-figure field names this workstream's band-visibility check masks, across the response
+// shapes it's wired into so far (Salary.controller.js's structure view, SalarySlipData's
+// payslip). Extend this list as more sites adopt band-based masking.
+const ABAC_SCOPED_SALARY_FIELDS = [
+    'grossSalary', 'netSalary', 'netPay', 'finalPayableSalary',
+    'ctcMonthly', 'ctcAnnual', 'totalEarnings', 'totalDeductions',
+];
+
+/**
+ * ABAC (Docs/PII_SECURITY_HARDENING_PLAN.md) — resolves the caller's masking context ONCE per
+ * request: the same role-derived base `maskedFields` resolveMaskedFields() returns, PLUS an
+ * explicit department/cost-center grant (if configured) and the caller's OWN JobGrade level (if
+ * they have an Employee record with one). Pass the returned context into
+ * resolveMaskedFieldsForEmployee for EACH target employee in a response — that part is a pure,
+ * synchronous, per-row function with no further DB calls, so masking a list of employees costs
+ * exactly one extra query total (this function), not one per row.
+ *
+ * Department/cost-center is an EXPLICIT grant (PermissionAssignment.scopeDepartmentIDs /
+ * scopeCostCenters) — unset/empty means "no restriction," identical to every call site's
+ * behavior before this existed. Salary-band is deliberately a DIFFERENT, self-referential
+ * mechanism (the user's own choice when this was scoped): the caller's own JobGrade.level, no
+ * separate admin-configured grant. A caller with no JobGrade (HR/Admin have no jobGrade field at
+ * all; an Employee who simply has none set) gets no band restriction — fail-open, the same
+ * "no scoping signal = allow" convention isOrgInScope already documents for org scope.
+ */
+export const resolveMaskingContext = async (req) => {
+    try {
+        const userId = req.userId || req.EMid || req.HRid || req.AdminId;
+        if (!userId) {
+            return { baseMaskedFields: [], scopeDepartmentIDs: null, scopeCostCenters: null, ownJobGradeLevel: null };
+        }
+
+        const assignment = await PermissionAssignment.findOne({ user: userId })
+            .populate('roles', 'maskedFields')
+            .lean();
+
+        const baseMaskedFields = assignment
+            ? [...new Set(assignment.roles.flatMap(r => r.maskedFields || []))]
+            : (LEGACY_ROLE_DEFAULT_MASKED_FIELDS[req.Role] || []);
+
+        const scopeDepartmentIDs = assignment?.scopeDepartmentIDs?.length
+            ? new Set(assignment.scopeDepartmentIDs.map(String))
+            : null;
+        const scopeCostCenters = assignment?.scopeCostCenters?.length
+            ? new Set(assignment.scopeCostCenters)
+            : null;
+
+        let ownJobGradeLevel = null;
+        if (req.EMid) {
+            const self = await Employee.findById(req.EMid).select('jobGrade').populate('jobGrade', 'level').lean();
+            ownJobGradeLevel = self?.jobGrade?.level ?? null;
+        }
+
+        return { baseMaskedFields, scopeDepartmentIDs, scopeCostCenters, ownJobGradeLevel };
+    } catch (error) {
+        console.error("[resolveMaskingContext] Error:", error.message);
+        return { baseMaskedFields: [], scopeDepartmentIDs: null, scopeCostCenters: null, ownJobGradeLevel: null };
+    }
+};
+
+/**
+ * Pure, synchronous — derives the effective masked-fields list for ONE target employee from a
+ * context already resolved by resolveMaskingContext. `targetEmployee` needs `department`
+ * (populated or a bare ObjectId), `costCenter` (string), and — only if band-visibility matters —
+ * `jobGrade` populated with `level`. Missing/unpopulated fields fail CLOSED for the department/
+ * cost-center grant (no department on record + a grant configured = treated as outside the
+ * grant, matches the target-not-in-scope branch) but fail OPEN for job grade (can't compare
+ * without a level, so no band restriction is applied rather than guessing).
+ */
+export const resolveMaskedFieldsForEmployee = (context, targetEmployee) => {
+    const fields = new Set(context.baseMaskedFields);
+
+    if (context.scopeDepartmentIDs) {
+        const deptId = targetEmployee?.department?._id?.toString() || targetEmployee?.department?.toString() || null;
+        if (!deptId || !context.scopeDepartmentIDs.has(deptId)) {
+            ABAC_SCOPED_PII_FIELDS.forEach(f => fields.add(f));
+        }
+    }
+    if (context.scopeCostCenters) {
+        const cc = targetEmployee?.costCenter || null;
+        if (!cc || !context.scopeCostCenters.has(cc)) {
+            ABAC_SCOPED_PII_FIELDS.forEach(f => fields.add(f));
+        }
+    }
+    if (context.ownJobGradeLevel != null) {
+        const targetLevel = targetEmployee?.jobGrade?.level;
+        if (targetLevel != null && targetLevel > context.ownJobGradeLevel) {
+            ABAC_SCOPED_SALARY_FIELDS.forEach(f => fields.add(f));
+        }
+    }
+
+    return [...fields];
+};
+
 /**
  * Utility to masks sensitive data based on user permissions
  * Used at the end of controllers or via a global interceptor
  */
+// Only plain objects (Mongoose lean sub-documents included) should be spread-cloned and
+// recursed into below. A `Date`/`ObjectId`/`Buffer`/etc. is still `typeof === 'object'` but
+// spreading one loses its value entirely (`{...new Date()}` === `{}` — Date/ObjectId store
+// their value outside of enumerable own properties). Found by testing maskResponseData against
+// real data before wiring it into a live response for the first time (PII_SECURITY_HARDENING_PLAN.md
+// Session 2) — this function predates that session but had never actually been called anywhere,
+// so nobody had run it against a real document and noticed every date/id silently turning into
+// `{}`/`{buffer:...}`.
+const isPlainObject = (v) => v !== null && typeof v === 'object' && v.constructor === Object;
+
 export const maskResponseData = (data, maskedFields = []) => {
     if (!data || !maskedFields.length) return data;
+
+    // Role.model.js's `maskedFields` schema forces `lowercase: true` on every entry, so
+    // whatever a Role document stores is always lowercase (e.g. "pannumber") regardless of the
+    // case it was written with — but real document keys are camelCase ("panNumber"). An exact
+    // hasOwnProperty(field) check against the stored value would therefore never match anything
+    // and silently mask nothing. Found by testing end to end against the local dev DB before
+    // trusting this as "wired up" (PII_SECURITY_HARDENING_PLAN.md Session 2) — comparing
+    // case-insensitively fixes it without touching the schema's existing lowercase behavior.
+    const maskedFieldSet = new Set(maskedFields.map(f => String(f).toLowerCase()));
 
     const maskObject = (obj) => {
         if (Array.isArray(obj)) {
             return obj.map(item => maskObject(item));
-        } else if (obj !== null && typeof obj === 'object') {
+        }
+        // Hydrated Mongoose document — convert to a plain object first, then mask that.
+        if (obj !== null && typeof obj === 'object' && typeof obj.toObject === 'function') {
+            return maskObject(obj.toObject());
+        }
+        if (isPlainObject(obj)) {
             const maskedObj = { ...obj };
-            // Handle Mongoose documents
-            if (typeof obj.toObject === 'function') {
-                const leanObj = obj.toObject();
-                maskedFields.forEach(field => {
-                    if (leanObj.hasOwnProperty(field)) {
-                        delete leanObj[field];
-                    }
-                });
-                // Recursive check for nested objects
-                Object.keys(leanObj).forEach(key => {
-                    leanObj[key] = maskObject(leanObj[key]);
-                });
-                return leanObj;
-            }
-
-            maskedFields.forEach(field => {
-                if (maskedObj.hasOwnProperty(field)) {
-                    delete maskedObj[field];
-                }
+            Object.keys(maskedObj).forEach(key => {
+                if (maskedFieldSet.has(key.toLowerCase())) delete maskedObj[key];
             });
-            
-            // Recursive check
+            // Recurse into remaining plain-object/array values only — Dates, ObjectIds, etc.
+            // pass through the isPlainObject check below unchanged instead of being spread.
             Object.keys(maskedObj).forEach(key => {
                 maskedObj[key] = maskObject(maskedObj[key]);
             });
-            
             return maskedObj;
         }
+        // Date, ObjectId, string, number, boolean, null, Buffer, etc. — untouched.
         return obj;
     };
 

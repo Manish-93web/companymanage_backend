@@ -3,8 +3,14 @@ import {
     HandleIssueLetter,
     HandleBulkIssueLetters,
     HandleCtcPreview,
+    HandleApplyHike,
+    HandleResolveDesign,
+    HandleEmployeeSalaryStructure,
+    HandleBatchEmployeeSalaryStructure,
+    HandleReleaseLetters,
     HandleApproveLetter,
     HandleRejectLetter,
+    HandleDeleteIssuedLetter,
     HandleAllIssuedLetters,
     HandleGetIssuedLetter,
     HandleAttachLetterPdf,
@@ -66,6 +72,20 @@ router.post('/issue', ...issueAuth, requireOrgFeature('lettersModuleEnabled'), H
 router.post('/issue-bulk', ...issueAuth, requireOrgFeature('lettersModuleEnabled'), HandleBulkIssueLetters);
 // Prices typed component amounts for the annexure form. Read-only — nothing is issued.
 router.post('/ctc-preview', ...issueAuth, HandleCtcPreview);
+router.post('/apply-hike', ...issueAuth, HandleApplyHike);
+// The design issuance will actually pick for this employee/org — read-only. Prevents
+// Preview (which used to list-and-take-first) from showing a different letter than Issue.
+router.get('/resolve-design', ...issueAuth, HandleResolveDesign);
+// What the employee is paid today, so an increment letter's "previous structure" is read
+// rather than retyped. Read-only.
+router.get('/employee-salary-structure', ...issueAuth, HandleEmployeeSalaryStructure);
+// Same lookup for many employees at once — feeds the Bulk Issue hike grid so it doesn't
+// fire one request per selected employee. Read-only.
+router.get('/employee-salary-structure/batch', ...issueAuth, HandleBatchEmployeeSalaryStructure);
+// Hand held letters to their subjects — the last step of issue → print → sign → scan →
+// release. Same authority as issuing: it is the same decision, taken later.
+// Registered before the /:letterID param route so it is not swallowed by it.
+router.post('/release', ...issueAuth, HandleReleaseLetters);
 
 // ─── Materialization ──────────────────────────────────────────────────────────
 // Storing the PDF of an ALREADY-issued letter is not itself an issuing decision — the
@@ -83,6 +103,12 @@ router.post('/:letterID/materialize', ...readAuth, HandleMaterializeLetter);
 // ─── Approval ─────────────────────────────────────────────────────────────────
 router.patch('/:letterID/approve', ...approveAuth, HandleApproveLetter);
 router.patch('/:letterID/reject', ...approveAuth, HandleRejectLetter);
+
+// ─── Delete / Revoke ────────────────────────────────────────────────────────────
+// Same authority as issuing: it is the same decision (whether this letter should exist),
+// taken later. An unnumbered letter is hard-deleted; a numbered one is revoked instead —
+// see the handler for why.
+router.delete('/:letterID', ...issueAuth, HandleDeleteIssuedLetter);
 
 // Param route LAST so it cannot swallow /all or /issue.
 router.get('/:letterID', ...readAuth, HandleGetIssuedLetter);

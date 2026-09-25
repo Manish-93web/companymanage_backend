@@ -33,6 +33,30 @@ const parseDeviceContent = (content) => {
     return info
 }
 
+// Only one device can be active per employee (Employee.device is a single object, not an
+// array). Approving one device request for an employee makes every other still-Pending
+// device request for that same employee stale — auto-reject them so the Device Requests
+// list never shows more than one Pending row per employee at a time.
+const autoRejectOtherPendingDeviceRequests = async (employeeId, excludeRequestId, approverInfo) => {
+    await GenerateRequest.updateMany(
+        {
+            employee: employeeId,
+            _id: { $ne: excludeRequestId },
+            requesttitle: { $in: DEVICE_REQUEST_TITLES },
+            status: "Pending"
+        },
+        {
+            $set: {
+                status: "Rejected",
+                remark: "Auto-rejected — superseded by approval of another device request for this employee.",
+                approvedby: approverInfo.approvedby,
+                approvedByType: approverInfo.approvedByType,
+                approvalDate: new Date()
+            }
+        }
+    )
+}
+
 export const HandleCreateGenerateRequest = async (req, res) => {
     try {
         const { requesttitle, requestconent, employeeID } = req.body
@@ -302,6 +326,10 @@ export const HandleUpdateRequestByHR = async (req, res) => {
                 deviceInfo.approvedByType = updateData.approvedByType;
                 if (deviceInfo.fcmToken) deviceInfo.fcmLastSeenAt = new Date();
                 await Employee.findByIdAndUpdate(request.employee, { device: deviceInfo });
+                await autoRejectOtherPendingDeviceRequests(request.employee, request._id, {
+                    approvedby: updateData.approvedby,
+                    approvedByType: updateData.approvedByType
+                });
             }
         }
 
@@ -340,6 +368,33 @@ export const HandleBulkUpdateDeviceRequests = async (req, res) => {
             managerPrimarySubIds = primarySubs.map(s => s._id);
         } else if (req.Role !== "Admin") {
             allowedOrgIDs = [...(await resolveScopedOrgIds(req))];  // own tree ∪ grant — docs/ORG_SCOPE.md
+        }
+
+        // Only one device can be active per employee. If this batch approves more than one
+        // device request for the same employee, whichever is processed last would silently
+        // overwrite the others on Employee.device while every row still shows "Approved" —
+        // block the whole batch instead so HR resolves them one at a time. Scoped the same
+        // way as the write loop below so this never reads/reacts to rows outside the caller's
+        // authority.
+        if (status === "Approved") {
+            const preScopeQuery = { _id: { $in: requestIDs } }
+            if (req.Role === "Manager") preScopeQuery.employee = { $in: managerPrimarySubIds }
+            else if (req.Role !== "Admin") preScopeQuery.organizationID = { $in: allowedOrgIDs }
+
+            const targets = await GenerateRequest.find(preScopeQuery).select("employee requesttitle").lean()
+            const deviceRequestCounts = new Map()
+            for (const t of targets) {
+                if (!isDeviceRequest(t.requesttitle)) continue
+                const key = String(t.employee)
+                deviceRequestCounts.set(key, (deviceRequestCounts.get(key) || 0) + 1)
+            }
+            const hasDuplicateEmployee = [...deviceRequestCounts.values()].some(count => count > 1)
+            if (hasDuplicateEmployee) {
+                return res.status(400).json({
+                    success: false,
+                    message: "This selection includes more than one device request for the same employee — only one device can be active per employee. Approve them one at a time."
+                })
+            }
         }
 
         const results = []
@@ -383,6 +438,10 @@ export const HandleBulkUpdateDeviceRequests = async (req, res) => {
                             deviceInfo.approvedByType = updateData.approvedByType;
                             if (deviceInfo.fcmToken) deviceInfo.fcmLastSeenAt = new Date();
                             await Employee.findByIdAndUpdate(request.employee, { device: deviceInfo })
+                            await autoRejectOtherPendingDeviceRequests(request.employee, request._id, {
+                                approvedby: updateData.approvedby,
+                                approvedByType: updateData.approvedByType
+                            });
                         }
                     }
                     results.push(request._id)
@@ -603,7 +662,7 @@ export const HandleRequestDeviceChange = async (req, res) => {
         }
 
         const existingRequest = await GenerateRequest.findOne({
-            requesttitle: "Device Change Request",
+            requesttitle: { $in: DEVICE_REQUEST_TITLES },
             employee: employee._id,
             status: "Pending"
         })

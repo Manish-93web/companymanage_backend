@@ -76,11 +76,26 @@ export const HandleGetPayslipConfig = async (req, res) => {
             ? org.brandLogo
             : await resolveInheritedOrgString(org.parentOrganization, 'brandLogo', '');
 
-        // Published templates usable as defaults (this org + system defaults).
+        // Published templates usable as defaults (this org + system defaults). A
+        // system-default row is further gated by `assignedOrganizationIDs` — same rule as
+        // templateReadDenial/buildLetterScopeFilter (utils/letterScope.js) and
+        // HandleGetSalarySlipTemplates: empty/absent = unrestricted, non-empty = published to
+        // specific companies only. Without this, an org could still pick a template as its
+        // default here even after Admin restricted it to other tenants.
         const templates = await Template.find({
             category: { $in: ['Salary Slip', 'Tax Slip'] },
             status: 'published',
-            $or: [{ organizationID: orgId }, { isSystemDefault: true }],
+            $or: [
+                { organizationID: orgId },
+                {
+                    isSystemDefault: true,
+                    $or: [
+                        { assignedOrganizationIDs: { $exists: false } },
+                        { assignedOrganizationIDs: { $size: 0 } },
+                        { assignedOrganizationIDs: { $in: [orgId] } },
+                    ],
+                },
+            ],
         }).select('name category isSystemDefault').lean();
 
         return res.status(200).json({

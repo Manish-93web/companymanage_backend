@@ -57,16 +57,24 @@ export const esc = (v) => safe(v)
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+/**
+ * NO TRAILING ".00". Salaries are whole rupees, and a forced two decimals put "₹9,90,000.00"
+ * on every line of a salary annexure — noise that makes a column of figures harder to read
+ * and looks like machine output rather than a letter. Paise are still printed when a figure
+ * genuinely has them (a prorated month, a derived split), so nothing is rounded away here:
+ * `minimumFractionDigits: 0` drops the padding, `maximumFractionDigits: 2` keeps the truth.
+ */
 const fmtCurrency = (amount, currency = 'INR') => {
+    const n = Number(amount || 0);
     try {
         return new Intl.NumberFormat('en-IN', {
             style: 'currency',
             currency,
-            minimumFractionDigits: 2,
+            minimumFractionDigits: 0,
             maximumFractionDigits: 2,
-        }).format(Number(amount || 0));
+        }).format(n);
     } catch {
-        return `₹${Number(amount || 0).toFixed(2)}`;
+        return `₹${Number.isInteger(n) ? n : n.toFixed(2)}`;
     }
 };
 
@@ -186,13 +194,13 @@ const resolveOrgContext = async (orgID) => {
             : await resolveInheritedOrgString(org.parentOrganization, 'brandLogo', '');
     } // 'none' → stays ''
 
-    // A stored ref ("/uploads/…") is NOT loadable by an <img>. The JSON APIs get away with
-    // holding refs because mediaResponse.middleware rewrites every ref FIELD in a response
-    // into a signed /api/v1/media URL — but a rendered template leaves here as ONE html
-    // string, so the ref is invisible to that middleware and the letterhead came out blank
-    // on every template-rendered payslip while the built-in React view showed the logo.
+    // A stored ref ("azure:…", "/uploads/…") is NOT loadable by an <img>. The JSON APIs get
+    // away with holding refs because mediaResponse.middleware rewrites every ref FIELD in a
+    // response into a signed /api/v1/media URL — but a rendered template leaves here as ONE
+    // html string, so the ref is invisible to that middleware and the letterhead came out
+    // blank on every template-rendered payslip while the built-in React view showed the logo.
     // Inline it, exactly as the letter path does (readAsDataUri also survives html2canvas,
-    // which needs the bytes inline). Data-URIs/public URLs pass through.
+    // which cannot authenticate to a private blob). Data-URIs/public URLs pass through.
     company_logo = await readAsDataUri(company_logo);
 
     const sig = cfg.signatory || {};
@@ -437,6 +445,132 @@ const buildFooterHtml = (footer = {}) => {
 };
 
 /**
+ * The two prompt-field keys an increment letter uses to carry a salary STRUCTURE.
+ *
+ * Well-known keys, in the same way `offered_ctc` already is: a letter type declares them,
+ * the resolver knows what they mean, and the annexure block prints them. Naming them here
+ * rather than sniffing the field list keeps "which field is the revised structure?" a
+ * stated fact instead of a guess about ordering.
+ */
+const INCREMENT_PREVIOUS_KEY = 'previous_structure';
+const INCREMENT_REVISED_KEY = 'revised_structure';
+
+/**
+ * Old-structure-vs-revised-structure annexure for an increment letter.
+ *
+ * WHERE THE NUMBERS COME FROM, in order. Both routes are supported deliberately: a company
+ * that runs its increments through the Salary Revision module should never retype them,
+ * and a company that has not (yet) recorded them there must still be able to issue the
+ * letter. Typed answers win, because they are what the person issuing the letter decided.
+ *
+ *   revised  ← typed `revised_structure`  → else the employee's SalaryRevision.newSalarySets
+ *   previous ← typed `previous_structure` → else SalaryRevision.oldSalarySets
+ *                                         → else the employee's current salary master
+ *
+ * A ROW THAT IS ZERO ON BOTH SIDES IS DROPPED. These structures carry components that only
+ * apply to part of the workforce — Children Education / Hostel Allowance are paid above a
+ * salary threshold — and printing "0" against them on everyone else's letter states a
+ * benefit that is not part of their package. A component that is zero on ONE side is kept:
+ * that is an allowance the increment added or removed, which is exactly what the letter is
+ * about.
+ *
+ * Never throws: an annexure that cannot be built collapses (`increment_available` false)
+ * and the letter still issues.
+ */
+const resolveIncrementContext = async ({ orgID, employeeID, letterType, promptValues, currency }) => {
+    const empty = {
+        increment_available: false,
+        increment_rows: [],
+        increment_old_total_monthly: '', increment_old_total_annual: '',
+        increment_new_total_monthly: '', increment_new_total_annual: '',
+    };
+
+    // Only letters that declare the revised-structure field are increment letters. Without
+    // this gate every letter would pay for the queries below.
+    const declares = (letterType?.promptFields || []).some(f => f.key === INCREMENT_REVISED_KEY);
+    if (!declares || !orgID) return empty;
+
+    try {
+        // [{ salarySetId, monthly }] as typed on the issue form, or [{ set, amount }] as
+        // stored on a SalaryRevision / Salary master. One shape out: Map<setId, monthly>.
+        const toMap = (list) => {
+            const map = new Map();
+            for (const row of (Array.isArray(list) ? list : [])) {
+                const id = row?.salarySetId || row?.set;
+                const amount = Number(row?.monthly ?? row?.amount);
+                if (id && Number.isFinite(amount)) map.set(String(id), amount);
+            }
+            return map;
+        };
+
+        let previous = toMap(promptValues?.[INCREMENT_PREVIOUS_KEY]);
+        let revised = toMap(promptValues?.[INCREMENT_REVISED_KEY]);
+
+        if ((!previous.size || !revised.size) && employeeID) {
+            const { SalaryRevision } = await import('../models/SalaryRevision.model.js');
+            const revision = await SalaryRevision.findOne({ employee: employeeID })
+                .sort({ effectiveFrom: -1 }).lean();
+            if (revision) {
+                if (!previous.size) previous = toMap(revision.oldSalarySets);
+                if (!revised.size) revised = toMap(revision.newSalarySets);
+            }
+        }
+
+        // Last resort for the OLD side only: what the employee is on today. There is no
+        // equivalent fallback for the revised side — inventing the new structure is exactly
+        // the thing this letter must never do.
+        if (!previous.size && employeeID) {
+            const current = await Salary.findOne({ employee: employeeID }).sort({ year: -1, month: -1 }).lean();
+            if (current) previous = toMap(current.salarySets);
+        }
+
+        if (!revised.size) return empty;
+
+        // PRICED THROUGH THE SAME SERVICE THE REVISED ANNEXURE USES, on both sides. Summing
+        // the components by hand here would compare an old GROSS against a new CTC — two
+        // different bases — and print an increment percentage that is simply wrong. The
+        // employer's PF/ESI and gratuity come from the company's own StatutoryConfig, so
+        // both sides are costed exactly as payroll costs them.
+        const toComponents = (map) => [...map].map(([salarySetId, monthly]) => ({ salarySetId, monthly }));
+        const [oldBk, newBk] = await Promise.all([
+            previous.size
+                ? breakupFromComponents({ organizationID: orgID, components: toComponents(previous) }).catch(() => ({ ok: false }))
+                : Promise.resolve({ ok: false }),
+            breakupFromComponents({ organizationID: orgID, components: toComponents(revised) }).catch(() => ({ ok: false })),
+        ]);
+        if (!newBk.ok) return empty;
+
+        const money = (n) => fmtCurrency(n, currency);
+        const hasOld = !!oldBk.ok && oldBk.ctcAnnual > 0;
+
+        // Whole percent: a letter states "12%", not "12.37%". Rounded to one decimal only
+        // when the rounding would otherwise read as a different number.
+        let percent = '';
+        if (hasOld && newBk.ctcAnnual > oldBk.ctcAnnual) {
+            const raw = ((newBk.ctcAnnual - oldBk.ctcAnnual) / oldBk.ctcAnnual) * 100;
+            percent = `${Math.round(raw * 10) / 10}%`;
+        }
+
+        return {
+            increment_available: true,
+            increment_has_previous: hasOld,
+            increment_old_ctc_annual:    hasOld ? money(oldBk.ctcAnnual) : '',
+            increment_old_ctc_monthly:   hasOld ? money(oldBk.ctcMonthly) : '',
+            increment_old_gross_monthly: hasOld ? money(oldBk.grossMonthly) : '',
+            increment_old_gross_annual:  hasOld ? money(oldBk.grossAnnual) : '',
+            increment_new_ctc_annual:    money(newBk.ctcAnnual),
+            increment_new_ctc_monthly:   money(newBk.ctcMonthly),
+            increment_new_gross_monthly: money(newBk.grossMonthly),
+            increment_new_gross_annual:  money(newBk.grossAnnual),
+            increment_percent: percent,
+        };
+    } catch {
+        // A structure problem must not stop a letter being issued.
+        return empty;
+    }
+};
+
+/**
  * Resolves everything a LETTER needs that a payslip does not: the letterhead (brand
  * profile), the signatory slots, the reference number, and the prompt-field answers.
  *
@@ -449,6 +583,9 @@ const buildFooterHtml = (footer = {}) => {
  */
 const resolveLetterContext = async ({
     orgID,
+    // Who the letter is for. Needed by the increment annexure, which falls back to the
+    // employee's OWN recorded revision / salary master when the structure was not typed.
+    employeeID = null,
     letterTypeID = null,
     brandProfileID = null,
     promptValues = {},
@@ -529,10 +666,10 @@ const resolveLetterContext = async ({
                 ? org.brandLogo
                 : await resolveInheritedOrgString(org.parentOrganization, 'brandLogo', '');
         }
-        // The org's logo fields hold a STORED REFERENCE ("/uploads/…"), which no <img>
-        // can load — and the letter is rasterized in the browser by html2canvas, which
-        // needs the bytes inline. Left as a ref, the letterhead is simply blank on every
-        // issued letter, silently. Inline it.
+        // The org's logo fields hold a STORED REFERENCE ("azure:<key>" / "/uploads/…"),
+        // which no <img> can load — and the letter is rasterized in the browser by
+        // html2canvas, which cannot authenticate to a private blob. Left as a ref, the
+        // letterhead is simply blank on every issued letter, silently. Inline it.
         // (Already-inline data-URIs and public URLs pass straight through.)
         letterhead_logo = await readAsDataUri(letterhead_logo);
     }
@@ -663,13 +800,26 @@ const resolveLetterContext = async ({
         ctc_gross_monthly: '', ctc_gross_annual: '',
         ctc_total_monthly: '', ctc_total_annual: '',
         ctc_net_monthly: '',
+        // CTC + a CONTRACTUAL/ANNUAL bonus (the letter type's `bonus_amount` prompt field,
+        // resolved into `promptCtx` below like any other currency field) — never folded
+        // into `ctc_total_annual` itself, so the CTC row keeps meaning "the recurring
+        // package" even on a letter that also states a bonus. See salaryAnnexure's
+        // `showBonus` (LetterComposer.service.js) for where this prints.
+        ctc_total_with_bonus_annual: '',
     };
     // Whichever `salaryComponents`-typed field this letter type declares. Entered amounts
     // WIN over derivation: they are what the company decided to pay, whereas a derived
     // split is an inference from a total. Derivation is the fallback for letters that only
     // captured a CTC.
-    const componentsKey = (letterType?.promptFields || [])
-        .find(f => f.type === 'salaryComponents')?.key;
+    //
+    // An INCREMENT letter declares TWO structure fields — the previous one and the revised
+    // one — so "the first salaryComponents field" is no longer a safe way to pick. The
+    // annexure must always price the REVISED structure; pricing the previous one would
+    // print the employee's OLD package as their new one, which is the worst possible
+    // failure for this letter and would look perfectly plausible on the page.
+    const componentsKey = promptFieldList
+        .find(f => f.type === 'salaryComponents' && f.key === INCREMENT_REVISED_KEY)?.key
+        ?? promptFieldList.find(f => f.type === 'salaryComponents')?.key;
     const enteredComponents = componentsKey ? effectivePromptValues?.[componentsKey] : null;
 
     const ctcAnswer = Number(effectivePromptValues?.offered_ctc);
@@ -683,12 +833,14 @@ const resolveLetterContext = async ({
                     ctc_breakup_note: '',
                     ctc_rows:           bk.rows.filter(r => r.monthly > 0).map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
                     ctc_employer_rows:  bk.employerContributions.map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
-                    ctc_deduction_rows: bk.deductions.map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
+                    ctc_deduction_rows: bk.deductions.map(r => ({ label: safe(r.label), kind: safe(r.kind), is_tds: r.kind === 'tds', monthly: money(r.monthly), annual: money(r.annual) })),
                     ctc_gross_monthly:  money(bk.grossMonthly),
                     ctc_gross_annual:   money(bk.grossAnnual),
                     ctc_total_monthly:  money(bk.ctcMonthly),
                     ctc_total_annual:   money(bk.ctcAnnual),
                     ctc_net_monthly:    money(bk.netMonthly),
+                    ctc_net_annual:     money(bk.netMonthly * 12),
+                    ctc_total_with_bonus_annual: money(bk.ctcAnnual + (promptCtx.bonus_amount_raw || 0)),
                 };
                 // The letter states the CTC that the entered components actually add up to,
                 // so a stale `offered_ctc` typed earlier can never contradict the table
@@ -712,12 +864,14 @@ const resolveLetterContext = async ({
                     ctc_breakup_note: '',
                     ctc_rows:           bk.rows.filter(r => r.monthly > 0).map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
                     ctc_employer_rows:  bk.employerContributions.map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
-                    ctc_deduction_rows: bk.deductions.map(r => ({ label: safe(r.label), monthly: money(r.monthly), annual: money(r.annual) })),
+                    ctc_deduction_rows: bk.deductions.map(r => ({ label: safe(r.label), kind: safe(r.kind), is_tds: r.kind === 'tds', monthly: money(r.monthly), annual: money(r.annual) })),
                     ctc_gross_monthly:  money(bk.grossMonthly),
                     ctc_gross_annual:   money(bk.grossAnnual),
                     ctc_total_monthly:  money(bk.ctcMonthly),
                     ctc_total_annual:   money(bk.ctcAnnual),
                     ctc_net_monthly:    money(bk.netMonthly),
+                    ctc_net_annual:     money(bk.netMonthly * 12),
+                    ctc_total_with_bonus_annual: money(bk.ctcAnnual + (promptCtx.bonus_amount_raw || 0)),
                 };
             } else {
                 ctcCtx.ctc_breakup_note = safe(bk.reason);
@@ -728,6 +882,11 @@ const resolveLetterContext = async ({
         }
     }
 
+    // ── Increment annexure (old structure vs revised structure) ──
+    const incrementCtx = await resolveIncrementContext({
+        orgID, employeeID, letterType, promptValues: effectivePromptValues, currency,
+    });
+
     // ── Page setup ──
     // The composer (services/LetterComposer.service.js) emits a page wrapper that reads
     // these, so page size / margins / typography stay a BRAND PROFILE setting rather than
@@ -737,6 +896,9 @@ const resolveLetterContext = async ({
     // Printable widths in mm. Letter and Legal share a width; only the height differs,
     // and the flow layout never pins a height.
     const PAGE_WIDTH_MM = { A4: 210, Letter: 216, Legal: 216 };
+    // Heights matter only for full-page stationery, which needs the sheet drawn at its real
+    // proportions even when the letter is three lines long.
+    const PAGE_HEIGHT_MM = { A4: 297, Letter: 279, Legal: 356 };
     const pageSize = PAGE_WIDTH_MM[page.size] ? page.size : 'A4';
     const m = page.marginsMm || {};
     const mv = (v, fallback) => (Number.isFinite(v) ? v : fallback);
@@ -745,6 +907,7 @@ const resolveLetterContext = async ({
         // Page setup
         page_size:        pageSize,
         page_width:       `${PAGE_WIDTH_MM[pageSize]}mm`,
+        page_height:      `${PAGE_HEIGHT_MM[pageSize]}mm`,
         page_padding:     `${mv(m.top, 20)}mm ${mv(m.right, 18)}mm ${mv(m.bottom, 20)}mm ${mv(m.left, 18)}mm`,
         page_font_family: safe(page.fontFamily, 'Arial, Helvetica, sans-serif'),
         page_font_size:   `${mv(page.fontSizePt, 11)}pt`,
@@ -765,6 +928,7 @@ const resolveLetterContext = async ({
         watermark_text:         safe(profile?.watermark?.text),
         watermark_image:        safe(profile?.watermark?.imageDataUri),
         watermark_opacity:      profile?.watermark?.opacity ?? 0.08,
+        watermark_full_page:    !!profile?.watermark?.fullPage,
 
         // Signatories, addressed by slot
         signatory_primary:   slotObj(bySlot.primary),
@@ -781,6 +945,9 @@ const resolveLetterContext = async ({
 
         // Derived CTC annexure
         ...ctcCtx,
+
+        // Increment annexure — old vs revised, component by component
+        ...incrementCtx,
 
         // Prompt-field answers (may be overwritten by explicit caller overrides)
         ...promptCtx,
@@ -1233,7 +1400,7 @@ export const resolveVariables = async ({
             : Promise.resolve({}),
         includeLetter
             ? resolveLetterContext({
-                orgID: effectiveOrgID,
+                orgID: effectiveOrgID, employeeID,
                 letterTypeID, brandProfileID, promptValues, referenceNumber, currency,
             })
             : Promise.resolve({}),
@@ -1303,7 +1470,7 @@ export const buildMockContext = () => ({
     bank_account_number: '12345678901',
     bank_name:           'HDFC Bank',
     experience_years:    '2 years 3 months',
-    company_name:        'Digital BrandAI Pvt Ltd',
+    company_name:        'DigitalBrandAI Technologies Pvt Ltd',
     company_address:     '123 Tech Park, Bangalore, KA 560001',
     company_email:       'hr@digitalbrandai.com',
     gst_number:          '29ABCDE1234F1Z5',
@@ -1415,6 +1582,7 @@ export const buildMockContext = () => ({
     // lays out at different margins/typography than the issued letter.
     page_size:        'A4',
     page_width:       '210mm',
+    page_height:      '297mm',
     page_padding:     '20mm 18mm 20mm 18mm',
     page_font_family: 'Arial, Helvetica, sans-serif',
     page_font_size:   '11pt',
@@ -1433,6 +1601,7 @@ export const buildMockContext = () => ({
     watermark_text:         '',
     watermark_image:        '',
     watermark_opacity:      0.08,
+    watermark_full_page:    false,
     signatory_primary:   { name: 'Priya Sharma', designation: 'HR Manager',        signature: '', has_signature: false },
     signatory_secondary: { name: 'Arun Menon',   designation: 'Director — People', signature: '', has_signature: false },
     signatory_witness:   { name: '',             designation: '',                  signature: '', has_signature: false },
@@ -1461,19 +1630,45 @@ export const buildMockContext = () => ({
         { label: 'PF Admin Charges', monthly: '₹75.00',    annual: '₹900.00' },
     ],
     ctc_deduction_rows: [
-        { label: 'Provident Fund',   monthly: '₹1,800.00', annual: '₹21,600.00' },
-        { label: 'Professional Tax', monthly: '₹200.00',   annual: '₹2,400.00' },
+        { label: 'Provident Fund',   kind: 'pf',  is_tds: false, monthly: '₹1,800', annual: '₹21,600' },
+        { label: 'Professional Tax', kind: 'pt',  is_tds: false, monthly: '₹200',   annual: '₹2,400' },
+        { label: 'TDS',              kind: 'tds', is_tds: true,  monthly: '₹4,150', annual: '₹49,800' },
     ],
     ctc_gross_monthly: '₹71,600.00',
     ctc_gross_annual:  '₹8,59,200.00',
     ctc_total_monthly: '₹73,475.00',
     ctc_total_annual:  '₹8,81,700.00',
     ctc_net_monthly:   '₹69,600.00',
+    ctc_net_annual:    '₹8,35,200.00',
+    ctc_total_with_bonus_annual: '₹9,31,700.00',
+
+    // Increment annexure — must mirror resolveIncrementContext, for the same reason as the
+    // block above: a preview that shows an empty comparison would send someone looking for
+    // a bug in a design that is fine.
+    increment_available:         true,
+    increment_has_previous:      true,
+    increment_old_ctc_annual:    '₹7,80,000.00',
+    increment_old_ctc_monthly:   '₹65,000.00',
+    increment_old_gross_monthly: '₹63,400.00',
+    increment_old_gross_annual:  '₹7,60,800.00',
+    increment_new_ctc_annual:    '₹8,81,700.00',
+    increment_new_ctc_monthly:   '₹73,475.00',
+    increment_new_gross_monthly: '₹71,600.00',
+    increment_new_gross_annual:  '₹8,59,200.00',
+    increment_percent:           '13%',
 
     // Common prompt-field answers, formatted exactly as resolveLetterContext emits them
     offered_ctc:        '₹12,00,000.00',
     offered_ctc_raw:    1200000,
     offered_ctc_words:  'Twelve Lakh Rupees Only',
+    // A CONTRACTUAL/ANNUAL bonus (currency-typed `bonus_amount` prompt field) — mocked so a
+    // design with salaryAnnexure's `showBonus` on previews its bonus row instead of looking
+    // broken (the row is gated on `bonus_amount_raw`, same §11a.2 drift as every other mock
+    // above). ₹50,000 on top of the ₹8,81,700 CTC mock above = the ₹9,31,700 total mocked there.
+    bonus_amount:       '₹50,000.00',
+    bonus_amount_raw:   50000,
+    bonus_amount_words: 'Fifty Thousand Rupees Only',
+    bonus_payable_on:   'March 2027',
     proposed_joining:   '01 August 2026',
     probation_months:   '6',
     notice_period:      '30 days',
@@ -1555,12 +1750,12 @@ export const buildMockContext = () => ({
  */
 export const LETTER_BRANDING_KEYS = [
     // Page setup (brand profile)
-    'page_size', 'page_width', 'page_padding', 'page_font_family', 'page_font_size', 'page_line_height',
+    'page_size', 'page_width', 'page_height', 'page_padding', 'page_font_family', 'page_font_size', 'page_line_height',
     // Letterhead, footer, watermark
     'letterhead_logo', 'letterhead_logo_height', 'letterhead_alignment', 'letterhead_html',
     'letterhead_show_rule', 'letterhead_mode', 'company_address_block',
     'footer_html', 'footer_note',
-    'watermark_enabled', 'watermark_text', 'watermark_image', 'watermark_opacity',
+    'watermark_enabled', 'watermark_text', 'watermark_image', 'watermark_opacity', 'watermark_full_page',
     // Who signs
     'signatory_primary', 'signatory_secondary', 'signatory_witness', 'signatory_employee',
     'has_signatories',
@@ -1574,7 +1769,7 @@ export const LETTER_BRANDING_KEYS = [
  * THE BUG THIS FIXES. Every preview in the module (the block builder's live preview and the
  * gallery's per-letter render) rendered `buildMockContext()` and nothing else, so a company
  * that had designed its own letterhead previewed somebody else's: the mock's hardcoded
- * "Digital BrandAI Pvt Ltd", "1st Floor, Prestige Tech Park, Bengaluru 560103", and a
+ * "DigitalBrandAI Technologies Pvt Ltd", "1st Floor, Prestige Tech Park, Bengaluru 560103", and a
  * pair of invented signatories. The one question a preview exists to answer — "is this what
  * we will send?" — was answered with a letter no tenant would ever issue, and a real
  * letterhead misconfiguration was invisible until an actual letter had been numbered and

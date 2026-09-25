@@ -6,7 +6,7 @@ import { WorkingHours } from '../models/WorkingHours.model.js';
 import { ShiftSchedule } from '../models/ShiftSchedule.model.js';
 import { Shift } from '../models/Shift.model.js';
 import { EmployeeShift } from '../models/EmployeeShift.model.js';
-import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolver } from '../utils/leaveStatus.js';
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees } from '../utils/leaveStatus.js';
 import { resolveGraceBandConfig, resolveDayBandStatus } from '../utils/graceBands.js';
 import { getWeeklyOffTypeForEmployee } from '../utils/weeklyOffs.js';
 import { normalizeDate } from '../utils/monthlyAttendanceReportEngine.js';
@@ -360,15 +360,15 @@ export const GetAttendanceHeatmap = async (req, res) => {
             attByEmp[eid][ds] = att;
         }
 
-        const empOrgIdMap = new Map(employees.map(e => [e._id.toString(), getOrgIdStr(e.organizationID)]));
-        // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group config cascades to children).
-        const onLeaveStatusesFor = await buildOnLeaveStatusResolver(uniqueOrgIds);
+        // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group config cascades to
+        // children; a deputed employee resolves through `leavePolicyOrgID`, not their home org).
+        const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees, monthStart);
 
         const leaveByEmp = {};
         for (const leave of leaveRecords) {
             const eid = leave.employee.toString();
-            // Honour this employee's org leaveApprovalMode (FinalApproval drops "Manager Approved").
-            if (!onLeaveStatusesFor(empOrgIdMap.get(eid)).includes(leave.status)) continue;
+            // Honour this employee's leaveApprovalMode (FinalApproval drops "Manager Approved").
+            if (!onLeaveStatusesFor(eid).includes(leave.status)) continue;
             if (!leaveByEmp[eid]) leaveByEmp[eid] = {};
             const startStr = toISTDateStr(leave.startdate);
             const endStr = toISTDateStr(leave.enddate);

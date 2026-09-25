@@ -46,6 +46,51 @@ const SalarySetSchema = new Schema({
         enum: SALARY_SET_BASE_TYPES,
         default: 'Components'
     },
+    // The component that ABSORBS the remainder when a structure is solved backwards from a
+    // target CTC (services/CtcBreakup.service.js). "Special Allowance = whatever is left of
+    // the CTC after Basic, HRA and the employer's PF/ESI" is the ordinary Indian structure,
+    // and it is the one thing the solve cannot infer: it picks the flat earning that the most
+    // other components are computed FROM, which is right when Basic is flat and wrong the
+    // moment the structure is built out of '% of Total Salary' components — nothing then
+    // references any flat earning, every candidate ties at zero, and the residual lands in
+    // whichever allowance sorts first alphabetically.
+    //
+    // Only meaningful on a Flat Earning (nothing else can absorb a remainder) and only for
+    // the CTC solve — monthly payroll never reads it, because by then the amount is stored.
+    // At most one per org should carry it; the solve takes the first and falls back to the
+    // old reference-count heuristic when none does, so existing orgs are unaffected.
+    isBalancingComponent: {
+        type: Boolean,
+        default: false
+    },
+    // Held at its current amount when a salary is revised. Children Education / Hostel
+    // Allowance and similar are benefit CEILINGS fixed by policy (and often by the tax
+    // exemption they sit under) — not merit pay — so a 20% raise must not carry them from
+    // ₹6,000 to ₹7,215. The raise still TARGETS the whole package: an excluded component
+    // counts toward both the old and the new total, so the increase it does not absorb is
+    // redistributed across the components that do, and the revision still lands exactly on
+    // the requested CTC.
+    //
+    // Only meaningful on an Earning, and only for revisions — monthly payroll never reads it.
+    excludeFromHike: {
+        type: Boolean,
+        default: false
+    },
+    // Employer-side statutory the component subtracts from its base, so a balancing allowance
+    // can be "whatever is left of the CTC after Basic, HRA and what the employer pays on top".
+    //
+    // The AMOUNTS are never stored here and never typed by HR — they come from
+    // utils/statutoryEngine.js against the org's StatutoryConfig and the employee's own
+    // pfContributionBasis / esiManualExempt. A hardcoded "minus 1800" is right only for an
+    // employee at the PF ceiling on Flat basis; someone on 'Actual' contributes 12% of their
+    // Basic, and ESI depends on gross and stops entirely above the coverage ceiling. So HR
+    // ticks WHICH statutory lines come out, and the engine decides how much.
+    //
+    // Meaningful only on a Formula component (the one calc type with a base to subtract from).
+    subtractStatutory: {
+        employerPF:  { type: Boolean, default: false },
+        employerESI: { type: Boolean, default: false }
+    },
     formulaConfig: {
         percentage: { type: Number, default: null },
         maxLimit: { type: Number, default: null },

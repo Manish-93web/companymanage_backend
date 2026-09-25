@@ -35,7 +35,7 @@ function resolveTool(name) {
 const mongodump = resolveTool("mongodump");
 const mongorestore = resolveTool("mongorestore");
 
-const dumpDir = mkdtempSync(join(tmpdir(), "saint-hrms-db-sync-"));
+const dumpDir = mkdtempSync(join(tmpdir(), "digitalbrandai-hrms-db-sync-"));
 
 try {
   console.log("Dumping live ems_saint (read-only)...");

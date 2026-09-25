@@ -4,7 +4,7 @@ import { tenantModel } from '../utils/modelRegistry.js';
 // ─────────────────────────────────────────────────────────────────────────────
 //  Job application — links a Candidate to a Job and drives the ATS pipeline:
 //    applied → shortlisted → interview → offer → hired / rejected
-//  Ported from RecruitHub's JobApplication, rewired to Digital BrandAI org-scoping + actors.
+//  Ported from RecruitHub's JobApplication, rewired to DigitalBrandAI org-scoping + actors.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const APPLICATION_STATUSES = ['applied', 'shortlisted', 'interview', 'offer', 'hired', 'rejected'];
@@ -86,7 +86,7 @@ const JobApplicationSchema = new mongoose.Schema(
         offer: {
             offerCtc:      { type: Number, min: 0, default: null },
             joiningDate:   { type: Date, default: null },
-            // A stored-file REFERENCE ("/uploads/…"), not a public URL — it is served
+            // A stored-file REFERENCE ("azure:<key>"), not a public URL — it is served
             // through the secure-file proxy. Stays null until the letter's PDF is
             // materialized (plan §6: HTML is canonical, the PDF is a materialization), so
             // a null here NEVER means "no offer letter" — check offerLetterIssuedLetterID.

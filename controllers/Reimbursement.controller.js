@@ -5,9 +5,14 @@ import { HumanResources } from "../models/HR.model.js";
 import { Admin } from "../models/Admin.model.js";
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
-import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js";
-import { guardOrgScope } from "../utils/orgScopeGuard.js";
+import { resolveManagedEmployeeIDs, getActiveDelegatorIDs } from "../utils/managerTeamScope.js";
+import { guardOrgScope, isOrgInScope } from "../utils/orgScopeGuard.js";
 import { logAction } from "../utils/logger.js";
+
+// Caps for the bulk-entry sheet (SalaryBulkWorkspacePage's ReimbursementBulkGrid) — keep in
+// sync with that grid's own TITLE_MAX_LENGTH/DESCRIPTION_MAX_LENGTH.
+const TITLE_MAX_LENGTH = 100;
+const DESCRIPTION_MAX_LENGTH = 500;
 
 // Validates that the supplied category NAME exists (as system default OR for the given org).
 // Returns { valid: true, matchedName } on success; { valid: false, message } on failure.
@@ -280,7 +285,11 @@ export const HandleManagerApproveReject = async (req, res) => {
         }
         const primaryIds = (employee.reportingManagerIDs || []).map(m => m.toString());
         const matrixIds = (employee.matrixManagerIDs || []).map(m => m.toString());
-        if (!primaryIds.includes(managerId.toString())) {
+        // Also authorized if this employee primary-reports to someone who has an active
+        // EXPENSE/ALL Approval Delegation naming this manager as delegatee.
+        const delegatorIDs = (await getActiveDelegatorIDs(managerId, 'EXPENSE')).map(m => m.toString());
+        const isDelegated = delegatorIDs.some(id => primaryIds.includes(id));
+        if (!primaryIds.includes(managerId.toString()) && !isDelegated) {
             if (matrixIds.includes(managerId.toString())) {
                 return res.status(403).json({ success: false, message: "You are a matrix (dotted-line) manager for this employee and cannot approve their reimbursement. Primary manager must act." });
             }
@@ -552,6 +561,230 @@ export const HandleGetAllReimbursements = async (req, res) => {
         return res.status(200).json({ success: true, data: reimbursements });
     } catch (err) {
         console.error("[Reimbursement] GetAll error:", err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// ── POST /bulk — Manager/HR/Admin creates reimbursement claims for MANY employees in one
+// shot (Excel-import bridge, mirrors HandleCreateReimbursementForEmployee's tier-stamping
+// per row: Manager → 'Manager Approved', HR → 'HR Approved', Admin → 'Admin Approved').
+// All-or-none: every row is validated FIRST; nothing is written until every row passes
+// (money records — see docs/feedback on bulk imports; contrast with Incentive's bulk
+// endpoint, which is partial-success because it isn't creating net-new financial claims).
+// Body: { rows: [{ employeeID, category, title, amount, description, expenseDate, proofUrls?, approvedAmount? }] }
+export const HandleBulkCreateReimbursements = async (req, res) => {
+    try {
+        const { rows } = req.body;
+        if (!Array.isArray(rows) || rows.length === 0) {
+            return res.status(400).json({ success: false, message: "rows must be a non-empty array" });
+        }
+        if (rows.length > 500) {
+            return res.status(400).json({ success: false, message: "A single import is limited to 500 rows — split into smaller batches" });
+        }
+
+        const isAdmin = !!req.AdminId;
+        const isHR = !!req.HRid;
+        const isManager = !!req.EMid;
+        if (!isAdmin && !isHR && !isManager) {
+            return res.status(403).json({ success: false, message: "Only Manager/HR/Admin can create on behalf of employees" });
+        }
+
+        let managedIDs = null;
+        if (isManager) {
+            const { allIDs } = await resolveManagedEmployeeIDs(req.EMid);
+            managedIDs = new Set(allIDs);
+        }
+
+        const empIds = [...new Set(rows.map(r => String(r.employeeID || '')).filter(Boolean))];
+        const employees = await Employee.find({ _id: { $in: empIds } })
+            .select("firstname lastname organizationID").lean();
+        const empMap = new Map(employees.map(e => [String(e._id), e]));
+
+        // ── Pass 1: validate EVERY row, write nothing until all pass ──
+        const errors = [];
+        for (let i = 0; i < rows.length; i++) {
+            const r = rows[i];
+            const rowLabel = `Row ${i + 1}`;
+            if (!r.employeeID) { errors.push(`${rowLabel}: employeeID is required`); continue; }
+            const employee = empMap.get(String(r.employeeID));
+            if (!employee) { errors.push(`${rowLabel}: employee not found`); continue; }
+
+            if (isManager && !managedIDs.has(String(employee._id))) {
+                errors.push(`${rowLabel}: ${employee.firstname} ${employee.lastname || ''} is not in your managed team`);
+                continue;
+            }
+            if (!isManager && !isAdmin && !(await isOrgInScope(req, employee.organizationID))) {
+                errors.push(`${rowLabel}: not authorized for ${employee.firstname} ${employee.lastname || ''}'s organization`);
+                continue;
+            }
+            if (!r.category || !r.title || !r.amount || !r.description || !r.expenseDate) {
+                errors.push(`${rowLabel}: category, title, amount, description, and expenseDate are required`);
+                continue;
+            }
+            if (Number(r.amount) <= 0) { errors.push(`${rowLabel}: amount must be greater than 0`); continue; }
+            if (r.title.trim().length > TITLE_MAX_LENGTH) { errors.push(`${rowLabel}: title cannot exceed ${TITLE_MAX_LENGTH} characters`); continue; }
+            if (r.description.trim().length > DESCRIPTION_MAX_LENGTH) { errors.push(`${rowLabel}: description cannot exceed ${DESCRIPTION_MAX_LENGTH} characters`); continue; }
+            const catCheck = await validateCategory(r.category, employee.organizationID);
+            if (!catCheck.valid) { errors.push(`${rowLabel}: ${catCheck.message}`); continue; }
+        }
+        if (errors.length > 0) {
+            return res.status(400).json({ success: false, message: `${errors.length} row(s) failed validation — nothing was saved`, errors });
+        }
+
+        // ── Pass 2: build + insert every doc, tier-stamped like the single on-behalf create ──
+        const { approverId, displayName } = await getApproverDisplayName(req);
+        const now = new Date();
+        const docs = [];
+        for (const r of rows) {
+            const employee = empMap.get(String(r.employeeID));
+            const catCheck = await validateCategory(r.category, employee.organizationID);
+            const finalApprovedAmount = (r.approvedAmount !== undefined && r.approvedAmount !== null && r.approvedAmount !== '') ? Number(r.approvedAmount) : Number(r.amount);
+            const doc = {
+                employee: employee._id,
+                organizationID: employee.organizationID,
+                category: catCheck.matchedName,
+                title: r.title,
+                amount: Number(r.amount),
+                description: r.description,
+                expenseDate: r.expenseDate,
+                proofUrls: r.proofUrls || [],
+                approvedAmount: finalApprovedAmount,
+                submittedAt: now,
+                createdOnBehalfBy: approverId,
+                createdOnBehalfByName: displayName,
+                createdOnBehalfByRole: isAdmin ? 'Admin' : (isHR ? 'HR' : 'Manager'),
+            };
+            // Tier stamps mirror HandleCreateReimbursementForEmployee above — keep both in
+            // sync by hand if the approval-tier rule ever changes.
+            if (isManager) {
+                doc.status = 'Manager Approved';
+                doc.managerApprovedBy = approverId;
+                doc.managerApprovedByName = displayName;
+                doc.managerApprovedAt = now;
+                doc.managerRemarks = 'Created and approved by manager via bulk import';
+            } else if (isHR) {
+                doc.status = 'HR Approved';
+                doc.hrApprovedBy = approverId;
+                doc.hrApprovedByName = displayName;
+                doc.hrApprovedByRole = 'HR';
+                doc.hrApprovedAt = now;
+                doc.hrRemarks = 'Created and approved by HR via bulk import';
+            } else {
+                doc.status = 'Admin Approved';
+                doc.hrApprovedBy = approverId;
+                doc.hrApprovedByName = displayName;
+                doc.hrApprovedByRole = 'Admin';
+                doc.hrApprovedAt = now;
+                doc.hrRemarks = 'Created and approved by admin via bulk import';
+            }
+            docs.push(doc);
+        }
+
+        const created = await Reimbursement.insertMany(docs);
+
+        logAction(req, "CREATE", "Reimbursement", null, "Reimbursement", null,
+            { count: created.length, totalAmount: docs.reduce((s, d) => s + d.amount, 0) },
+            `Bulk reimbursement import: ${created.length} claim(s) created by ${isAdmin ? 'Admin' : (isHR ? 'HR' : 'Manager')} ${displayName}`);
+
+        return res.status(201).json({ success: true, message: `${created.length} reimbursement claim(s) created`, created: created.length });
+    } catch (err) {
+        console.error("[Reimbursement] BulkCreate error:", err.message);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// ── PATCH /bulk-action — approve/reject MANY claims at once ──
+// ONE handler for every caller type — branches on the token (req.EMid/req.HRid/req.AdminId),
+// same as every other handler in this file, instead of a separate endpoint per role. Scope
+// is already resolved from the token, so there is nothing a per-role duplicate would add.
+// Body: { ids: [...], action: 'approve'|'reject', rejectionReason? }
+// Per-row partial success — this only changes status on EXISTING claims, so a stale/
+// out-of-scope id in the batch just gets skipped/failed rather than blocking every other
+// valid row in the same click.
+export const HandleBulkApproveReject = async (req, res) => {
+    try {
+        const { ids, action, rejectionReason } = req.body;
+        if (!Array.isArray(ids) || ids.length === 0) {
+            return res.status(400).json({ success: false, message: "ids must be a non-empty array" });
+        }
+        if (!action || !['approve', 'reject'].includes(action)) {
+            return res.status(400).json({ success: false, message: "action must be 'approve' or 'reject'" });
+        }
+        if (action === 'reject' && !rejectionReason?.trim()) {
+            return res.status(400).json({ success: false, message: "rejectionReason is required to reject" });
+        }
+
+        const isAdmin = !!req.AdminId;
+        const isManager = !!req.EMid;
+        const callerId = req.AdminId || req.HRid || req.EMid || req.userId;
+
+        // A direct-report caller (Manager) may only act on their own approval tier ('Submitted');
+        // HR/Admin may also act on 'Manager Approved' — mirrors the single-item twins
+        // HandleManagerApproveReject / HandleHRApproveReject above.
+        const eligibleStatuses = isManager ? ['Submitted'] : ['Submitted', 'Manager Approved'];
+        const claims = await Reimbursement.find({ _id: { $in: ids }, status: { $in: eligibleStatuses } })
+            .populate('employee', 'reportingManagerIDs matrixManagerIDs');
+
+        const delegatorIDs = isManager
+            ? new Set((await getActiveDelegatorIDs(callerId, 'EXPENSE')).map(m => m.toString()))
+            : null;
+
+        const { approverId, displayName } = await getApproverDisplayName(req);
+        const approverRole = isAdmin ? "Admin" : (isManager ? "Manager" : "HR");
+
+        const results = { success: [], failed: [] };
+        for (const claim of claims) {
+            if (isManager) {
+                const primaryIds = (claim.employee?.reportingManagerIDs || []).map(m => m.toString());
+                const matrixIds = (claim.employee?.matrixManagerIDs || []).map(m => m.toString());
+                const isDelegated = [...delegatorIDs].some(id => primaryIds.includes(id));
+                if (!primaryIds.includes(String(callerId)) && !isDelegated) {
+                    results.failed.push({ id: claim._id, reason: matrixIds.includes(String(callerId)) ? "Dotted-line reports cannot approve — the primary reporting line must act" : "This employee does not report to you" });
+                    continue;
+                }
+            } else if (!(await isOrgInScope(req, claim.organizationID))) {
+                results.failed.push({ id: claim._id, reason: "Not authorized for this organization" });
+                continue;
+            }
+
+            const prevStatus = claim.status;
+            if (action === 'approve') {
+                if (isManager) {
+                    claim.status = 'Manager Approved';
+                    claim.managerApprovedBy = approverId;
+                    claim.managerApprovedByName = displayName;
+                    claim.managerApprovedAt = new Date();
+                } else {
+                    claim.status = `${approverRole} Approved`;
+                    claim.hrApprovedBy = approverId;
+                    claim.hrApprovedByName = displayName;
+                    claim.hrApprovedByRole = approverRole;
+                    claim.hrApprovedAt = new Date();
+                }
+                if (!claim.approvedAmount) claim.approvedAmount = claim.amount;
+            } else {
+                claim.status = 'Rejected';
+                claim.rejectionReason = rejectionReason;
+                claim.rejectedBy = approverId;
+                claim.rejectedByName = displayName;
+            }
+            await claim.save();
+            logAction(req, action === 'approve' ? "APPROVE" : "REJECT", "Reimbursement", claim._id, "Reimbursement",
+                { status: prevStatus }, { status: claim.status },
+                `Reimbursement ${action}d by ${approverRole} ${displayName} (bulk)`);
+            results.success.push(claim._id);
+        }
+
+        // A requested id absent from `claims` (wrong status, or not found) was silently
+        // never actioned — surfaced via the count mismatch in the response message.
+        const notActionable = ids.length - claims.length;
+        return res.status(200).json({
+            success: true,
+            message: `${results.success.length} ${action}d${results.failed.length ? `, ${results.failed.length} failed` : ''}${notActionable > 0 ? `, ${notActionable} skipped (not pending)` : ''}`,
+            data: results
+        });
+    } catch (err) {
+        console.error("[Reimbursement] BulkApproveReject error:", err.message);
         return res.status(500).json({ success: false, message: err.message });
     }
 };

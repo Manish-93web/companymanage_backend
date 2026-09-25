@@ -7,8 +7,9 @@ import bcrypt from 'bcrypt';
 import { logAction } from '../utils/logger.js';
 import { assignPoliciesForNewEmployee } from '../utils/policyUtils.js';
 import { generateEmployeeCode } from '../utils/empCodeGenerator.js';
-import { checkEmployeeDuplicates, resolveRefByName, buildEmployeeDoc, normalizeExtendedProfile, findMissingEmployeeFields, DEFAULT_TEMP_PASSWORD } from '../utils/employeeFactory.js';
+import { checkEmployeeDuplicates, resolveRefByName, buildEmployeeDoc, normalizeExtendedProfile, findMissingEmployeeFields, resolveEmploymentType, DEFAULT_TEMP_PASSWORD } from '../utils/employeeFactory.js';
 import { normalizePunchModeCell } from '../utils/attendancePolicy.js';
+import { EMPLOYMENT_TYPES } from '../config/enums.js';
 import { createOrgEntity, normalizeKey } from '../utils/orgEntityFactory.js';
 import { resolveInheritedOrgFlag, fetchEntireTreeIds } from '../utils/hierarchy.js';
 import { guardOrgScope } from '../utils/orgScopeGuard.js';
@@ -443,6 +444,21 @@ export const HandleImportEmployees = async (req, res) => {
                         continue;
                     }
                 }
+                // Contractual basis (Intern/Contract/…). Validated BEFORE the row is created:
+                // resolveEmploymentType returns null only for a non-blank unrecognised value, and
+                // that fails the row with a stated reason rather than quietly falling back to
+                // Full-time — a typo'd "Intrn" landing on the default would put an intern into
+                // every headcount report as a permanent employee.
+                const rawEmploymentType = safeStr(row['employmentType'] || row['Employment Type']);
+                const employmentType = resolveEmploymentType(rawEmploymentType);
+                if (employmentType === null) {
+                    results.failed.push({
+                        identifier: email,
+                        reason: `Employment Type '${rawEmploymentType}' is not recognized. Use one of: ${EMPLOYMENT_TYPES.join(', ')}`
+                    });
+                    continue;
+                }
+
                 const empCode = customEmpCode || await generateEmployeeCode(targetOrgID, { departmentId: department._id, designationId: designation._id });
                 const hashedPassword = await bcrypt.hash(String(password), 10);
 
@@ -494,6 +510,7 @@ export const HandleImportEmployees = async (req, res) => {
                     payrollApplicable: safeStr(row['payrollApplicable'] || row['Payroll Applicable'] || row['Include in Payroll']),
                     punchModeOverride: safeStr(row['punchModeOverride'] || row['Punch Mode Override']),
                     ot_enabled: safeStr(row['ot_enabled'] || row['OT Enabled'] || row['Overtime Enabled']),
+                    employmentType,
                 };
 
                 const employeeData = buildEmployeeDoc(

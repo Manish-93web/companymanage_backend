@@ -5,29 +5,79 @@ import { Employee } from '../models/Employee.model.js'
 import { Salary } from '../models/Salary.model.js'
 import { logAction } from '../utils/logger.js'
 import { fetchAncestorOrganizationIds } from '../utils/hierarchy.js'
-import { resolveScopedOrgIds } from '../utils/orgScopeGuard.js'
+import { resolveScopedOrgIds, resolveListOrgIds } from '../utils/orgScopeGuard.js'
 import { buildDepartmentPath, buildDesignationPath } from '../utils/hierarchyHelpers.js'
 import { JobGrade } from '../models/JobGrade.model.js'
 import mongoose from 'mongoose'
 
-// ─── Helper: compute weighted score ──────────────────────────────────────────
-const computeWeightedScore = (kpiScores, scoreField) => {
-    let totalWeight = 0
-    let weightedSum = 0
-    for (const k of kpiScores) {
-        const score = k[scoreField]
-        if (score !== null && score !== undefined) {
-            weightedSum += (score / k.maxScore) * k.weightage
-            totalWeight += k.weightage
-        }
-    }
-    if (totalWeight === 0) return null
-    return parseFloat(((weightedSum / totalWeight) * 100).toFixed(2))
-}
+// Case-insensitive substring search — same escaping convention as SalarySet.controller.js.
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-// ─── Create Cycle ─────────────────────────────────────────────────────────────
-export const HandleCreateAppraisalCycle = async (req, res) => {
+// ─── Save Cycle (Create or Update) ─────────────────────────────────────────────
+// Single upsert endpoint: body.id present → update that cycle, absent → create a new one.
+// Replaces the old separate POST /create + PATCH /update/:id pair.
+//
+// Update rules (unchanged from the old handler):
+//   Draft      → all fields editable
+//   Active     → only safe fields: name, deadlines, effectiveFrom, notes, bellCurve
+//                (template/period/org/inclusions are frozen — employees already enrolled)
+//   Closed / Completed → same safe fields as Active
+export const HandleSaveAppraisalCycle = async (req, res) => {
     try {
+        const { id } = req.body
+
+        if (id) {
+            // ─── Update ───
+            const query = { _id: id }
+            if (req.Role !== "Admin") query.organizationID = { $in: [...(await resolveScopedOrgIds(req))] }   // own tree ∪ grant — docs/ORG_SCOPE.md
+
+            const cycle = await AppraisalCycle.findOne(query)
+            if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
+
+            // Fields that are always safe to change regardless of status
+            const safeFields = [
+                'name', 'selfAssessmentDeadline', 'managerReviewDeadline',
+                'hrApprovalDeadline', 'effectiveFrom', 'notes', 'bellCurve'
+            ]
+
+            // Fields only allowed while still in Draft (no employee records created yet)
+            const draftOnlyFields = [
+                'templateID', 'periodType', 'periodStart', 'periodEnd',
+                'includedDepartments', 'includedDesignations'
+            ]
+
+            const allowed = cycle.status === "Draft"
+                ? [...safeFields, ...draftOnlyFields]
+                : safeFields
+
+            const updateData = {}
+            const blockedFields = []
+            for (const key of Object.keys(req.body)) {
+                if (key === 'id') continue
+                if (allowed.includes(key)) {
+                    updateData[key] = req.body[key]
+                } else if (draftOnlyFields.includes(key) && cycle.status !== "Draft") {
+                    blockedFields.push(key)
+                }
+            }
+
+            if (blockedFields.length > 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: `Cannot change ${blockedFields.join(', ')} on an ${cycle.status} cycle — employees are already enrolled. You can still update the cycle name, deadlines, effective date, notes, and bell curve settings.`
+                })
+            }
+
+            if (Object.keys(updateData).length === 0)
+                return res.status(400).json({ success: false, message: "No valid fields to update." })
+
+            const oldData = cycle.toObject()
+            const updated = await AppraisalCycle.findByIdAndUpdate(id, updateData, { new: true })
+            logAction(req, "UPDATE", "Appraisal", id, "AppraisalCycle", oldData, updateData, `Appraisal cycle updated`)
+            return res.status(200).json({ success: true, message: "Cycle updated", data: updated })
+        }
+
+        // ─── Create ───
         const {
             name, templateID, periodType, periodStart, periodEnd,
             selfAssessmentDeadline, managerReviewDeadline, hrApprovalDeadline,
@@ -110,23 +160,30 @@ export const HandleGetActiveCyclesForEmployee = async (req, res) => {
 // ─── Get All Cycles ───────────────────────────────────────────────────────────
 export const HandleGetAllAppraisalCycles = async (req, res) => {
     try {
+        const { search, page = 1, limit = 20 } = req.query
         const query = {}
         if (req.query.status) query.status = req.query.status
+        if (search && search.trim()) query.name = new RegExp(escapeRegex(search.trim()), 'i')
 
-        if (req.Role === "Admin") {
-            if (req.query.organizationID) query.organizationID = req.query.organizationID
-        } else {
-            // HR: see cycles of own org + all descendant orgs (parent HR sees all children)
-            // Own tree ∪ explicit multi-org grant — see docs/ORG_SCOPE.md.
-            const visibleOrgIds = [...(await resolveScopedOrgIds(req))].map(id => new mongoose.Types.ObjectId(id))
-            query.organizationID = { $in: visibleOrgIds }
-        }
+        // Own tree ∪ explicit multi-org grant, narrowed to a picked org if one was requested —
+        // null (Admin, nothing picked) means no org filter at all. docs/ORG_SCOPE.md.
+        const orgIds = await resolveListOrgIds(req, req.query.organizationID)
+        if (orgIds) query.organizationID = { $in: orgIds.map(id => new mongoose.Types.ObjectId(id)) }
 
-        const cycles = await AppraisalCycle.find(query)
-            .populate('templateID', 'name ratingScale')
-            .populate('organizationID', 'name')
-            .sort({ createdAt: -1 })
-        return res.status(200).json({ success: true, data: cycles })
+        const skip = (parseInt(page) - 1) * parseInt(limit)
+        const [cycles, total] = await Promise.all([
+            AppraisalCycle.find(query)
+                .populate('templateID', 'name ratingScale')
+                .populate('organizationID', 'name')
+                .sort({ createdAt: -1 })
+                .skip(skip).limit(parseInt(limit)),
+            AppraisalCycle.countDocuments(query),
+        ])
+        return res.status(200).json({
+            success: true,
+            data: cycles,
+            pagination: { total, page: parseInt(page), limit: parseInt(limit), pages: Math.ceil(total / limit) },
+        })
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message })
     }
@@ -150,65 +207,6 @@ export const HandleGetAppraisalCycleById = async (req, res) => {
             .populate('includedDesignations', 'title')
         if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
         return res.status(200).json({ success: true, data: cycle })
-    } catch (error) {
-        return res.status(500).json({ success: false, message: error.message })
-    }
-}
-
-// ─── Update Cycle ─────────────────────────────────────────────────────────────
-// Draft      → all fields editable
-// Active     → only safe fields: name, deadlines, effectiveFrom, notes, bellCurve
-//              (template/period/org/inclusions are frozen — employees already enrolled)
-// Closed / Completed → same safe fields as Active
-export const HandleUpdateAppraisalCycle = async (req, res) => {
-    try {
-        const { id } = req.params
-        const query = { _id: id }
-        if (req.Role !== "Admin") query.organizationID = { $in: [...(await resolveScopedOrgIds(req))] }   // own tree ∪ grant — docs/ORG_SCOPE.md
-
-        const cycle = await AppraisalCycle.findOne(query)
-        if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
-
-        // Fields that are always safe to change regardless of status
-        const safeFields = [
-            'name', 'selfAssessmentDeadline', 'managerReviewDeadline',
-            'hrApprovalDeadline', 'effectiveFrom', 'notes', 'bellCurve'
-        ]
-
-        // Fields only allowed while still in Draft (no employee records created yet)
-        const draftOnlyFields = [
-            'templateID', 'periodType', 'periodStart', 'periodEnd',
-            'includedDepartments', 'includedDesignations'
-        ]
-
-        const allowed = cycle.status === "Draft"
-            ? [...safeFields, ...draftOnlyFields]
-            : safeFields
-
-        const updateData = {}
-        const blockedFields = []
-        for (const key of Object.keys(req.body)) {
-            if (allowed.includes(key)) {
-                updateData[key] = req.body[key]
-            } else if (draftOnlyFields.includes(key) && cycle.status !== "Draft") {
-                blockedFields.push(key)
-            }
-        }
-
-        if (blockedFields.length > 0) {
-            return res.status(400).json({
-                success: false,
-                message: `Cannot change ${blockedFields.join(', ')} on an ${cycle.status} cycle — employees are already enrolled. You can still update the cycle name, deadlines, effective date, notes, and bell curve settings.`
-            })
-        }
-
-        if (Object.keys(updateData).length === 0)
-            return res.status(400).json({ success: false, message: "No valid fields to update." })
-
-        const oldData = cycle.toObject()
-        const updated = await AppraisalCycle.findByIdAndUpdate(id, updateData, { new: true })
-        logAction(req, "UPDATE", "Appraisal", id, "AppraisalCycle", oldData, updateData, `Appraisal cycle updated`)
-        return res.status(200).json({ success: true, message: "Cycle updated", data: updated })
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message })
     }
@@ -312,6 +310,19 @@ export const HandleActivateAppraisalCycle = async (req, res) => {
                     grossSalary: latestSalary?.totalSalary || latestSalary?.netpay || 0
                 },
                 kpiScores: kpiSnapshot,
+                // Frozen here so a template edited mid-cycle can't retroactively change how
+                // an in-flight appraisal scores. goalScores themselves are snapshotted later,
+                // at self-assessment time — goals are usually written after the cycle opens.
+                goalWeightage: template.goalWeightage || 0,
+                // Frozen for the same reason: mid-cycle template edits must not change how
+                // an in-flight appraisal scores, nor who can see reviewer names on it.
+                // `anonymous` defaults TRUE, so an undefined must read as true, not false.
+                peerReviewConfig: {
+                    enabled:   !!template.peerReview?.enabled,
+                    anonymous: template.peerReview?.anonymous !== false,
+                    weightage: template.peerReview?.weightage || 0
+                },
+                potentialRatingEnabled: !!template.potentialRatingEnabled,
                 status: "Self-Pending",
                 effectiveFrom: cycle.effectiveFrom
             })
@@ -572,7 +583,7 @@ export const HandleGetCalibrationData = async (req, res) => {
         if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
 
         const appraisals = await Appraisal.find({ appraisalCycleID: id, status: "Approved" })
-            .select('employeeSnapshot finalRatingScore finalGrade originalGrade bellCurveNormalized incrementType incrementValue incrementAmount salarySnapshot')
+            .select('employeeSnapshot finalRatingScore finalGrade originalGrade bellCurveNormalized incrementType incrementValue incrementAmount salarySnapshot potentialRating hrPotentialRating potentialRemark potentialRatingEnabled peerRatingScore')
             .sort({ finalRatingScore: -1 })
 
         return res.status(200).json({ success: true, data: appraisals })
@@ -584,9 +595,14 @@ export const HandleGetCalibrationData = async (req, res) => {
 // ─── Save Manual Calibration Overrides ────────────────────────────────────────
 /**
  * POST /calibration/:id
- * Body: { adjustments: [{ appraisalId, newGrade }] }
+ * Body: { adjustments: [{ appraisalId, newGrade?, newPotentialRating? }] }
  * HR manually overrides individual employee grades after auto-normalization.
  * Recalculates incrementAmount based on new grade from template.
+ *
+ * `newPotentialRating` is the 9-box potential override (§5d) — the same calibration
+ * conversation that moves someone's grade is where their potential band gets challenged
+ * too, so both axes are adjusted in one pass rather than on two separate screens. It never
+ * touches finalGrade or the increment: potential carries no money.
  */
 export const HandleSaveCalibration = async (req, res) => {
     try {
@@ -613,22 +629,42 @@ export const HandleSaveCalibration = async (req, res) => {
 
         const bulkOps = []
         for (const adj of adjustments) {
-            if (!adj.appraisalId || !adj.newGrade) continue
+            // A row may carry a grade override, a potential override, or both — HR
+            // challenging only someone's potential band must not be silently dropped.
+            const hasGrade = !!adj.newGrade
+            const hasPotential = adj.newPotentialRating !== undefined
+            if (!adj.appraisalId || (!hasGrade && !hasPotential)) continue
 
             const appraisal = await Appraisal.findOne({ _id: adj.appraisalId, appraisalCycleID: id }).lean()
             if (!appraisal) continue
 
-            const rule = incrementRules.find(r => r.grade === adj.newGrade)
             const updateFields = {
-                finalGrade: adj.newGrade,
-                bellCurveNormalized: true,
                 normalizedAt: now,
                 normalizedBy: performedBy,
                 normalizedByName: performedByName,
             }
 
-            if (!appraisal.originalGrade) {
-                updateFields.originalGrade = appraisal.finalGrade || ""
+            if (hasPotential) {
+                if (adj.newPotentialRating === null || adj.newPotentialRating === "") {
+                    updateFields.hrPotentialRating = null
+                } else {
+                    const pr = Number(adj.newPotentialRating)
+                    if (isNaN(pr) || pr < 1 || pr > 5)
+                        return res.status(400).json({ success: false, message: "Potential rating must be between 1 and 5" })
+                    updateFields.hrPotentialRating = pr
+                }
+            }
+
+            // Everything below is the grade axis only. `bellCurveNormalized` and
+            // `originalGrade` describe a GRADE change, so a potential-only edit must not
+            // set them — that would flag the row as rating-normalized in every report.
+            const rule = hasGrade ? incrementRules.find(r => r.grade === adj.newGrade) : null
+            if (hasGrade) {
+                updateFields.finalGrade = adj.newGrade
+                updateFields.bellCurveNormalized = true
+                if (!appraisal.originalGrade) {
+                    updateFields.originalGrade = appraisal.finalGrade || ""
+                }
             }
 
             if (rule) {

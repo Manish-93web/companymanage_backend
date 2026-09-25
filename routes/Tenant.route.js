@@ -25,7 +25,7 @@ router.post("/resolve", HandleResolveTenant)
 // Called by the login form BEFORE submitting credentials. Falls back to shared.
 router.post("/resolve-by-identifier", HandleResolveTenantByIdentifier)
 
-// ── ADMIN (Digital BrandAI super-admin only) ────────────────────────────────────────────
+// ── ADMIN (DigitalBrandAI super-admin only) ────────────────────────────────────────────
 router.use(VerifyAdminToken)
 router.post("/directory/reconcile", HandleReconcileDirectory)
 router.post("/provision", HandleProvisionDedicatedTenant)

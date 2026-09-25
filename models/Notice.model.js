@@ -88,7 +88,7 @@ const NoticeSchema = new Schema({
 
     attachments: [{
         fileName: { type: String, default: "" },
-        // Stored ref/path — rendered through utils/mediaUrl.js like every other upload.
+        // Blob ref or path — rendered through utils/mediaUrl.js like every other upload.
         fileUrl: { type: String, default: "" },
         fileType: { type: String, default: "" },
         fileSize: { type: Number, default: 0 },

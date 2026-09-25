@@ -57,6 +57,10 @@ router.patch("/update-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), 
 // stays mounted for any existing caller (mobile) hitting it directly (Docs/API_ARCHITECTURE.md §10).
 router.patch("/edit-approved-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleEditApprovedLeave)
 router.patch("/manager-edit-approved-leave", VerifyEmployeeToken, RoleAuthorization("Manager"), HandleEditApprovedLeave)
+// Employee self-service "returned early" case: shorten the end date of your OWN approved,
+// multi-day leave. No LEAVE_APPROVE gate — HandleEditApprovedLeave locks this caller down to
+// only that one operation (see isEmployeeSelfEdit inside the handler).
+router.patch("/employee-edit-approved-leave", VerifyEmployeeToken, HandleEditApprovedLeave)
 
 // Same as above — "/change-leave-type" widened to also accept Manager.
 router.patch("/change-leave-type", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleChangeLeaveType)

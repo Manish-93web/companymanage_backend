@@ -1,5 +1,5 @@
 import express from "express";
-import { CreateVisitSchedule, BulkCreateVisitSchedule, GetEmployeeVisits, UpdateVisit, CheckInVisit, CheckOutVisit, GetVisitReports, VerifyVisitReport, BulkVerifyVisitReports, CreateVisitReport, HandleBulkImportVisitReports } from "../controllers/VisitSchedule.controller.js";
+import { CreateVisitSchedule, BulkCreateVisitSchedule, GetEmployeeVisits, UpdateVisit, CheckInVisit, CheckOutVisit, GetVisitReports, VerifyVisitReport, BulkVerifyVisitReports, CreateVisitReport, HandleBulkImportVisitReports, HandleExportVisitReports } from "../controllers/VisitSchedule.controller.js";
 import { VerifyHRorAdminToken, RoleAuthorization, VerifyAnyAuthenticatedUser } from "../middlewares/Auth.middleware.js";
 // Permission-only — no hardcoded legacy role strings (authorizeOrRole is reserved for
 // non-regressive migration of a route that already had a fixed RoleAuthorization list to
@@ -40,6 +40,8 @@ router.post("/:id/check-out", VerifyAnyAuthenticatedUser, CheckOutVisit);
 
 // Manager-side reports — list + verify
 router.get("/reports", VerifyAnyAuthenticatedUser, authorize("ATTENDANCE_VIEW"), GetVisitReports);
+// Server-side export (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — same scope/filters as /reports.
+router.get("/export", VerifyAnyAuthenticatedUser, authorize("ATTENDANCE_VIEW"), HandleExportVisitReports);
 // Static path declared before the :id form so "bulk-verify" is never read as an id.
 router.patch("/bulk-verify", VerifyAnyAuthenticatedUser, BulkVerifyVisitReports);
 router.patch("/:id/verify", VerifyAnyAuthenticatedUser, VerifyVisitReport);

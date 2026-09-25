@@ -20,7 +20,9 @@ import { Leave }             from "../models/Leave.model.js";
 import { EmployeeShift }     from "../models/EmployeeShift.model.js";
 import { TransferHistory }   from "../models/TransferHistory.model.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 import { logAction }         from "../utils/logger.js";
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from "../utils/authUtils.js";
 
 // ─── Auth helper ──────────────────────────────────────────────────────────────
 // Returns true if the requesting HR/Admin is allowed to see this employee.
@@ -66,6 +68,7 @@ export const HandleEmployeeReportProfile = async (req, res) => {
             .lean();
 
         if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
+        await fillDeputedHostFields([emp]);
 
         const empOrgId = emp.organizationID?._id?.toString() ?? emp.organizationID?.toString();
         if (!await canAccessEmployee(req, empOrgId))
@@ -398,6 +401,7 @@ export const HandleEmployeeReportJourney = async (req, res) => {
             .lean();
 
         if (!emp) return res.status(404).json({ success: false, message: "Employee not found" });
+        await fillDeputedHostFields([emp]);
 
         const empOrgId = emp.organizationID?._id?.toString() ?? emp.organizationID?.toString();
         if (!await canAccessEmployee(req, empOrgId))
@@ -607,6 +611,7 @@ export const HandleEmployeeReportBulkSummary = async (req, res) => {
             .populate("organizationID","name")
             .select("firstname lastname empCode organizationID department designation status")
             .lean();
+        await fillDeputedHostFields(employees);
 
         const allowedEmployees = [];
         for (const e of employees) {
@@ -833,10 +838,11 @@ export const HandleEmployeeMasterReport = async (req, res) => {
                 "pfOptOut esiManualExempt tdsManualExempt taxRegimePreference",
                 "bankAccountNumber bankName ifscCode bankBranch",
                 "highestQualification university yearOfPassing",
-                "noticePeriodDays probationPeriodDays",
+                "noticePeriodDays probationPeriodDays costCenter",
             ].join(" "))
             .sort({ empCode: 1, firstname: 1 })
             .lean();
+        await fillDeputedHostFields(employees);
 
         const empIds = employees.map(e => e._id);
         const now = new Date();
@@ -871,7 +877,7 @@ export const HandleEmployeeMasterReport = async (req, res) => {
         ]) : [];
         const salByEmp = new Map(salAgg.map(s => [s._id.toString(), s]));
 
-        const data = employees.map(e => {
+        let data = employees.map(e => {
             const d = docByEmp.get(e._id.toString());
             const s = salByEmp.get(e._id.toString());
             const total = d?.total || 0, verified = d?.verified || 0;
@@ -881,6 +887,18 @@ export const HandleEmployeeMasterReport = async (req, res) => {
                 latestSalary: s ? { month: s.month, year: s.year, gross: s.gross || 0, net: s.net || 0 } : null,
             };
         });
+
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — this is the feed behind
+        // EmployeeMasterReportPage.jsx's table; ...e above spreads panNumber/aadharNumber/
+        // bankAccountNumber/ifscCode verbatim, so masking by field name applies directly here.
+        // ABAC (department/cost-center) applied PER ROW. Salary-band deliberately NOT wired
+        // into this site's `latestSalary.gross/net` fields — different key names than the
+        // shared ABAC_SCOPED_SALARY_FIELDS list (grossSalary/netPay/...), and this report's
+        // main content is master employee data, not a salary view; not worth growing the shared
+        // field-name list with report-specific generic names (gross/net) for one supplementary
+        // field on one report.
+        const maskingContext = await resolveMaskingContext(req);
+        data = data.map(row => maskResponseData(row, resolveMaskedFieldsForEmployee(maskingContext, row)));
 
         // Admin tokens carry no req.ORGID → pass the queried org (if any) as an override so
         // the read is still audited (logAction skips writes that resolve to no organization).

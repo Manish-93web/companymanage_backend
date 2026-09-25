@@ -19,9 +19,10 @@ import { LeaveType } from "../models/LeaveType.model.js";
 import { fetchAncestorOrganizationIds, fetchDescendantOrganizationIds, resolveInheritedOrgFlag } from "../utils/hierarchy.js";
 import { resolveScopedOrgIds, resolveListOrgIds } from "../utils/orgScopeGuard.js";
 import { logAction, logSalaryAction } from "../utils/logger.js";
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from "../utils/authUtils.js";
 import { snapshotForAudit, recordWaiverAudit } from "../utils/salaryWaiverAudit.js";
 import { calculateSalaryStructure, computeEmployeeSalaryCore } from "../utils/salaryEngine.js";
-import { getOnLeaveStatuses } from "../utils/leaveStatus.js";
+import { ON_LEAVE_STATUSES, getOnLeaveStatuses } from "../utils/leaveStatus.js";
 import { getWeeklyOffType, resolveWeeklyOffsForDate, isWithinWeeklyOffWaitingPeriod } from "../utils/weeklyOffs.js";
 import { buildPayrollEmployeeQuery } from "../utils/attendanceExemption.js";
 import { computeStatutory, computePFBase, computeESIBase, computeTaxableEarnings, buildStatutoryRows, isStatutoryRow } from "../utils/statutoryEngine.js";
@@ -29,7 +30,7 @@ import { computeTDSBreakdown } from "../utils/taxSlabs.js";
 import { StatutoryConfig } from "../models/StatutoryConfig.model.js";
 import { isValidPAN } from "../utils/pan.js";
 import { payrollScopedEmployeeIDs, resolveAssignmentsBulkForMonth, resolveAssignmentForMonth, deputedInEmployeeIDs } from "../utils/assignmentResolver.js";
-import { canSeeDeputedSalary } from "../utils/deputationVisibility.js";
+import { canSeeDeputedSalary, fillDeputedHostFields } from "../utils/deputationVisibility.js";
 import { Arrear } from "../models/Arrear.model.js";
 import { TaxDeclaration } from "../models/TaxDeclaration.model.js";
 import { Reimbursement } from "../models/Reimbursement.model.js";
@@ -37,6 +38,7 @@ import { getTaxConfig } from "../utils/taxConfigCache.js";
 import { ReimbursementCategory } from "../models/ReimbursementCategory.model.js";
 import { TransferHistory } from "../models/TransferHistory.model.js";
 import { SalaryRevision } from "../models/SalaryRevision.model.js";
+import { buildRegisterOfPaymentWorkbook } from "../utils/registerOfPaymentExcel.js";
 import { isFuturePeriod } from "../utils/istDate.js";
 import { isPeriodFullyElapsed, runTrueUpForCalc } from "../utils/payrollTrueUp.js";
 import { Department } from "../models/Department.model.js";
@@ -657,6 +659,7 @@ export const HandleCalculateMonthlySalary = async (req, res) => {
         const employee = await Employee.findById(employeeID)
             .populate('department', 'name ot_enabled')
             .populate('designation', 'name ot_enabled');
+        if (employee) await fillDeputedHostFields([employee]);
 
         // Calculate date range for the month
         const startDate = new Date(year, month - 1, 1);
@@ -734,7 +737,7 @@ export const HandleCalculateMonthlySalary = async (req, res) => {
         // is read explicitly at the StatutoryConfig lookup below (§7) instead of being
         // conflated with `homeOrgID`: today they are always equal (§7's hard alias), but
         // reading the dedicated field makes that structural rather than incidental.
-        const { legalOrgID: homeOrgID, workingOrgID, payrollOrgID: billingOrgID, statutoryOrgID, isDeputed, deputation } =
+        const { legalOrgID: homeOrgID, workingOrgID, payrollOrgID: billingOrgID, statutoryOrgID, leavePolicyOrgID, isDeputed, deputation } =
             await resolveAssignmentForMonth(employee, month, year);
         const orgID = homeOrgID; // keep for salary structure + existing lookups
         const { amount: deputationAllowanceAmount, componentID: deputationAllowanceComponentID } =
@@ -887,10 +890,15 @@ export const HandleCalculateMonthlySalary = async (req, res) => {
             ? allMonthAttendance.filter(r => r.logs?.length > 0 && r.approvalDetails?.status !== 'Approved').map(r => r.date)
             : [];
 
+        // Which approval levels count as on-leave follows the LEAVE-POLICY org (§3
+        // `leavePolicyOwner`) — NOT `workingOrgID`, which drives `workingHoursConfig` above and
+        // is a different axis of the deputation matrix.
+        const onLeaveStatuses = getOnLeaveStatuses(await WorkingHours.getActiveConfig(leavePolicyOrgID));
+
         // Get approved leaves
         const leaves = await Leave.find({
             employee: employeeID,
-            status: { $in: getOnLeaveStatuses(workingHoursConfig) },
+            status: { $in: onLeaveStatuses },
             $or: [
                 { startdate: { $gte: startDate, $lte: endDate } },
                 { enddate: { $gte: startDate, $lte: endDate } },
@@ -1049,7 +1057,7 @@ export const HandleCalculateMonthlySalary = async (req, res) => {
             workingDaysResult: { totalWorkingDays, workingDates, weeklyOffs, weeklyOffDates, halfWeeklyOffDates, nonEmploymentDays, preEligibilityWeeklyOffDates },
             attendanceRecords, pendingAttendanceDates,
             resolveShift: resolveEmployeeShift,
-            leaveRecords: leaves, leaveTypesByName,
+            leaveRecords: leaves, leaveTypesByName, onLeaveStatuses,
             loans: eligibleLoans,
             incentiveDocs,
             deputationAllowanceAmount, deputationAllowanceComponentID,
@@ -1307,21 +1315,36 @@ export const recomputeStatutoryForRevision = async (calculation, revisedGross, a
         });
         const flaggedRows = rows.map(withFlags);
 
-        // Contracted (full-month) mirror of the same rows — same Flat/Percentage rule as the
-        // re-proration above, just at factor 1.0. Drives the ESI COVERAGE test, which must run
-        // on the wage rate rather than on what this month happened to pay out.
-        const fullFlatTotal = flaggedRows
-            .filter(i => i.type === 'Earning' && i.calcType !== 'Percentage')
-            .reduce((s, i) => s + (Number(i.masterValue ?? i.amount) || 0), 0);
-        const contractedRows = flaggedRows.map(i => ({
-            name: i.name, type: i.type, set: i.set,
-            includeInPFBase: i.includeInPFBase, includeInESIBase: i.includeInESIBase,
-            amount: i.type === 'Earning'
-                ? (i.calcType === 'Percentage'
-                    ? Math.round(fullFlatTotal * (Number(i.masterValue) || 0) / 100 * 100) / 100
-                    : (Number(i.masterValue ?? i.amount) || 0))
-                : (Number(i.amount) || 0),
-        }));
+        // Contracted (full-month) mirror of the same rows, at factor 1.0. Drives the ESI
+        // COVERAGE test, which must run on the wage RATE rather than on what this month
+        // happened to pay out — and the TDS annual projection, which is why getting it wrong
+        // is expensive.
+        //
+        // Priced by THE ENGINE, for the same reason as the re-proration block above. This used
+        // to carry its own copy of `flatBase x masterValue / 100`, and produced a contracted
+        // Basic of ₹34.4 LAKH for a ₹45,000 employee whose Percentage line held rupees
+        // (`valueIsAmount`) — which then projected an annual salary of ₹3.63 crore and a TDS of
+        // ₹17 lakh, taking net pay to zero. Fixing the re-proration alone left this second copy
+        // still wrong, so the payslip's components were right while its TDS was not.
+        const _cSalary = await Salary.findOne({ employee: calculation.employee?._id || calculation.employee })
+            .populate({ path: 'salarySets.set', model: 'SalarySet' });
+        const _cMasters = (_cSalary?.salarySets || []).map(l => l.set).filter(s => s && s.calcType);   // a populated master, not a bare ObjectId
+        const _cPriced = _cMasters.length
+            ? calculateSalaryStructure(engineLines(_cSalary), _cMasters, {
+                attendanceFactor: 1, incentiveAmount: 0, totalSalary: _cSalary.totalSalary,
+            })
+            : null;
+        const _cBySet = new Map((_cPriced?.usedSets || []).map(u => [String(u.set?._id || u.set), Number(u.amount) || 0]));
+        const contractedRows = flaggedRows.map(i => {
+            const priced = i.set ? _cBySet.get(String(i.set)) : undefined;
+            return {
+                name: i.name, type: i.type, set: i.set,
+                includeInPFBase: i.includeInPFBase, includeInESIBase: i.includeInESIBase,
+                // A row the engine has no opinion on — an arrear, a statutory line — keeps its
+                // own amount, exactly as before.
+                amount: priced !== undefined ? priced : (Number(i.amount) || 0),
+            };
+        });
 
         const pfBase  = computePFBase(flaggedRows, config.pfApplyOnComponents);
         const esiBase = computeESIBase(flaggedRows) || revisedGross || 0;
@@ -1494,8 +1517,21 @@ export const recomputeStatutoryForRevision = async (calculation, revisedGross, a
  *   interactive Revise/Bulk-LOP action }
  * @param {*} actorId - id of the HR/Admin/Employee performing the action (for manualLopSetBy)
  */
+/**
+ * Lines in the shape `calculateSalaryStructure` expects: `.set` a bare id, never a populated doc.
+ *
+ * Every other caller reads `Salary.salarySets` UNPOPULATED, so the engine identifies a line by
+ * `String(line.set)`. Hand it a populated document and that becomes the document's own string
+ * form, matching no config — the engine returns ZERO priced rows and the caller silently keeps
+ * whatever it already had. No error, no log, just a re-price that quietly did not happen.
+ */
+const engineLines = (salaryDoc) => (salaryDoc?.salarySets || []).map(l => ({
+    ...(typeof l.toObject === 'function' ? l.toObject() : l),
+    set: l.set?._id || l.set,
+}));
+
 export const applyRevisionToCalculation = async (calculation, params, actorId) => {
-    const { waivedDates, manualAdjustmentAmount, manualAdjustmentReason, adjustments, isHold, holdReason, waiveLatePenalty, waivedLatePenaltySets, waivedLatePenaltySetIndices, manualLopDays, manualLopReason, compOffDays, compOffReason, forceFreshTDS } = params;
+    const { waivedDates, manualAdjustmentAmount, manualAdjustmentReason, adjustments, isHold, holdReason, waiveLatePenalty, waivedLatePenaltySets, waivedLatePenaltySetIndices, manualLopDays, manualLopReason, compOffDays, compOffReason, forceFreshTDS, dryRun } = params;
     const hasManualLopOverride = manualLopDays !== undefined && manualLopDays !== null && Number.isFinite(Number(manualLopDays));
 
     // Prevent permanent mutation drift: reconstruct Original Unpaid Days (LOP + absents)
@@ -1640,7 +1676,11 @@ export const applyRevisionToCalculation = async (calculation, params, actorId) =
         const compOffDaysApplied = Math.min(compOffDaysRequested, preCompOffAbsentDays);
         const previousCompOffDays = calculation.compOffApplied?.days || 0;
         const compOffDelta = Math.round((compOffDaysApplied - previousCompOffDays) * 100) / 100;
-        if (compOffDelta !== 0) {
+        // Comp-Off is the ONE side effect in this function — it spends a real balance. A preview
+        // must not, or opening the Revise modal and moving the Comp-Off field would consume days
+        // the employee never actually had deducted. Everything else here mutates `calculation`
+        // in memory and is harmless as long as the caller does not save.
+        if (compOffDelta !== 0 && !dryRun) {
             const employeeId = calculation.employee?._id || calculation.employee;
             if (compOffDelta > 0) {
                 // Atomic guard: the $gte condition and the $inc happen in one write, so two
@@ -1770,6 +1810,8 @@ export const applyRevisionToCalculation = async (calculation, params, actorId) =
             });
 
         let recomputedGross = null;
+        // Priced at attendance factor 1 on the preview path only — see the engine block below.
+        let fullMonthGross = null;
         if (calculation.salarySetsBreakdown && calculation.salarySetsBreakdown.length > 0) {
             // Heal metadata and compute new flat base first (Flat items drive Percentage items)
             const healedBreakdown = calculation.salarySetsBreakdown.map(item => {
@@ -1780,22 +1822,54 @@ export const applyRevisionToCalculation = async (calculation, params, actorId) =
                 return item;
             });
 
-            // Pro-rate flat earnings first so percentage earnings can derive from the new base
-            const newFlatEarningsTotal = healedBreakdown
-                .filter(item => item.type === 'Earning' && item.calcType !== 'Percentage')
-                .reduce((sum, item) => sum + Math.round((item.masterValue || item.amount) * newAttendanceFactor * 100) / 100, 0);
+            // ── Re-price through THE ENGINE, never by hand ───────────────────────────
+            //
+            // This used to re-derive each component here:
+            //
+            //     flatBase = sum of non-Percentage Earning rows x factor
+            //     Percentage row .amount = flatBase x masterValue / 100
+            //
+            // on the stated assumption that "masterValue is the percentage number (e.g. 40 for
+            // HRA at 40%)". That assumption fails in three separate ways, and a live August
+            // payslip hit all three at once — a ₹45,000 employee was re-prorated to ₹48,44,640:
+            //
+            //   1. `valueIsAmount` — a Percentage line REPAIRED from legacy data carries RUPEES
+            //      in masterValue, not a rate. ₹23,437 was read as 23,437%.
+            //   2. `baseType: 'TotalSalary'` — Basic is a percentage of the entered Total Salary,
+            //      not of the flat earnings. The base was wrong even for a genuine rate.
+            //   3. Arrear rows have no `calcType`, so `!== 'Percentage'` swept them INTO the
+            //      flat base a percentage was then taken of.
+            //
+            // Every one of those is already handled correctly by `calculateSalaryStructure`,
+            // which is the only thing that should ever turn a structure into rupees. Same rule
+            // the statutory layer follows (Docs/STATUTORY_COMPLIANCE_PLAN.md §0): extend the
+            // engine, never re-implement it beside it.
+            //
+            // Rows with no `set` — arrears, and the statutory rows rebuilt further down — are
+            // left exactly as they are; the engine has nothing to say about them.
+            const _masters = (employeeSalary?.salarySets || [])
+                .map(l => l.set)
+                .filter(s => s && s.calcType);   // a populated master, not a bare ObjectId
+            const _repriced = _masters.length
+                ? calculateSalaryStructure(
+                    engineLines(employeeSalary),
+                    _masters,
+                    {
+                        attendanceFactor: newAttendanceFactor,
+                        incentiveAmount: 0,
+                        totalSalary: employeeSalary.totalSalary,
+                    },
+                )
+                : null;
+            const _repricedBySet = new Map(
+                (_repriced?.usedSets || []).map(u => [String(u.set?._id || u.set), Number(u.amount) || 0]),
+            );
 
             calculation.salarySetsBreakdown = healedBreakdown.map(item => {
-                if (item.type === 'Earning') {
-                    if (item.calcType === 'Percentage') {
-                        // masterValue is the percentage number (e.g. 40 for HRA at 40%).
-                        // Derive from the pro-rated flat base — never multiply percentage × factor directly.
-                        item.amount = Math.round(newFlatEarningsTotal * (item.masterValue || 0) / 100 * 100) / 100;
-                    } else {
-                        // Flat component: re-pro-rate by new attendance factor
-                        item.amount = Math.round((item.masterValue || item.amount) * newAttendanceFactor * 100) / 100;
-                    }
-                }
+                if (!item.set) return item;                       // arrear / statutory row
+                const fresh = _repricedBySet.get(String(item.set));
+                if (fresh === undefined) return item;             // component no longer on the structure
+                item.amount = fresh;
                 return item;
             });
             // Sum all Earning items AFTER pro-ration to get the true new gross. This is the
@@ -1805,6 +1879,31 @@ export const applyRevisionToCalculation = async (calculation, params, actorId) =
             recomputedGross = calculation.salarySetsBreakdown
                 .filter(s => String(s.type).toLowerCase() === 'earning')
                 .reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+
+            // ── Full-month gross, for the preview's "Earnings (before LOP)" line ──────
+            // The Revise modal shows un-prorated earnings with the LOP cost broken out below
+            // it. That figure is component PRICING, so it is priced HERE by the same engine
+            // at factor 1 — never re-derived in the browser, which is the copy this whole
+            // consolidation retires. Only on the preview path: the write path never displays
+            // it and should not pay for a second engine run.
+            // Rows with no `set` (arrears, statutory) are carried at face value exactly as the
+            // pro-rated mapping above carries them — an arrear is a fixed catch-up amount, not
+            // a wage that scales with attendance.
+            if (dryRun && _masters.length) {
+                const _fullBySet = new Map(
+                    (calculateSalaryStructure(
+                        engineLines(employeeSalary),
+                        _masters,
+                        { attendanceFactor: 1, incentiveAmount: 0, totalSalary: employeeSalary.totalSalary },
+                    )?.usedSets || []).map(u => [String(u.set?._id || u.set), Number(u.amount) || 0]),
+                );
+                fullMonthGross = calculation.salarySetsBreakdown
+                    .filter(s => String(s.type).toLowerCase() === 'earning')
+                    .reduce((sum, s) => {
+                        const full = s.set ? _fullBySet.get(String(s.set)) : undefined;
+                        return sum + (full === undefined ? (Number(s.amount) || 0) : full);
+                    }, 0);
+            }
 
             // ── Statutory re-run against the revised earnings ──────────────────
             // The earnings above just moved to a new attendance factor, so PF/ESI/PT must
@@ -1911,10 +2010,106 @@ export const applyRevisionToCalculation = async (calculation, params, actorId) =
             appliedAt: compOffDelta !== 0 ? new Date() : (calculation.compOffApplied?.appliedAt || null),
         };
 
-    return { adjustedManualAmount, structuredAdjustmentTotal, recomputedFinalPayable, hasManualLopOverride, newAbsentDays, compOffDaysApplied };
+    return {
+        adjustedManualAmount, structuredAdjustmentTotal, recomputedFinalPayable, hasManualLopOverride,
+        newAbsentDays, compOffDaysApplied,
+        // Display-only figures the Revise preview renders as its own lines. Returned rather
+        // than recomputed by the caller for the reason this whole endpoint exists: every one
+        // of them is a number the engine already knows, and a second opinion about it drifts.
+        fullMonthGross, structuredDeductions, newAbsentDeduction, grossIsProrated: _grossIsProrated,
+    };
 };
 
 // POST /api/v1/salary-calculation/revise
+/**
+ * POST /api/v1/salary-calculation/revise/preview — what a revision WOULD produce, saved nowhere.
+ *
+ * The Revise modal used to compute its own preview in the browser: it re-implemented proration,
+ * the flat/percentage split and the rounding rule, and had to be corrected every time the engine
+ * changed. Within one afternoon it disagreed with the payslip behind it twice — once by ₹379.87
+ * (it pro-rated an arrear, which the engine adds AFTER proration) and once by ₹1.22 (the engine
+ * began rounding each component to whole rupees and the copy still carried paise).
+ *
+ * So the preview is computed HERE, by the same `applyRevisionToCalculation` that the real save
+ * runs, with `dryRun: true` so its only side effect — spending Comp-Off balance — is skipped and
+ * `calculation.save()` is never called. The figures the modal shows are, by construction, the
+ * figures Confirm will write. Same rule the Salary Revision roster already follows.
+ */
+export const HandlePreviewRevisedSalary = async (req, res) => {
+    try {
+        const { calculationID } = req.body;
+        if (!calculationID) {
+            return res.status(400).json({ success: false, message: "calculationID is required" });
+        }
+        const calculation = await SalaryCalculation.findById(calculationID);
+        if (!calculation) {
+            return res.status(404).json({ success: false, message: "Salary Calculation not found" });
+        }
+
+        // Same org gate as /revise. The preview returns this employee's full pay breakdown, so
+        // it has to be scoped exactly as tightly as the write it is previewing.
+        const accessErr = await assertCalcOrgAccess(calculation, req);
+        if (accessErr) {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to revise this salary calculation"
+            });
+        }
+
+        const {
+            fullMonthGross, structuredDeductions, newAbsentDeduction, structuredAdjustmentTotal, adjustedManualAmount,
+            grossIsProrated,
+        } = await applyRevisionToCalculation(calculation, { ...req.body, dryRun: true }, req.EMid || req.HRid || req.AdminId);
+
+        // Deliberately NOT saved. Mongoose gives us the mutated in-memory document; returning the
+        // figures off it and letting it go out of scope is the whole mechanism.
+        return res.status(200).json({
+            success: true,
+            message: "Preview computed",
+            data: {
+                grossSalary: calculation.grossSalary,
+                totalEarnings: calculation.totalEarnings,
+                totalDeductions: calculation.totalDeductions,
+                finalPayableSalary: calculation.finalPayableSalary,
+                deduction: calculation.deduction,
+                lopDays: calculation.lopDays,
+                absentDays: calculation.absentDays,
+                componentProrationFactor: calculation.componentProrationFactor,
+                salarySetsBreakdown: calculation.salarySetsBreakdown,
+                statutory: calculation.statutory,
+                compOffApplied: calculation.compOffApplied,
+                latePenaltyDeduction: calculation.latePenaltyDeduction,
+                incentiveAmount: calculation.incentiveAmount,
+                overtimePay: calculation.overtimePay,
+                weeklyOffWorkingPay: calculation.weeklyOffWorkingPay,
+                holidayWorkingPay: calculation.holidayWorkingPay,
+                loanDeduction: calculation.loanDeduction || 0,
+                // ── Display lines the modal used to price for itself ──────────────────
+                // `grossSalary` above is already pro-rated; the modal shows the full month
+                // with the LOP cost broken out beneath it, so both figures ship from here.
+                // fullMonthGross is null for legacy records with no salarySetsBreakdown —
+                // nothing was pro-rated there, so the gross IS the full month.
+                fullGross: fullMonthGross != null
+                    ? Math.round(fullMonthGross * 100) / 100
+                    : calculation.grossSalary,
+                // What these LOP days actually cost: taken out of the earnings when they are
+                // pro-rated, charged as a deduction when they are not. `grossIsProrated` is the
+                // engine's own flag (a breakdown exists), the same one its double-count guard
+                // reads — not "did we manage to price a full month", which is a narrower thing.
+                lopPayLost: fullMonthGross != null
+                    ? Math.max(0, Math.round((fullMonthGross - calculation.grossSalary) * 100) / 100)
+                    : (grossIsProrated ? 0 : Math.round((newAbsentDeduction || 0) * 100) / 100),
+                grossIsProrated,
+                salarySetDeductions: Math.round((structuredDeductions || 0) * 100) / 100,
+                manualAdjustmentAmount: adjustedManualAmount || 0,
+                structuredAdjustmentTotal: structuredAdjustmentTotal || 0,
+            },
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message || "Preview failed" });
+    }
+};
+
 export const HandleReviseSalary = async (req, res) => {
     try {
         const { calculationID, waivedDates } = req.body;
@@ -2243,14 +2438,14 @@ const processBulkReviseJob = async (jobId, rows, triggeredByReq) => {
         // Periodic flush so the progress bar moves during long batches.
         if ((i + 1) % 5 === 0) {
             await SalaryJob.findByIdAndUpdate(jobId, {
-                processed: updated, skipped, failed, errorLog: errors.slice(0, 200)
+                processed: updated, skipped, failed, errors: errors.slice(0, 200)
             }).catch(() => { });
         }
     }
 
     const status = failed === 0 ? 'Completed' : (updated > 0 ? 'PartialSuccess' : 'Failed');
     await SalaryJob.findByIdAndUpdate(jobId, {
-        status, processed: updated, skipped, failed, errorLog: errors.slice(0, 200), completedAt: new Date()
+        status, processed: updated, skipped, failed, errors: errors.slice(0, 200), completedAt: new Date()
     }).catch(() => { });
     console.log(`[BULK-REVISE][${jobId}] Done. Updated: ${updated}, Skipped: ${skipped}, Failed: ${failed}`);
 };
@@ -2649,15 +2844,42 @@ export const HandleLockSalary = async (req, res) => {
 // notify-on-lock in HandleLockSalary above. Only reaches employees whose salary for the given
 // month/year is already isLocked; everyone else in the resolved scope is silently skipped and
 // counted, not treated as an error — the caller is expected to lock first, this doesn't lock.
-// POST /api/v1/salary-calculation/send-payslips
+//
+// `periods` (optional): [{month, year}, ...] — lets HR send for a date range in one action
+// instead of once per month (Docs/PAYSLIP_TEMPLATE_SCOPE_AND_RANGE_SEND_PLAN.md §2 G2). When
+// omitted, falls back to the single `month`/`year` scalar — every existing caller (incl. the
+// mobile app, if it hits this route directly) keeps working unchanged. Each employee is only
+// ever told about the periods THEY actually have locked, never the full requested range.
+const MAX_BULK_SEND_PERIODS = 24;
 export const HandleBulkSendPayslip = async (req, res) => {
     try {
-        const { month, year, audience, departments = [], employees = [], teams = [], channels = {} } = req.body;
+        const { month, year, periods, audience, departments = [], employees = [], teams = [], channels = {} } = req.body;
         const organizationID = req.body.organizationID || req.ORGID;
 
+        // Sanitize + dedupe the requested periods. Falls back to the single month/year scalar
+        // when `periods` isn't sent at all — the pre-existing single-month contract.
+        const rawPeriods = Array.isArray(periods) && periods.length ? periods : (month && year ? [{ month, year }] : []);
+        const seen = new Set();
+        const effectivePeriods = [];
+        for (const p of rawPeriods) {
+            const m = parseInt(p?.month), y = parseInt(p?.year);
+            if (!m || m < 1 || m > 12 || !y || y < 2000 || y > 2100) continue;
+            const key = `${m}-${y}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            effectivePeriods.push({ month: m, year: y });
+        }
+        // Chronological order is NOT guaranteed by the caller (the frontend range-picker
+        // happens to send them in order, but nothing enforces that server-side) — sort so
+        // the rangeLabel's "first – last" below is a real min/max, not array position.
+        effectivePeriods.sort((a, b) => a.year - b.year || a.month - b.month);
+
         const VALID_AUDIENCES = ["Organization", "Department-Specific", "Employee-Specific", "Team-Specific"];
-        if (!month || !year || !VALID_AUDIENCES.includes(audience)) {
-            return res.status(400).json({ success: false, message: "month, year and a valid audience are required" });
+        if (!effectivePeriods.length || !VALID_AUDIENCES.includes(audience)) {
+            return res.status(400).json({ success: false, message: "At least one valid month/year and a valid audience are required" });
+        }
+        if (effectivePeriods.length > MAX_BULK_SEND_PERIODS) {
+            return res.status(400).json({ success: false, message: `Cannot send more than ${MAX_BULK_SEND_PERIODS} months in one request` });
         }
         if (!channels.email && !channels.notification) {
             return res.status(400).json({ success: false, message: "Select at least one channel (Email or Notification)" });
@@ -2709,31 +2931,52 @@ export const HandleBulkSendPayslip = async (req, res) => {
             audience, organizationID, departments: deptIds, employees: empIdsInput, teams: teamIds,
         });
         if (!employeeIds.length) {
-            return res.status(200).json({ success: true, sentCount: 0, skippedCount: 0, message: "No employees matched this scope" });
+            return res.status(200).json({ success: true, sentCount: 0, periodsSentCount: 0, skippedCount: 0, message: "No employees matched this scope" });
         }
 
         const lockedCalcs = await SalaryCalculation.find({
-            month, year, employee: { $in: employeeIds }, isLocked: true,
-        }).select("employee").lean();
+            employee: { $in: employeeIds }, isLocked: true,
+            $or: effectivePeriods.map(p => ({ month: p.month, year: p.year })),
+        }).select("employee month year").lean();
+        // Query result order isn't guaranteed chronological — sort so each employee's own
+        // period list (below) reads in order in their email, not DB-insertion order.
+        lockedCalcs.sort((a, b) => a.year - b.year || a.month - b.month);
 
-        const skippedCount = employeeIds.length - lockedCalcs.length;
-        if (!lockedCalcs.length) {
+        // Group by employee — each employee is only ever told about the periods THEY actually
+        // have locked, never the full requested range (someone might have 2 of 6 months locked).
+        const periodsByEmployee = new Map();
+        for (const c of lockedCalcs) {
+            const key = c.employee.toString();
+            if (!periodsByEmployee.has(key)) periodsByEmployee.set(key, []);
+            periodsByEmployee.get(key).push({ month: c.month, year: c.year });
+        }
+        const sentEmpIds = [...periodsByEmployee.keys()];
+        const skippedCount = employeeIds.length - sentEmpIds.length;
+        const periodsSentCount = lockedCalcs.length;
+
+        if (!sentEmpIds.length) {
             return res.status(200).json({
-                success: true, sentCount: 0, skippedCount,
-                message: "No locked salary slips found for this scope/month — lock payroll before sending",
+                success: true, sentCount: 0, periodsSentCount: 0, skippedCount,
+                message: "No locked salary slips found for this scope/period(s) — lock payroll before sending",
             });
         }
 
-        const sentEmpIds = [...new Set(lockedCalcs.map(c => c.employee.toString()))];
         const monthNames = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-        const monthName = monthNames[month] || `Month ${month}`;
+        const isMultiPeriod = effectivePeriods.length > 1;
+        // Notification body announces the REQUESTED range in general terms (one shared batch
+        // call to NotificationService.emit — it doesn't support a per-recipient body), not each
+        // employee's own matched subset; the email below is precise per employee since it's
+        // already sent one-by-one.
+        const rangeLabel = isMultiPeriod
+            ? `${effectivePeriods.length} months (${monthNames[effectivePeriods[0].month]} ${effectivePeriods[0].year} – ${monthNames[effectivePeriods[effectivePeriods.length - 1].month]} ${effectivePeriods[effectivePeriods.length - 1].year})`
+            : `${monthNames[effectivePeriods[0].month]} ${effectivePeriods[0].year}`;
 
         if (channels.notification) {
             const { default: NotificationService } = await import("../utils/NotificationService.js");
             await NotificationService.emit({
                 type: "salaryProcessed", orgID: organizationID,
-                title: "Salary Slip Available",
-                body: `Your salary slip for ${monthName} ${year} is available.`,
+                title: isMultiPeriod ? "Salary Slips Available" : "Salary Slip Available",
+                body: `Your salary slip${isMultiPeriod ? "s" : ""} for ${rangeLabel} ${isMultiPeriod ? "are" : "is"} available.`,
                 recipients: sentEmpIds.map(id => ({ user: id })),
                 link: "/salary-slips", priority: "normal",
             });
@@ -2750,10 +2993,13 @@ export const HandleBulkSendPayslip = async (req, res) => {
             // dispatch above follows the same rule for the same reason: an SMTP round trip per
             // recipient held the HTTP response open for a FULL MINUTE for a single employee in
             // practice (observed live). The response returns as soon as sends are kicked off.
+            // ONE email per employee even across a multi-month range — listing every period THEY
+            // have locked — not one email per (employee, period) pair, which would be spam.
             Promise.allSettled(
                 emps.filter(e => e.email).map(e => {
                     const name = [e.firstname, e.lastname].filter(Boolean).join(" ").trim() || "there";
-                    return emailService.sendSalarySlipReady({ to: e.email, name, month, year, loginUrl });
+                    const empPeriods = periodsByEmployee.get(e._id.toString());
+                    return emailService.sendSalarySlipReady({ to: e.email, name, periods: empPeriods, loginUrl });
                 })
             ).catch(() => {});
         }
@@ -2763,16 +3009,104 @@ export const HandleBulkSendPayslip = async (req, res) => {
         // (req.ORGID, oldData, or newData), so leaving this out would mean Admin-triggered
         // sends never get audited at all.
         logAction(req, "UPDATE", "SalaryCalculation", null, "SalaryCalculation", null,
-            { employeeIds: sentEmpIds, audience, channels },
-            `Bulk payslip send: ${monthName} ${year}, ${sentEmpIds.length} sent, ${skippedCount} skipped (not locked)${channels.email ? `, ${emailSkipped} without email on file` : ""}`,
+            { employeeIds: sentEmpIds, audience, channels, periods: effectivePeriods },
+            `Bulk payslip send: ${rangeLabel}, ${sentEmpIds.length} sent (${periodsSentCount} slip-periods), ${skippedCount} skipped (not locked for any requested period)${channels.email ? `, ${emailSkipped} without email on file` : ""}`,
             { organizationID });
 
         return res.status(200).json({
             success: true,
             sentCount: sentEmpIds.length,
+            periodsSentCount,
             skippedCount,
             emailSkipped: channels.email ? emailSkipped : undefined,
-            message: `Sent to ${sentEmpIds.length} employee(s)${skippedCount ? `, ${skippedCount} skipped (not locked)` : ""}`,
+            message: `Sent to ${sentEmpIds.length} employee(s)${skippedCount ? `, ${skippedCount} skipped (not locked for any requested period)` : ""}`,
+        });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+const MAX_BULK_DOWNLOAD_EMPLOYEES = 50;
+const MAX_BULK_DOWNLOAD_COMBOS = 60; // employees × periods — bounds client-side render time
+
+// Resolve which (employee, period) combinations HR's Bulk Download picker actually has a
+// LOCKED payslip for — needed because HandleGetSalarySlipData (the per-slip data/render
+// endpoint the frontend calls once per combination) never checks `isLocked` at all, so
+// without this the download could silently include draft numbers that can still change.
+// Also lets the frontend show an accurate "found N of M" count BEFORE spending real time
+// rendering PDFs client-side (no server-side payslip PDF generator exists — deliberate, see
+// Docs/PAYSLIP_TEMPLATE_ENGINE_PLAN.md — this endpoint only resolves WHICH combos exist,
+// the browser still renders each one).
+// POST /api/v1/salary-calculation/locked-slip-periods
+export const HandleGetLockedSlipPeriods = async (req, res) => {
+    try {
+        const { employeeIds, periods, organizationID: bodyOrgID } = req.body;
+        const organizationID = bodyOrgID || req.ORGID;
+        if (!organizationID) {
+            return res.status(400).json({ success: false, message: "Organization is required" });
+        }
+
+        const empIds = (Array.isArray(employeeIds) ? employeeIds : []).filter(Boolean);
+        if (!empIds.length) {
+            return res.status(400).json({ success: false, message: "Select at least one employee" });
+        }
+        if (empIds.length > MAX_BULK_DOWNLOAD_EMPLOYEES) {
+            return res.status(400).json({ success: false, message: `Cannot request more than ${MAX_BULK_DOWNLOAD_EMPLOYEES} employees at once` });
+        }
+
+        const seen = new Set();
+        const effectivePeriods = [];
+        for (const p of (Array.isArray(periods) ? periods : [])) {
+            const m = parseInt(p?.month), y = parseInt(p?.year);
+            if (!m || m < 1 || m > 12 || !y || y < 2000 || y > 2100) continue;
+            const key = `${m}-${y}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            effectivePeriods.push({ month: m, year: y });
+        }
+        if (!effectivePeriods.length) {
+            return res.status(400).json({ success: false, message: "At least one valid month/year is required" });
+        }
+        if (empIds.length * effectivePeriods.length > MAX_BULK_DOWNLOAD_COMBOS) {
+            return res.status(400).json({
+                success: false,
+                message: `Too many employee×month combinations requested (${empIds.length} employees × ${effectivePeriods.length} months). Narrow your selection to ${MAX_BULK_DOWNLOAD_COMBOS} or fewer combinations.`,
+            });
+        }
+
+        // Same org-tree boundary + membership validation HandleBulkSendPayslip's
+        // Employee-Specific branch already uses — reused, not re-derived.
+        if (req.ORGID) {
+            const allowedIds = new Set([...(await resolveScopedOrgIds(req))].map(String));
+            if (!allowedIds.has(organizationID.toString())) {
+                return res.status(403).json({ success: false, message: "Organization outside your scope" });
+            }
+        }
+        const allowedOrgSet = await buildAllowedOrgSet(organizationID);
+        const found = await Employee.find({ _id: { $in: empIds } }).select("_id organizationID").lean();
+        const deputedIDs = new Set((await deputedInEmployeeIDs([...allowedOrgSet])).map(id => id.toString()));
+        if (found.length !== empIds.length || !allBelongToOrgTree(found, allowedOrgSet, deputedIDs)) {
+            return res.status(403).json({ success: false, message: "One or more employees do not belong to the target organization tree" });
+        }
+
+        const lockedCalcs = await SalaryCalculation.find({
+            employee: { $in: empIds }, isLocked: true,
+            $or: effectivePeriods.map(p => ({ month: p.month, year: p.year })),
+        }).select("employee month year").lean();
+        lockedCalcs.sort((a, b) => a.year - b.year || a.month - b.month);
+
+        // PII_SECURITY_HARDENING_PLAN.md / EXCEL_EXPORT_HOW_IT_WORKS.md §8-§9's standing rule:
+        // a bulk export/download of salary data is logged the same as any other salary read,
+        // even though it "feels" read-only — this is the one point in the flow where the
+        // full requested scope is known server-side.
+        logAction(req, "READ", "SalaryCalculation", null, "SalaryCalculation", null,
+            { employeeIds: empIds, periods: effectivePeriods },
+            `Bulk payslip download: ${empIds.length} employee(s) × ${effectivePeriods.length} period(s) requested, ${lockedCalcs.length} locked slip(s) found`,
+            { organizationID });
+
+        return res.status(200).json({
+            success: true,
+            data: lockedCalcs.map(c => ({ employeeId: c.employee.toString(), month: c.month, year: c.year })),
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -3068,9 +3402,11 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
             }
 
             // 9. All Leaves for this org+month (once per org)
+            // Superset at the DB — the set that counts is per EMPLOYEE (their leave-policy
+            // org's mode), so it is narrowed when `empLeaves` is picked out below.
             const allLeaves = await Leave.find({
                 employee: { $in: empIds },
-                status: { $in: getOnLeaveStatuses(workingHoursConfig) },
+                status: { $in: ON_LEAVE_STATUSES },
                 $or: [
                     { startdate: { $gte: startDate, $lte: endDate } },
                     { enddate: { $gte: startDate, $lte: endDate } },
@@ -3232,6 +3568,14 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
                             existingCandidatesBulk[0] ||
                             null;
 
+                        // Which approval levels count as on-leave follows the LEAVE-POLICY org
+                        // (§3 `leavePolicyOwner`) — a different axis from the working org below.
+                        const empLeavePolicyOrgIDStr = String(empEffective?.leavePolicyOrgID || homeOrgID);
+                        if (!whcCache.has(empLeavePolicyOrgIDStr)) {
+                            whcCache.set(empLeavePolicyOrgIDStr, await WorkingHours.getActiveConfig(empLeavePolicyOrgIDStr));
+                        }
+                        const empOnLeaveStatuses = getOnLeaveStatuses(whcCache.get(empLeavePolicyOrgIDStr));
+
                         let empWHC = workingHoursConfig;
                         if (empIsDeputed && empWorkingOrgIDStr !== currentOrgID.toString()) {
                             if (!whcCache.has(empWorkingOrgIDStr)) {
@@ -3246,7 +3590,8 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
 
                         const allAttendanceRecords = attendanceMap.get(employee._id.toString()) || [];
                         const pendingAttendanceDates = (pendingAttendanceMap.get(employee._id.toString()) || []).map(r => r.date);
-                        const empLeaves = leaveMap.get(employee._id.toString()) || [];
+                        const empLeaves = (leaveMap.get(employee._id.toString()) || [])
+                            .filter(lv => empOnLeaveStatuses.includes(lv.status));
 
                         // Working days (no DB calls — uses pre-fetched data)
                         let { workingDays: totalWorkingDays, workingDates, weeklyOffs, weeklyOffDates, halfWeeklyOffDates, nonEmploymentDays, preEligibilityWeeklyOffDates } =
@@ -3300,6 +3645,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
                             pendingAttendanceDates,
                             resolveShift,
                             leaveRecords: empLeaves,
+                            onLeaveStatuses: empOnLeaveStatuses,
                             leaveTypesByName: bulkNameToLeaveType,
                             loans: eligibleLoans.filter(l => l.employee.toString() === employee._id.toString()),
                             incentiveDocs: incentiveDocsMap.get(employee._id.toString()) || [],
@@ -3426,7 +3772,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
                     processed: totalProcessed,
                     failed: totalFailed,
                     skipped: totalSkipped,
-                    errorLog: allErrors.slice(-50) // keep last 50 errors max
+                    errors: allErrors.slice(-50) // keep last 50 errors max
                 });
 
                 // Small yield between batches to not starve the event loop
@@ -3450,7 +3796,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
         processed: totalProcessed,
         failed: totalFailed,
         skipped: totalSkipped,
-        errorLog: allErrors.slice(-50),
+        errors: allErrors.slice(-50),
         completedAt: new Date()
     });
 
@@ -3461,7 +3807,7 @@ const processBulkSalaryJob = async (jobId, employees, orgIDs, month, year, trigg
 // Responds immediately with jobId, kicks off background processing
 export const HandleBulkCalculateSalary = async (req, res) => {
     try {
-        const { month, year, organizationID } = req.body;
+        const { month, year, organizationID, employeeIDs } = req.body;
 
         if (!month || !year) {
             return res.status(400).json({ success: false, message: 'month and year are required' });
@@ -3498,13 +3844,22 @@ export const HandleBulkCalculateSalary = async (req, res) => {
         }
 
         const monthStartDate = new Date(year, month - 1, 1);
+        // Multi-select "Employee" filter: narrow the batch to an explicit set instead of the
+        // whole org. Applied via `_id: {$in}` ANDed with the org-scope conditions below (never
+        // standalone), so it can only narrow — an id outside the caller's authorized org(s)
+        // simply matches nothing rather than granting access.
+        const hasEmployeeIdFilter = Array.isArray(employeeIDs) && employeeIDs.length > 0;
+
         // payrollApplicable:false (owners/directors who draw no salary) are excluded
         // here rather than in the list queries below — generation must not create a
         // ₹0 record for them, but any record they legitimately have from a period
         // when they WERE payrolled must stay visible in history.
         const empQuery = buildPayrollEmployeeQuery({
             monthStartDate,
-            extra: { organizationID: { $in: orgIDs } }
+            extra: {
+                organizationID: { $in: orgIDs },
+                ...(hasEmployeeIdFilter ? { _id: { $in: employeeIDs } } : {}),
+            }
         });
 
         // `deputations.*` is no longer populated (Phase 1) — org resolution for this batch
@@ -3521,11 +3876,14 @@ export const HandleBulkCalculateSalary = async (req, res) => {
         // into this run and computed under a different org. It also builds its month window
         // with Date.UTC, in the same code path the resolver uses (§12.7).
         const deputedEmployeeIDs = await payrollScopedEmployeeIDs(orgIDs, month, year);
+        const scopedDeputedEmployeeIDs = hasEmployeeIdFilter
+            ? deputedEmployeeIDs.filter(id => employeeIDs.map(String).includes(String(id)))
+            : deputedEmployeeIDs;
         const deputedFromOtherOrgs = await Employee.find(buildPayrollEmployeeQuery({
             monthStartDate,
             extra: {
                 organizationID: { $nin: orgIDs },
-                _id: { $in: deputedEmployeeIDs }
+                _id: { $in: scopedDeputedEmployeeIDs }
             }
         }))
             .populate('department', 'name ot_enabled')
@@ -3535,6 +3893,7 @@ export const HandleBulkCalculateSalary = async (req, res) => {
         for (const depEmp of deputedFromOtherOrgs) {
             if (!existingEmpIds.has(depEmp._id.toString())) employees.push(depEmp);
         }
+        await fillDeputedHostFields(employees);
 
         // Prevent calculation if employee's exitDate or lastWorkingDay is before the calculation month
         employees = employees.filter(emp => {
@@ -3626,7 +3985,7 @@ export const HandleGetBulkJobStatus = async (req, res) => {
                 failed: job.failed,
                 skipped: job.skipped || 0,
                 progressPercent,
-                errors: job.errorLog || [],
+                errors: job.errors || [],
                 startedAt: job.startedAt,
                 completedAt: job.completedAt
             }
@@ -3770,18 +4129,34 @@ export const HandleGetSalaryCalculations = async (req, res) => {
         const calculations = await SalaryCalculation.find(query)
             .populate({
                 path: 'employee',
-                select: 'firstname lastname empCode email department designation joiningDate gender maritalStatus bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber contactnumber',
+                select: 'firstname lastname empCode email department designation joiningDate gender maritalStatus bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber contactnumber costCenter jobGrade',
                 populate: [
                     { path: 'department', select: 'name' },
-                    { path: 'designation', select: 'name' }
+                    { path: 'designation', select: 'name' },
+                    { path: 'jobGrade', select: 'level' },
                 ]
             })
             .sort({ year: -1, month: -1, createdAt: -1 });
 
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — Session 2 re-audit resolved this
+        // as a real Category C gap (populated employee carries full PII into an HR/Admin-facing
+        // salary-calculations list). Verified maskResponseData against a real hydrated
+        // SalaryCalculation with a populated employee sub-document before trusting this — the
+        // nested-populate case wasn't covered by the earlier .lean() tests.
+        // ABAC (department/cost-center/salary-band) masked PER ROW using each row's OWN
+        // employee — maskResponseData matches by field name anywhere in the tree, so passing the
+        // whole `calc` (not just calc.employee) into it correctly reaches BOTH the nested
+        // employee's PAN/Aadhaar/bank fields AND the top-level salary figures (grossSalary,
+        // netPay, ...) in one pass when band-visibility applies.
+        const maskingContext = await resolveMaskingContext(req);
+        const data = calculations.map(calc =>
+            maskResponseData(calc, resolveMaskedFieldsForEmployee(maskingContext, calc.employee))
+        );
+
         return res.status(200).json({
             success: true,
             message: "Salary calculations retrieved successfully",
-            data: calculations
+            data
         });
 
     } catch (error) {
@@ -3827,30 +4202,30 @@ export const HandleGetSalaryCalculations = async (req, res) => {
 // };
 
 // Get all salary calculations with filters
-export const HandleGetAllCalculations = async (req, res) => {
-    try {
-        const { month, year, employeeID, organizationID } = req.query;
+// Shared by HandleGetAllCalculations (JSON list) and HandleExportRegisterOfPayment (server-side
+// Excel) — both need the exact same org-scoped, deputation-aware calculation set. Duplicating this
+// query-building would risk the two silently drifting (e.g. the export showing employees the list
+// view correctly excludes) — see the org-scope/deputation comments inline for why each piece exists.
+const fetchAllCalculationsForRequest = async (req) => {
+    const { month, year, employeeID, employeeIDs, organizationID } = req.query;
 
-        // The REQUESTED org wins over the caller's own org, so picking a child entity in the
-        // filter actually narrows the list. `req.ORGID || organizationID` had it backwards:
-        // an HR pinned to the group org expanded to group + every child on every selection,
-        // so choosing a child still listed its siblings' employees.
-        //
-        // Narrowing only — the requested org must sit inside the caller's own hierarchy, or
-        // this becomes a way to read another tenant's payroll by guessing an id.
-        const requestedOrg = organizationID && organizationID !== "all" ? String(organizationID) : null;
-        if (requestedOrg && req.ORGID) {
-            // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
-            const allowed = [...(await resolveScopedOrgIds(req))];
-            if (!allowed.includes(requestedOrg)) {
-                return res.status(403).json({
-                    success: false,
-                    message: "You are not authorized to view this organization's payroll",
-                });
-            }
+    // The REQUESTED org wins over the caller's own org, so picking a child entity in the
+    // filter actually narrows the list. `req.ORGID || organizationID` had it backwards:
+    // an HR pinned to the group org expanded to group + every child on every selection,
+    // so choosing a child still listed its siblings' employees.
+    //
+    // Narrowing only — the requested org must sit inside the caller's own hierarchy, or
+    // this becomes a way to read another tenant's payroll by guessing an id.
+    const requestedOrg = organizationID && organizationID !== "all" ? String(organizationID) : null;
+    if (requestedOrg && req.ORGID) {
+        // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
+        const allowed = [...(await resolveScopedOrgIds(req))];
+        if (!allowed.includes(requestedOrg)) {
+            return { error: { status: 403, message: "You are not authorized to view this organization's payroll" } };
         }
+    }
 
-        const query = {};
+    const query = {};
 
         // Org scope matches on EITHER axis. A deputized employee's calc is stored under the
         // billing org, so scoping on organizationID alone makes it invisible from the home org
@@ -3933,13 +4308,31 @@ export const HandleGetAllCalculations = async (req, res) => {
             }
         }
 
+        // Explicit multi-employee narrowing (the Employee filter's multi-select) — INTERSECTS
+        // with whatever query.employee already resolved to above, never widens it, so this can't
+        // be used to reach outside the org scope already enforced.
+        if (employeeIDs) {
+            const requested = String(employeeIDs).split(',').map(s => s.trim()).filter(Boolean);
+            if (requested.length) {
+                const requestedSet = new Set(requested);
+                if (Array.isArray(query.employee?.$in)) {
+                    query.employee = { $in: query.employee.$in.filter(id => requestedSet.has(String(id))) };
+                } else if (query.employee) {
+                    if (!requestedSet.has(String(query.employee))) query.employee = { $in: [] };
+                } else {
+                    query.employee = { $in: requested };
+                }
+            }
+        }
+
         const calculations = await SalaryCalculation.find(query)
             .populate({
                 path: 'employee',
-                select: 'firstname lastname empCode email department designation organizationID compOffBalance',
+                select: 'firstname lastname empCode email department designation organizationID compOffBalance joiningDate uanNumber esiNumber',
                 populate: [
                     { path: 'department', select: 'name' },
-                    { path: 'designation', select: 'name' }
+                    { path: 'designation', select: 'name' },
+                    { path: 'organizationID', select: 'name' }
                 ]
             })
             .populate('homeOrganizationID', 'name')
@@ -3994,11 +4387,135 @@ export const HandleGetAllCalculations = async (req, res) => {
             return c;
         });
 
+        return { calculations: healed, requestedOrg };
+};
+
+export const HandleGetAllCalculations = async (req, res) => {
+    try {
+        const { calculations, error } = await fetchAllCalculationsForRequest(req);
+        if (error) return res.status(error.status).json({ success: false, message: error.message });
+
         return res.status(200).json({
             success: true,
             message: "Salary calculations retrieved successfully",
-            data: healed
+            data: calculations
         });
+
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+// Server-side "Register of Payment" export — same shape/branding as the frontend's client-side
+// exportRegisterOfPayment (DigitalBrandAI.Hrms.Frontend/src/utils/excelExport.js), which stays in place as
+// a fallback for when this endpoint is unreachable (see that file's header comment). Reuses
+// fetchAllCalculationsForRequest so the exported rows are exactly what the on-screen grid shows —
+// same org scope, same deputation handling, same grossSalary healing.
+export const HandleExportRegisterOfPayment = async (req, res) => {
+    try {
+        const { month, year, organizationID } = req.query;
+        const { calculations, error, requestedOrg } = await fetchAllCalculationsForRequest(req);
+        if (error) return res.status(error.status).json({ success: false, message: error.message });
+        if (!calculations.length) {
+            return res.status(404).json({ success: false, message: "No calculation data found for this period." });
+        }
+
+        // Resolve org details for "Name of the Establishment" — the requested org wins (already
+        // authorized above); otherwise the caller's own org (HR), else "All Organizations" (Admin
+        // with no filter picked). Mirrors SalaryCalculationPage.jsx's handleExport precedence.
+        const resolveOrgId = requestedOrg || req.ORGID || null;
+        const orgDoc = resolveOrgId
+            ? await Organization.findById(resolveOrgId).select('name Address location').lean()
+            : null;
+        const orgName = orgDoc?.name || "All Organizations";
+        const orgAddress = orgDoc?.Address || orgDoc?.location?.address || "";
+
+        const otEnabled = orgDoc?._id
+            ? !!(await WorkingHours.findOne({ organizationID: orgDoc._id }).select('overtimeEnabled').lean())?.overtimeEnabled
+            : false;
+
+        // Dynamic earning/deduction columns — union of salarySetsBreakdown entries actually present
+        // across these rows, same source the frontend's dynamicComponents memo reads from.
+        const earningNames = new Set();
+        const deductionNames = new Set();
+        calculations.forEach(c => {
+            (c.salarySetsBreakdown || []).forEach(s => {
+                if (!s?.name) return;
+                if (String(s.type).toLowerCase() === 'earning') earningNames.add(s.name);
+                else if (String(s.type).toLowerCase() === 'deduction') deductionNames.add(s.name);
+            });
+        });
+        const earningList = [...earningNames];
+        const deductionList = [...deductionNames];
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+        const data = calculations.map((calc, idx) => {
+            const emp = calc.employee || {};
+            const rowData = {
+                sno: idx + 1,
+                code: emp.empCode || "N/A",
+                name: `${emp.firstname || ""}${emp.lastname ? ' ' + emp.lastname : ''}`.trim(),
+                desig: emp.designation?.name || "N/A",
+                esi: emp.esiNumber || "N/A",
+                uan: emp.uanNumber || "N/A",
+                doj: emp.joiningDate ? new Date(emp.joiningDate).toLocaleDateString('en-IN') : "N/A",
+                w_days: calc.totalWorkingDays,
+                w_off: calc.weeklyOffs,
+                hld: calc.publicHolidays || 0,
+                leaves: calc.approvedLeaveDays,
+                paid_days: Math.max(0, calc.totalDaysInMonth - calc.absentDays),
+                ...(otEnabled ? {
+                    ot_hrs: round2(calc.overtimeHours),
+                    ot_pay: round2(calc.overtimePay),
+                } : {}),
+                extra_pay: round2((calc.weeklyOffWorkingPay || 0) + (calc.holidayWorkingPay || 0)),
+                incentive: round2(calc.incentiveAmount),
+                loan_ded: round2(calc.loanDeduction),
+                other_ded: round2(calc.latePenaltyDeduction),
+                total_ded: round2(calc.totalDeductions),
+                net_pay: round2(calc.finalPayableSalary),
+                org_name: emp.organizationID?.name || "N/A",
+                signature: "",
+            };
+
+            earningList.forEach(name => {
+                const found = calc.salarySetsBreakdown?.find(s => s.name === name);
+                rowData[`earn_${name}`] = found ? round2(found.amount) : 0;
+            });
+            rowData.total_earn = round2(
+                (calc.netPay || 0) + (calc.weeklyOffWorkingPay || 0) + (calc.holidayWorkingPay || 0) +
+                (calc.incentiveAmount || 0) + (calc.overtimePay || 0)
+            );
+
+            deductionList.forEach(name => {
+                const found = calc.salarySetsBreakdown?.find(s => s.name === name);
+                rowData[`ded_${name}`] = found ? round2(found.amount) : 0;
+            });
+
+            return rowData;
+        });
+
+        const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        const monthLabel = MONTHS[(parseInt(month, 10) || 1) - 1] || "";
+        const wagePeriod = `${monthLabel}-${year || ""}`;
+
+        const workbook = buildRegisterOfPaymentWorkbook({
+            data,
+            earnings: earningList,
+            deductions: deductionList,
+            orgDetails: { name: orgName, address: orgAddress },
+            wagePeriod,
+            otEnabled,
+        });
+
+        const fileName = `Register_of_Payment_${orgName.replace(/\s+/g, '_')}_${wagePeriod}.xlsx`;
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        await workbook.xlsx.write(res);
+        return res.end();
 
     } catch (error) {
         return res.status(500).json({

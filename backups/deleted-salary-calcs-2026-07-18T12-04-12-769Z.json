@@ -1,0 +1,1601 @@
+[
+  {
+    "_id": "6a1ab3187bfc712e1f3dd603",
+    "employee": "6930270f42c84574fb3d14d1",
+    "homeOrganizationID": "69030f8c35e719864a89ca98",
+    "billingOrganizationID": null,
+    "isDeputed": false,
+    "month": 5,
+    "year": 2026,
+    "totalDaysInMonth": 31,
+    "weeklyOffs": 7,
+    "publicHolidays": 0,
+    "totalWorkingDays": 24,
+    "presentDays": 24,
+    "approvedLeaveDays": 0,
+    "absentDays": 0,
+    "halfDayCount": 0,
+    "netPay": 51750,
+    "perDaySalary": 1669.3548387096773,
+    "hourlyRate": 185.48387096774192,
+    "deduction": 0,
+    "overtimeHours": 0,
+    "overtimePay": 0,
+    "weeklyOffWorkingDays": 0,
+    "weeklyOffWorkingPay": 0,
+    "holidayWorkingDays": 1,
+    "holidayWorkingPay": 0,
+    "lateDaysCount": 0,
+    "latePenaltyOccurrences": 0,
+    "latePenaltySets": [],
+    "latePenaltyDeduction": 0,
+    "waivedLatePenalty": false,
+    "waivedLatePenaltySets": 0,
+    "loanDeduction": 0,
+    "loanBreakdown": [],
+    "overtimeBreakdown": [],
+    "incentiveAmount": 0,
+    "incentiveBreakdown": [],
+    "finalPayableSalary": 51750,
+    "shiftInfo": "698c049aa15ebe9cb901f8c0",
+    "salarySetsBreakdown": [
+      {
+        "set": "690894c45f3ff1af06e7edef",
+        "name": "HRA",
+        "type": "Earning",
+        "amount": 15525,
+        "masterValue": 15525,
+        "_id": "6a2648c577cf2cbe6b0da4b6"
+      },
+      {
+        "set": "690894b85f3ff1af06e7edeb",
+        "name": "Basic Pay",
+        "type": "Earning",
+        "amount": 36225,
+        "masterValue": 36225,
+        "_id": "6a2648c577cf2cbe6b0da4b7"
+      }
+    ],
+    "attendanceDates": [
+      "2026-05-01T00:00:00.000Z",
+      "2026-05-02T00:00:00.000Z",
+      "2026-05-04T00:00:00.000Z",
+      "2026-05-05T00:00:00.000Z",
+      "2026-05-06T00:00:00.000Z",
+      "2026-05-07T00:00:00.000Z",
+      "2026-05-08T00:00:00.000Z",
+      "2026-05-11T00:00:00.000Z",
+      "2026-05-12T00:00:00.000Z",
+      "2026-05-13T00:00:00.000Z",
+      "2026-05-14T00:00:00.000Z",
+      "2026-05-15T00:00:00.000Z",
+      "2026-05-16T00:00:00.000Z",
+      "2026-05-18T00:00:00.000Z",
+      "2026-05-19T00:00:00.000Z",
+      "2026-05-20T00:00:00.000Z",
+      "2026-05-21T00:00:00.000Z",
+      "2026-05-22T00:00:00.000Z",
+      "2026-05-25T00:00:00.000Z",
+      "2026-05-26T00:00:00.000Z",
+      "2026-05-27T00:00:00.000Z",
+      "2026-05-28T00:00:00.000Z",
+      "2026-05-29T00:00:00.000Z",
+      "2026-05-30T00:00:00.000Z"
+    ],
+    "leaveDates": [],
+    "absentDates": [],
+    "halfDayAbsentDates": [],
+    "waivedDeductionDates": [],
+    "holidayDates": [],
+    "optionalHolidayDates": [
+      "2026-05-28T00:00:00.000Z"
+    ],
+    "weeklyOffDates": [
+      "2026-05-02T18:30:00.000Z",
+      "2026-05-08T18:30:00.000Z",
+      "2026-05-09T18:30:00.000Z",
+      "2026-05-16T18:30:00.000Z",
+      "2026-05-22T18:30:00.000Z",
+      "2026-05-23T18:30:00.000Z",
+      "2026-05-30T18:30:00.000Z"
+    ],
+    "pendingAttendanceDates": [],
+    "attendanceDetails": [
+      {
+        "date": "2026-05-01T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-01T03:12:29.695Z",
+            "checkOut": "2026-05-01T12:30:33.859Z",
+            "location": "28.479363905406615, 77.09074201262884",
+            "device": "ios 26.4.1",
+            "_id": "69f41a1dd000ce0597e9502b"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da483"
+      },
+      {
+        "date": "2026-05-02T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-02T03:08:06.301Z",
+            "checkOut": "2026-05-02T07:11:12.299Z",
+            "location": "28.479374403593127, 77.0907448348298",
+            "device": "ios 26.4.1",
+            "_id": "69f56a9674b673066bd59ac5"
+          },
+          {
+            "checkIn": "2026-05-02T07:12:36.549Z",
+            "checkOut": "2026-05-02T07:27:26.797Z",
+            "location": "28.397640123828303, 77.07177706650286",
+            "device": "ios 26.4.1",
+            "_id": "69f5a3e474b673066bd70b2e"
+          },
+          {
+            "checkIn": "2026-05-02T09:25:50.155Z",
+            "checkOut": "2026-05-02T12:51:27.494Z",
+            "location": "28.39788419353394, 77.0716750463332",
+            "device": "ios 26.4.1",
+            "_id": "69f5c31ee532e35cedf3324e"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da485"
+      },
+      {
+        "date": "2026-05-04T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-04T03:19:00.000Z",
+            "checkOut": "2026-05-04T12:41:00.000Z",
+            "location": "28.4791093, 77.0907630",
+            "device": null,
+            "_id": "69f81436c41d234828e65790"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da489"
+      },
+      {
+        "date": "2026-05-05T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-05T03:19:31.815Z",
+            "checkOut": "2026-05-05T12:36:49.083Z",
+            "location": "28.479333205393655, 77.09073678136902",
+            "device": "ios 26.4.1",
+            "_id": "69f961c3c2319977c993e769"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da48b"
+      },
+      {
+        "date": "2026-05-06T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-06T03:13:00.000Z",
+            "checkOut": "2026-05-06T12:37:17.714Z",
+            "location": "28.4791093, 77.0907630",
+            "device": null,
+            "_id": "69fab7db5f515c6b7de02369"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da48d"
+      },
+      {
+        "date": "2026-05-07T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-07T03:13:04.978Z",
+            "checkOut": "2026-05-07T12:34:37.980Z",
+            "location": "28.479195882376118, 77.09079427455254",
+            "device": "ios 26.4.1",
+            "_id": "69fc0340f426242c09c5be6a"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da48f"
+      },
+      {
+        "date": "2026-05-08T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-08T03:18:40.134Z",
+            "checkOut": "2026-05-08T12:30:30.909Z",
+            "location": "28.47933312068749, 77.09078697428471",
+            "device": "ios 26.4.1",
+            "_id": "69fd561016c67f850d255991"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da491"
+      },
+      {
+        "date": "2026-05-11T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-11T03:12:43.578Z",
+            "checkOut": "2026-05-11T12:33:00.000Z",
+            "location": "28.479356475845044, 77.09089720449923",
+            "device": "ios 26.4.1",
+            "_id": "6a0151d7647deb99c4aca068"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da493"
+      },
+      {
+        "date": "2026-05-12T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-12T03:17:00.000Z",
+            "checkOut": "2026-05-12T12:37:39.124Z",
+            "location": "28.4792020, 77.0907167",
+            "device": null,
+            "_id": "6a029f3f1613d23ed22a18ff"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da495"
+      },
+      {
+        "date": "2026-05-13T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-13T03:19:00.000Z",
+            "checkOut": "2026-05-13T12:38:00.000Z",
+            "location": "28.4791577, 77.0907890",
+            "device": null,
+            "_id": "6a03ee636aa6f0a064a865d3"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da497"
+      },
+      {
+        "date": "2026-05-14T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-14T03:04:15.858Z",
+            "checkOut": "2026-05-14T12:39:00.000Z",
+            "location": "28.479240656501194, 77.0907375173477",
+            "device": "ios 26.4.1",
+            "_id": "6a053baf2b6e6839cd7d220f"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da499"
+      },
+      {
+        "date": "2026-05-15T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-15T03:05:38.985Z",
+            "checkOut": "2026-05-15T12:30:43.688Z",
+            "location": "28.479244741678187, 77.09074534368398",
+            "device": "ios 26.4.1",
+            "_id": "6a068d82ed30a72a0102ee77"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da49b"
+      },
+      {
+        "date": "2026-05-16T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-16T02:58:14.300Z",
+            "checkOut": "2026-05-16T12:34:35.000Z",
+            "location": "28.479264157486732, 77.09081816574418",
+            "device": "ios 26.4.1",
+            "_id": "6a07dd46aa8288a1cf84bdc5"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da49d"
+      },
+      {
+        "date": "2026-05-18T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-18T03:16:29.000Z",
+            "checkOut": "2026-05-18T09:07:28.738Z",
+            "location": "28.4792066, 77.0902853",
+            "device": null,
+            "_id": "6a0a87eb0a7b1cbbd9bad831"
+          },
+          {
+            "checkIn": "2026-05-18T09:08:29.105Z",
+            "checkOut": "2026-05-18T12:36:14.000Z",
+            "location": "28.47920897901122, 77.09083774911026",
+            "device": "ios 26.4.1",
+            "_id": "6a0ad70d168bd9a4b0953e7c"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da49f"
+      },
+      {
+        "date": "2026-05-19T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-19T03:13:12.000Z",
+            "checkOut": "2026-05-19T12:36:04.000Z",
+            "location": "28.4791440, 77.0908898",
+            "device": null,
+            "_id": "6a0bd850b486c66c9f612193"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4a2"
+      },
+      {
+        "date": "2026-05-20T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-20T03:19:15.000Z",
+            "checkOut": "2026-05-20T12:33:59.000Z",
+            "location": "28.4791078, 77.0907601",
+            "device": null,
+            "_id": "6a0d2b70f397178c1032e363"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4a4"
+      },
+      {
+        "date": "2026-05-21T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-21T03:24:43.000Z",
+            "checkOut": "2026-05-21T12:33:58.206Z",
+            "location": "28.4793668, 77.0907815",
+            "device": null,
+            "_id": "6a0e7e10c19a03b76646c8b7"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4a6"
+      },
+      {
+        "date": "2026-05-22T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-22T03:14:01.000Z",
+            "checkOut": "2026-05-22T12:32:57.813Z",
+            "location": "28.4793360, 77.0906898",
+            "device": null,
+            "_id": "6a0fcd28c4c57c8fdc1f67fd"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4a8"
+      },
+      {
+        "date": "2026-05-25T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-25T03:30:23.000Z",
+            "checkOut": "2026-05-25T12:38:12.516Z",
+            "location": "28.4794882, 77.0909946",
+            "device": null,
+            "_id": "6a13c93e564ddbd1928babfd"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4aa"
+      },
+      {
+        "date": "2026-05-26T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-26T03:19:31.000Z",
+            "checkOut": "2026-05-26T12:33:51.452Z",
+            "location": "28.4789373, 77.0907588",
+            "device": null,
+            "_id": "6a1512ce6b4d29a773ee56e8"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4ac"
+      },
+      {
+        "date": "2026-05-27T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-27T03:13:16.000Z",
+            "checkOut": "2026-05-27T12:36:24.000Z",
+            "location": "28.4792864, 77.0905801",
+            "device": null,
+            "_id": "6a16642d6b4d29a773f04c10"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4ae"
+      },
+      {
+        "date": "2026-05-28T00:00:00.000Z",
+        "status": "Leave-Adjust",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-28T03:08:37.073Z",
+            "checkOut": "2026-05-28T10:28:11.305Z",
+            "location": "28.479527375221267, 77.09076033092795",
+            "device": "ios 26.4.1",
+            "_id": "6a17b1b5968a5b7d6339b585"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4b0"
+      },
+      {
+        "date": "2026-05-29T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-29T03:17:01.584Z",
+            "checkOut": "2026-05-29T12:36:08.572Z",
+            "location": "28.479399039672575, 77.09078189806908",
+            "device": "ios 26.4.1",
+            "_id": "6a19052d2054ae390a77a2fc"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4b2"
+      },
+      {
+        "date": "2026-05-30T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-05-30T03:17:55.000Z",
+            "checkOut": "2026-05-30T12:38:06.000Z",
+            "location": "28.4788060, 77.0906153",
+            "device": null,
+            "_id": "6a1a5a9db272ac16e5841113"
+          }
+        ],
+        "_id": "6a2648c577cf2cbe6b0da4b4"
+      }
+    ],
+    "grossSalary": 51750,
+    "totalEarnings": 51750,
+    "totalDeductions": 0,
+    "autoLeaveDays": 0,
+    "lopDays": 0,
+    "lopDates": [],
+    "autoLeaveBreakdown": [],
+    "manualAdjustmentAmount": 0,
+    "manualAdjustmentReason": "",
+    "arrearAmount": 0,
+    "reimbursementAmount": 0,
+    "taxableReimbursementAmount": 0,
+    "reimbursementBreakdown": [],
+    "isLocked": false,
+    "lockedAt": null,
+    "lockedBy": null,
+    "isRevised": false,
+    "isHold": false,
+    "holdReason": "",
+    "heldBy": null,
+    "heldByModel": "",
+    "heldAt": null,
+    "holdReleasedBy": null,
+    "holdReleasedByModel": "",
+    "holdReleasedAt": null,
+    "adjustments": [],
+    "organizationID": "69030f8c35e719864a89ca98",
+    "statutory": {
+      "pfEmployee": 0,
+      "pfEmployer": 0,
+      "pfAdminCharges": 0,
+      "pfEDLI": 0,
+      "esiEmployee": 0,
+      "esiEmployer": 0,
+      "esiExempt": true,
+      "pt": 0,
+      "tds": 0,
+      "totalEmployeeStatutory": 0,
+      "totalEmployerStatutory": 0
+    },
+    "revisionInfo": {
+      "revisionID": null,
+      "effectiveFrom": null,
+      "oldCTC": 0,
+      "newCTC": 0,
+      "daysAtOld": 0,
+      "daysAtNew": 0
+    },
+    "prorateInfo": {
+      "reason": "",
+      "paidDays": 0,
+      "daysInMonth": 0,
+      "joinedOn": null,
+      "exitedOn": null
+    },
+    "holdHistory": [],
+    "createdAt": "2026-05-30T09:51:20.578Z",
+    "updatedAt": "2026-06-08T04:44:53.119Z",
+    "__v": 0
+  },
+  {
+    "_id": "69ce55db5e273ab81f772287",
+    "month": 4,
+    "employee": "69abb9dd8875f971fc90d1fa",
+    "organizationID": "698f07e67a99ffd2c1f60a36",
+    "year": 2026,
+    "__v": 0,
+    "absentDates": [
+      "2026-03-31T18:30:00.000Z",
+      "2026-04-01T18:30:00.000Z",
+      "2026-04-02T18:30:00.000Z",
+      "2026-04-05T18:30:00.000Z",
+      "2026-04-06T18:30:00.000Z",
+      "2026-04-07T18:30:00.000Z",
+      "2026-04-08T18:30:00.000Z",
+      "2026-04-09T18:30:00.000Z",
+      "2026-04-12T18:30:00.000Z",
+      "2026-04-13T18:30:00.000Z",
+      "2026-04-14T18:30:00.000Z",
+      "2026-04-15T18:30:00.000Z",
+      "2026-04-16T18:30:00.000Z",
+      "2026-04-19T18:30:00.000Z",
+      "2026-04-20T18:30:00.000Z",
+      "2026-04-21T18:30:00.000Z",
+      "2026-04-22T18:30:00.000Z",
+      "2026-04-23T18:30:00.000Z",
+      "2026-04-26T18:30:00.000Z",
+      "2026-04-27T18:30:00.000Z",
+      "2026-04-28T18:30:00.000Z",
+      "2026-04-29T18:30:00.000Z",
+      "2026-04-04T00:00:00.000Z",
+      "2026-04-05T00:00:00.000Z",
+      "2026-04-11T00:00:00.000Z",
+      "2026-04-12T00:00:00.000Z",
+      "2026-04-18T00:00:00.000Z",
+      "2026-04-19T00:00:00.000Z",
+      "2026-04-25T00:00:00.000Z",
+      "2026-04-26T00:00:00.000Z"
+    ],
+    "absentDays": 30,
+    "adjustments": [],
+    "approvedLeaveDays": 0,
+    "attendanceDates": [],
+    "attendanceDetails": [],
+    "autoLeaveBreakdown": [],
+    "autoLeaveDays": 0,
+    "billingOrganizationID": null,
+    "createdAt": "2026-04-02T11:41:15.344Z",
+    "deduction": 50000,
+    "finalPayableSalary": 0,
+    "grossSalary": 0,
+    "halfDayAbsentDates": [],
+    "halfDayCount": 0,
+    "holdReason": "",
+    "holidayDates": [],
+    "holidayWorkingDays": 0,
+    "holidayWorkingPay": 0,
+    "hourlyRate": 185.1851851851852,
+    "incentiveAmount": 0,
+    "isDeputed": false,
+    "isHold": false,
+    "lateDaysCount": 0,
+    "latePenaltyDeduction": 0,
+    "latePenaltyOccurrences": 0,
+    "latePenaltySets": [],
+    "leaveDates": [],
+    "loanBreakdown": [],
+    "loanDeduction": 19583.33,
+    "lopDates": [],
+    "lopDays": 0,
+    "manualAdjustmentAmount": 0,
+    "manualAdjustmentReason": "",
+    "netPay": 50000,
+    "optionalHolidayDates": [],
+    "overtimeBreakdown": [],
+    "overtimeHours": 0,
+    "overtimePay": 0,
+    "pendingAttendanceDates": [],
+    "perDaySalary": 1666.6666666666667,
+    "presentDays": 0,
+    "publicHolidays": 0,
+    "salarySetsBreakdown": [
+      {
+        "set": "698f0b557a99ffd2c1f60b5f",
+        "name": "Basic Pay",
+        "type": "Earning",
+        "amount": 0,
+        "masterValue": 35000,
+        "_id": "69ce55db6b5eaf105d35cef6"
+      },
+      {
+        "set": "698f0b617a99ffd2c1f60b66",
+        "name": "HRA",
+        "type": "Earning",
+        "amount": 0,
+        "masterValue": 7500,
+        "_id": "69ce55db6b5eaf105d35cef7"
+      },
+      {
+        "set": "698f0b767a99ffd2c1f60b6d",
+        "name": "Direct Allowances",
+        "type": "Earning",
+        "amount": 0,
+        "masterValue": 7500,
+        "_id": "69ce55db6b5eaf105d35cef8"
+      }
+    ],
+    "shiftInfo": "699c25c8f88bde5f1efab8cd",
+    "totalDaysInMonth": 30,
+    "totalDeductions": 69583.33,
+    "totalEarnings": 0,
+    "totalWorkingDays": 22,
+    "updatedAt": "2026-04-02T11:41:15.344Z",
+    "waivedDeductionDates": [],
+    "waivedLatePenalty": false,
+    "waivedLatePenaltySets": 0,
+    "weeklyOffDates": [
+      "2026-04-03T18:30:00.000Z",
+      "2026-04-04T18:30:00.000Z",
+      "2026-04-10T18:30:00.000Z",
+      "2026-04-11T18:30:00.000Z",
+      "2026-04-17T18:30:00.000Z",
+      "2026-04-18T18:30:00.000Z",
+      "2026-04-24T18:30:00.000Z",
+      "2026-04-25T18:30:00.000Z"
+    ],
+    "weeklyOffWorkingDays": 0,
+    "weeklyOffWorkingPay": 0,
+    "weeklyOffs": 8
+  },
+  {
+    "_id": "69d4ed5d72a357a36f4670e8",
+    "year": 2026,
+    "organizationID": "6989a7aaa2419f066d90fb1f",
+    "employee": "6989c6cb4986cce6ffea1fcf",
+    "month": 4,
+    "__v": 1,
+    "absentDates": [
+      "2026-04-01T00:00:00.000Z",
+      "2026-04-02T00:00:00.000Z",
+      "2026-04-03T00:00:00.000Z",
+      "2026-04-04T00:00:00.000Z",
+      "2026-04-06T00:00:00.000Z",
+      "2026-04-07T00:00:00.000Z",
+      "2026-04-08T00:00:00.000Z",
+      "2026-04-09T00:00:00.000Z",
+      "2026-04-10T00:00:00.000Z",
+      "2026-04-11T00:00:00.000Z",
+      "2026-04-13T00:00:00.000Z",
+      "2026-04-14T00:00:00.000Z",
+      "2026-04-15T00:00:00.000Z",
+      "2026-04-16T00:00:00.000Z",
+      "2026-04-17T00:00:00.000Z",
+      "2026-04-18T00:00:00.000Z",
+      "2026-04-20T00:00:00.000Z",
+      "2026-04-21T00:00:00.000Z",
+      "2026-04-22T00:00:00.000Z",
+      "2026-04-23T00:00:00.000Z",
+      "2026-04-24T00:00:00.000Z",
+      "2026-04-25T00:00:00.000Z",
+      "2026-04-27T00:00:00.000Z",
+      "2026-04-28T00:00:00.000Z",
+      "2026-04-29T00:00:00.000Z",
+      "2026-04-30T00:00:00.000Z",
+      "2026-04-05T00:00:00.000Z",
+      "2026-04-12T00:00:00.000Z",
+      "2026-04-19T00:00:00.000Z",
+      "2026-04-26T00:00:00.000Z"
+    ],
+    "absentDays": 0,
+    "adjustments": [],
+    "approvedLeaveDays": 0,
+    "attendanceDates": [],
+    "attendanceDetails": [],
+    "autoLeaveBreakdown": [],
+    "autoLeaveDays": 0,
+    "billingOrganizationID": null,
+    "createdAt": "2026-04-07T11:41:17.263Z",
+    "deduction": 0.1,
+    "finalPayableSalary": 99999.9,
+    "grossSalary": 100000,
+    "halfDayAbsentDates": [],
+    "halfDayCount": 0,
+    "holdReason": "",
+    "holidayDates": [],
+    "holidayWorkingDays": 0,
+    "holidayWorkingPay": 0,
+    "hourlyRate": 833.3333333333334,
+    "incentiveAmount": 0,
+    "isDeputed": false,
+    "isHold": false,
+    "lateDaysCount": 0,
+    "latePenaltyDeduction": 0,
+    "latePenaltyOccurrences": 0,
+    "latePenaltySets": [],
+    "leaveDates": [],
+    "loanBreakdown": [],
+    "loanDeduction": 0,
+    "lopDates": [],
+    "lopDays": 0,
+    "manualAdjustmentAmount": 0,
+    "manualAdjustmentReason": "",
+    "netPay": 250000,
+    "optionalHolidayDates": [],
+    "overtimeBreakdown": [],
+    "overtimeHours": 0,
+    "overtimePay": 0,
+    "pendingAttendanceDates": [],
+    "perDaySalary": 8333.333333333334,
+    "presentDays": 0,
+    "publicHolidays": 0,
+    "salarySetsBreakdown": [
+      {
+        "set": "6984d3e8e346dd6c17c426cf",
+        "name": "Basic Pay",
+        "type": "Earning",
+        "amount": 0,
+        "masterValue": 0,
+        "_id": "69fae7599515d1b3e1180d7c"
+      },
+      {
+        "set": "699ecd299e7425601975ba80",
+        "name": "HRA",
+        "type": "Earning",
+        "amount": 50000,
+        "masterValue": 50000,
+        "_id": "69fae7599515d1b3e1180d7d"
+      },
+      {
+        "set": "699ecd539e7425601975ba88",
+        "name": "ADVANCE",
+        "type": "Deduction",
+        "amount": 0,
+        "masterValue": 0,
+        "_id": "69fae7599515d1b3e1180d7e"
+      },
+      {
+        "set": "699ece189e7425601975bb71",
+        "name": "ALLOWANCES",
+        "type": "Earning",
+        "amount": 50000,
+        "masterValue": 50000,
+        "_id": "69fae7599515d1b3e1180d7f"
+      },
+      {
+        "set": "69a14a9700cc3088daeb81c0",
+        "name": "ESI",
+        "type": "Deduction",
+        "amount": 0,
+        "masterValue": 0,
+        "_id": "69fae7599515d1b3e1180d80"
+      }
+    ],
+    "shiftInfo": {
+      "shiftName": "Standard",
+      "shiftCode": "STD",
+      "startTime": "09:00",
+      "endTime": "18:00",
+      "color": "#808080",
+      "daysOfWeek": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "shiftId": null
+    },
+    "statutory": {
+      "pfEmployee": 0,
+      "pfEmployer": 0,
+      "pfAdminCharges": 0,
+      "pfEDLI": 0,
+      "esiEmployee": 0,
+      "esiEmployer": 0,
+      "esiExempt": true,
+      "pt": 0,
+      "tds": 0,
+      "totalEmployeeStatutory": 0,
+      "totalEmployerStatutory": 0,
+      "effectiveTaxRegime": "",
+      "esiWageBase": 0,
+      "lwfEmployee": 0,
+      "lwfEmployer": 0,
+      "pan206aaApplied": false,
+      "perquisiteAmount": 0,
+      "pfEmployerEPF": 0,
+      "pfEmployerEPS": 0,
+      "pfWageBase": 0,
+      "surcharge": 0,
+      "tdsWasReconciled": false
+    },
+    "totalDaysInMonth": 30,
+    "totalDeductions": 0.1,
+    "totalEarnings": 100000,
+    "totalWorkingDays": 26,
+    "updatedAt": "2026-07-18T11:33:57.539Z",
+    "waivedDeductionDates": [
+      {
+        "date": "2026-04-01T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a4d"
+      },
+      {
+        "date": "2026-04-02T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a4e"
+      },
+      {
+        "date": "2026-04-03T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a4f"
+      },
+      {
+        "date": "2026-04-04T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a50"
+      },
+      {
+        "date": "2026-04-05T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a51"
+      },
+      {
+        "date": "2026-04-06T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a52"
+      },
+      {
+        "date": "2026-04-07T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a53"
+      },
+      {
+        "date": "2026-04-08T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a54"
+      },
+      {
+        "date": "2026-04-09T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a55"
+      },
+      {
+        "date": "2026-04-10T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a56"
+      },
+      {
+        "date": "2026-04-11T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a57"
+      },
+      {
+        "date": "2026-04-12T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a58"
+      },
+      {
+        "date": "2026-04-13T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a59"
+      },
+      {
+        "date": "2026-04-14T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5a"
+      },
+      {
+        "date": "2026-04-15T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5b"
+      },
+      {
+        "date": "2026-04-16T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5c"
+      },
+      {
+        "date": "2026-04-17T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5d"
+      },
+      {
+        "date": "2026-04-18T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5e"
+      },
+      {
+        "date": "2026-04-19T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a5f"
+      },
+      {
+        "date": "2026-04-20T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a60"
+      },
+      {
+        "date": "2026-04-21T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a61"
+      },
+      {
+        "date": "2026-04-22T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a62"
+      },
+      {
+        "date": "2026-04-23T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a63"
+      },
+      {
+        "date": "2026-04-24T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a64"
+      },
+      {
+        "date": "2026-04-25T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a65"
+      },
+      {
+        "date": "2026-04-26T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a66"
+      },
+      {
+        "date": "2026-04-27T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a67"
+      },
+      {
+        "date": "2026-04-28T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a68"
+      },
+      {
+        "date": "2026-04-29T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a69"
+      },
+      {
+        "date": "2026-04-30T00:00:00.000Z",
+        "reason": "Waived by Admin",
+        "amount": 8333.33,
+        "waiveDays": 1,
+        "_id": "6a5b64a5e8ab50d40e798a6a"
+      }
+    ],
+    "waivedLatePenalty": false,
+    "waivedLatePenaltySets": 0,
+    "weeklyOffDates": [
+      "2026-04-04T18:30:00.000Z",
+      "2026-04-11T18:30:00.000Z",
+      "2026-04-18T18:30:00.000Z",
+      "2026-04-25T18:30:00.000Z"
+    ],
+    "weeklyOffWorkingDays": 0,
+    "weeklyOffWorkingPay": 0,
+    "weeklyOffs": 4,
+    "arrearAmount": 0,
+    "incentiveBreakdown": [],
+    "reimbursementAmount": 0,
+    "reimbursementBreakdown": [],
+    "taxableReimbursementAmount": 0,
+    "homeOrganizationID": "6989a7aaa2419f066d90fb1f",
+    "heldByModel": "",
+    "holdHistory": [],
+    "holdReleasedByModel": "",
+    "isLocked": false,
+    "isRevised": true,
+    "prorateInfo": {
+      "daysInMonth": 0,
+      "paidDays": 0,
+      "reason": ""
+    },
+    "revisionInfo": {
+      "daysAtNew": 0,
+      "daysAtOld": 0,
+      "newCTC": 0,
+      "oldCTC": 0
+    }
+  },
+  {
+    "_id": "6a50ae70a6eec02a49c411d5",
+    "employee": "6930270f42c84574fb3d14d1",
+    "homeOrganizationID": "69030f8c35e719864a89ca98",
+    "billingOrganizationID": "693a7315d6c5c60836ee817f",
+    "isDeputed": true,
+    "month": 6,
+    "year": 2026,
+    "totalDaysInMonth": 30,
+    "weeklyOffs": 6,
+    "publicHolidays": 0,
+    "totalWorkingDays": 24,
+    "presentDays": 23,
+    "approvedLeaveDays": 1,
+    "absentDays": 0,
+    "halfDayCount": 0,
+    "netPay": 51750,
+    "perDaySalary": 1725,
+    "hourlyRate": 191.66666666666666,
+    "deduction": 0,
+    "overtimeHours": 0,
+    "overtimePay": 0,
+    "weeklyOffWorkingDays": 0,
+    "weeklyOffWorkingPay": 0,
+    "holidayWorkingDays": 0,
+    "holidayWorkingPay": 0,
+    "lateDaysCount": 0,
+    "latePenaltyOccurrences": 0,
+    "latePenaltySets": [],
+    "latePenaltyDeduction": 0,
+    "waivedLatePenalty": false,
+    "waivedLatePenaltySets": 0,
+    "loanDeduction": 0,
+    "loanBreakdown": [],
+    "overtimeBreakdown": [],
+    "incentiveAmount": 0,
+    "incentiveBreakdown": [],
+    "finalPayableSalary": 51750,
+    "shiftInfo": "698c049aa15ebe9cb901f8c0",
+    "salarySetsBreakdown": [
+      {
+        "set": "690894c45f3ff1af06e7edef",
+        "name": "HRA",
+        "type": "Earning",
+        "amount": 15525,
+        "masterValue": 15525,
+        "_id": "6a55d35c1309a3ff023b9670"
+      },
+      {
+        "set": "690894b85f3ff1af06e7edeb",
+        "name": "Basic Pay",
+        "type": "Earning",
+        "amount": 36225,
+        "masterValue": 36225,
+        "_id": "6a55d35c1309a3ff023b9671"
+      }
+    ],
+    "attendanceDates": [
+      "2026-06-01T00:00:00.000Z",
+      "2026-06-02T00:00:00.000Z",
+      "2026-06-03T00:00:00.000Z",
+      "2026-06-04T00:00:00.000Z",
+      "2026-06-05T00:00:00.000Z",
+      "2026-06-06T00:00:00.000Z",
+      "2026-06-08T00:00:00.000Z",
+      "2026-06-09T00:00:00.000Z",
+      "2026-06-10T00:00:00.000Z",
+      "2026-06-11T00:00:00.000Z",
+      "2026-06-12T00:00:00.000Z",
+      "2026-06-15T00:00:00.000Z",
+      "2026-06-16T00:00:00.000Z",
+      "2026-06-17T00:00:00.000Z",
+      "2026-06-18T00:00:00.000Z",
+      "2026-06-19T00:00:00.000Z",
+      "2026-06-20T00:00:00.000Z",
+      "2026-06-22T00:00:00.000Z",
+      "2026-06-23T00:00:00.000Z",
+      "2026-06-24T00:00:00.000Z",
+      "2026-06-26T00:00:00.000Z",
+      "2026-06-29T00:00:00.000Z",
+      "2026-06-30T00:00:00.000Z"
+    ],
+    "leaveDates": [
+      {
+        "date": "2026-06-25T00:00:00.000Z",
+        "isHalfDay": false,
+        "_id": "6a55d35c1309a3ff023b9672"
+      }
+    ],
+    "absentDates": [],
+    "halfDayAbsentDates": [],
+    "waivedDeductionDates": [],
+    "holidayDates": [],
+    "optionalHolidayDates": [],
+    "weeklyOffDates": [
+      "2026-06-06T18:30:00.000Z",
+      "2026-06-12T18:30:00.000Z",
+      "2026-06-13T18:30:00.000Z",
+      "2026-06-20T18:30:00.000Z",
+      "2026-06-26T18:30:00.000Z",
+      "2026-06-27T18:30:00.000Z"
+    ],
+    "pendingAttendanceDates": [],
+    "attendanceDetails": [
+      {
+        "date": "2026-06-01T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-01T03:21:51.571Z",
+            "checkOut": "2026-06-01T12:40:23.000Z",
+            "location": "28.479192753557754, 77.09095326988424",
+            "device": "ios 26.4.1",
+            "_id": "6a1cfacf053d088a0061b22d"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9642"
+      },
+      {
+        "date": "2026-06-02T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-02T03:21:58.238Z",
+            "checkOut": "2026-06-02T12:32:45.400Z",
+            "location": "28.47937762282264, 77.09090670800194",
+            "device": "ios 26.4.1",
+            "_id": "6a1e4c56b3f7a8b017a0657a"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9644"
+      },
+      {
+        "date": "2026-06-03T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-03T03:23:58.000Z",
+            "checkOut": "2026-06-03T12:37:21.433Z",
+            "location": "28.4789507, 77.0912044",
+            "device": null,
+            "_id": "6a1fa326e96ecfd00b72d953"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9646"
+      },
+      {
+        "date": "2026-06-04T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-04T03:18:54.598Z",
+            "checkOut": "2026-06-04T10:27:27.859Z",
+            "location": "28.47924116053878, 77.09085934857582",
+            "device": "ios 26.4.1",
+            "_id": "6a20ee9ed497aea7dfa33eee"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9648"
+      },
+      {
+        "date": "2026-06-05T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-05T03:21:06.264Z",
+            "checkOut": "2026-06-05T12:34:19.000Z",
+            "location": "28.479402414549586, 77.09072733305123",
+            "device": "ios 26.4.1",
+            "_id": "6a2240a2230fa29910989476"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b964a"
+      },
+      {
+        "date": "2026-06-06T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-06T03:22:34.000Z",
+            "checkOut": "2026-06-06T12:34:34.000Z",
+            "location": "28.4790113, 77.0903721",
+            "device": null,
+            "_id": "6a23970487c89bd14222df58"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b964c"
+      },
+      {
+        "date": "2026-06-08T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-08T03:20:53.000Z",
+            "checkOut": "2026-06-08T12:38:32.000Z",
+            "location": "28.4791147, 77.0907653",
+            "device": null,
+            "_id": "6a263be677cf2cbe6b0d0682"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b964e"
+      },
+      {
+        "date": "2026-06-09T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-09T03:18:34.000Z",
+            "checkOut": "2026-06-09T12:42:00.502Z",
+            "location": "28.4792641, 77.0905219",
+            "device": null,
+            "_id": "6a2789c776aa90c29d4a0b5f"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9650"
+      },
+      {
+        "date": "2026-06-10T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-10T03:20:43.000Z",
+            "checkOut": "2026-06-10T12:34:26.000Z",
+            "location": "28.4791219, 77.0910674",
+            "device": null,
+            "_id": "6a28dc35612b09486029faee"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9652"
+      },
+      {
+        "date": "2026-06-11T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-11T03:24:28.050Z",
+            "checkOut": "2026-06-11T12:37:23.000Z",
+            "location": "28.479247264163686, 77.0910412934922",
+            "device": "ios 26.4.1",
+            "_id": "6a2a2a6c864920ad496ae43e"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9654"
+      },
+      {
+        "date": "2026-06-12T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-12T03:21:37.181Z",
+            "checkOut": "2026-06-12T12:33:40.000Z",
+            "location": "28.47934125058725, 77.09087480319184",
+            "device": "ios 26.5",
+            "_id": "6a2b7b4108b032053db38e7f"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9656"
+      },
+      {
+        "date": "2026-06-15T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-15T03:18:01.000Z",
+            "checkOut": "2026-06-15T12:38:14.000Z",
+            "location": "28.4790988, 77.0907692",
+            "device": null,
+            "_id": "6a2f7231744174b257384dd0"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9658"
+      },
+      {
+        "date": "2026-06-16T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-16T03:20:19.000Z",
+            "checkOut": "2026-06-16T12:32:10.257Z",
+            "location": "28.4790864, 77.0905642",
+            "device": null,
+            "_id": "6a30c2a7dca29385eee56502"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b965a"
+      },
+      {
+        "date": "2026-06-17T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-17T03:22:06.000Z",
+            "checkOut": "2026-06-17T12:34:07.000Z",
+            "location": "28.4793653, 77.0907186",
+            "device": null,
+            "_id": "6a321710dca29385eee6c22b"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b965c"
+      },
+      {
+        "date": "2026-06-18T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-18T03:22:47.000Z",
+            "checkOut": "2026-06-18T12:49:45.908Z",
+            "location": "28.4788366, 77.0905136",
+            "device": null,
+            "_id": "6a3364600269438695921d58"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b965e"
+      },
+      {
+        "date": "2026-06-19T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-19T03:19:11.000Z",
+            "checkOut": "2026-06-19T12:27:01.739Z",
+            "location": "28.4790984, 77.0912118",
+            "device": null,
+            "_id": "6a34bc2d08edd0010535f11b"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9660"
+      },
+      {
+        "date": "2026-06-20T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-20T03:15:19.000Z",
+            "checkOut": "2026-06-20T12:32:05.497Z",
+            "location": "28.4790008, 77.0910531",
+            "device": null,
+            "_id": "6a360bd108edd00105380651"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9662"
+      },
+      {
+        "date": "2026-06-22T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-22T03:14:53.000Z",
+            "checkOut": "2026-06-22T12:36:49.375Z",
+            "location": "28.4788109, 77.0906273",
+            "device": null,
+            "_id": "6a38b01a94811f1946385f96"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9664"
+      },
+      {
+        "date": "2026-06-23T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-23T03:17:50.000Z",
+            "checkOut": "2026-06-23T12:34:08.000Z",
+            "location": "28.4789077, 77.0904491",
+            "device": null,
+            "_id": "6a39ff76015818f05866b8cf"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9666"
+      },
+      {
+        "date": "2026-06-24T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-24T03:14:58.000Z",
+            "checkOut": "2026-06-24T13:09:10.000Z",
+            "location": "28.4791541, 77.0907728",
+            "device": null,
+            "_id": "6a3b4b7bc1e2f9f1887fa6ca"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b9668"
+      },
+      {
+        "date": "2026-06-26T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-26T03:25:48.000Z",
+            "checkOut": "2026-06-26T13:18:11.091Z",
+            "location": "28.4794637, 77.0907283",
+            "device": null,
+            "_id": "6a3df5709faea4f265ee691b"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b966a"
+      },
+      {
+        "date": "2026-06-29T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-29T03:20:28.000Z",
+            "checkOut": "2026-06-29T12:35:02.519Z",
+            "location": "28.4791376, 77.0903420",
+            "device": null,
+            "_id": "6a41ea4578a78030dac4f4f5"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b966c"
+      },
+      {
+        "date": "2026-06-30T00:00:00.000Z",
+        "status": "Present",
+        "weight": 1,
+        "logs": [
+          {
+            "checkIn": "2026-06-30T03:16:24.000Z",
+            "checkOut": "2026-06-30T12:35:24.793Z",
+            "location": "28.4790921, 77.0908708",
+            "device": null,
+            "_id": "6a4336b5767b4aea61da0048"
+          }
+        ],
+        "_id": "6a55d35c1309a3ff023b966e"
+      }
+    ],
+    "grossSalary": 51750,
+    "totalEarnings": 51750,
+    "totalDeductions": 0,
+    "autoLeaveDays": 0,
+    "lopDays": 0,
+    "lopDates": [],
+    "autoLeaveBreakdown": [],
+    "manualAdjustmentAmount": 0,
+    "manualAdjustmentReason": "",
+    "arrearAmount": 0,
+    "reimbursementAmount": 0,
+    "taxableReimbursementAmount": 0,
+    "reimbursementBreakdown": [],
+    "isLocked": false,
+    "lockedAt": null,
+    "lockedBy": null,
+    "isRevised": false,
+    "isHold": false,
+    "holdReason": "",
+    "heldBy": null,
+    "heldByModel": "",
+    "heldAt": null,
+    "holdReleasedBy": null,
+    "holdReleasedByModel": "",
+    "holdReleasedAt": null,
+    "adjustments": [],
+    "organizationID": "693a7315d6c5c60836ee817f",
+    "statutory": {
+      "pfEmployee": 0,
+      "pfEmployer": 0,
+      "pfAdminCharges": 0,
+      "pfEDLI": 0,
+      "esiEmployee": 0,
+      "esiEmployer": 0,
+      "esiExempt": true,
+      "pt": 0,
+      "tds": 0,
+      "totalEmployeeStatutory": 0,
+      "totalEmployerStatutory": 0
+    },
+    "revisionInfo": {
+      "revisionID": null,
+      "effectiveFrom": null,
+      "oldCTC": 0,
+      "newCTC": 0,
+      "daysAtOld": 0,
+      "daysAtNew": 0
+    },
+    "prorateInfo": {
+      "reason": "",
+      "paidDays": 0,
+      "daysInMonth": 0,
+      "joinedOn": null,
+      "exitedOn": null
+    },
+    "holdHistory": [],
+    "createdAt": "2026-07-10T08:33:52.562Z",
+    "updatedAt": "2026-07-14T06:12:44.019Z",
+    "__v": 0
+  }
+]

@@ -1,7 +1,6 @@
 import { Employee } from "../models/Employee.model.js"
 import { LeaveType } from "../models/LeaveType.model.js"
-import { WorkingHours } from "../models/WorkingHours.model.js"
-import { getOnLeaveStatuses } from "./leaveStatus.js"
+import { getOnLeaveStatusesForEmployee } from "./leaveStatus.js"
 import { calculateLeaveDays } from "./leaveCalculations.js"
 import { getEffectiveGrant } from "./leaveProRata.js"
 import { fetchAncestorOrganizationIds } from "./hierarchy.js"
@@ -91,9 +90,10 @@ export const getEmployeeLeaveBalanceList = async ({ employeeId, callerOrgId }) =
         new Date()
     )
 
-    // "Taken" statuses follow the EMPLOYEE's org (leaveApprovalMode), not the caller's —
-    // so an HR at a parent/group company sees the same count the employee sees.
-    const onLeaveStatuses = getOnLeaveStatuses(await WorkingHours.getActiveConfig(employee.organizationID));
+    // "Taken" statuses follow the EMPLOYEE (leaveApprovalMode of their `leavePolicyOrgID`), not
+    // the caller's org — so an HR at a parent/group company sees the same count the employee
+    // sees, and a deputed employee is counted under the policy that actually governs them.
+    const onLeaveStatuses = await getOnLeaveStatusesForEmployee(employee);
 
     const employeeWithLeaves = await Employee.findById(employeeId)
         .populate({

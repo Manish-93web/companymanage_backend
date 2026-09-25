@@ -15,7 +15,7 @@ import { fetchEntireTreeIds } from "../utils/hierarchy.js";
 
 // ── RBAC ORG-SCOPE GUARD (DRY) ───────────────────────────────────────────────
 // An Owner/HR may only manage roles & assignments within their own org tree
-// (own org + descendants). Digital BrandAI Admin is unrestricted.
+// (own org + descendants). DigitalBrandAI Admin is unrestricted.
 //   getManageableOrgIds → null = unrestricted (Admin); [] = no org; else [orgId, ...descendants]
 //   inScope(scopeIds, orgId) → true if Admin (null) or orgId is within the tree
 const getManageableOrgIds = async (req) => {
@@ -286,7 +286,7 @@ export const HandleUpdateRole = async (req, res) => {
         }
 
         if (targetId === id && oldRole.isSystemRole && !req.AdminId) {
-            return res.status(403).json({ success: false, message: "System roles can only be edited by a Digital BrandAI administrator." });
+            return res.status(403).json({ success: false, message: "System roles can only be edited by a DigitalBrandAI administrator." });
         }
 
         const role = await Role.findByIdAndUpdate(targetId, {
@@ -360,7 +360,7 @@ export const HandleGetRolesByOrg = async (req, res) => {
 
 export const HandleAssignPermissions = async (req, res) => {
     try {
-        const { userId, userModel, roles, scopeOrganizationIDs, customPermissions, deniedPermissions, excludeOwnOrgFromScope } = req.body;
+        const { userId, userModel, roles, scopeOrganizationIDs, customPermissions, deniedPermissions, excludeOwnOrgFromScope, scopeDepartmentIDs, scopeCostCenters } = req.body;
 
         // Org-scope guard for HR/Owner: target user must be in their org tree, assigned roles must be
         // own-org or global, and any scope orgs are clamped to their tree. Admin = unrestricted.
@@ -434,6 +434,18 @@ export const HandleAssignPermissions = async (req, res) => {
             finalExcludeOwnOrg = oldAssignment.excludeOwnOrgFromScope ?? false;
         }
 
+        // ABAC (Docs/PII_SECURITY_HARDENING_PLAN.md) — same preserve rule as scopeOrganizationIDs
+        // above: dialogs that call this endpoint purely to set roles never send these fields, so
+        // omitting them must mean "leave alone", not "reset to unrestricted".
+        let finalScopeDepartmentIDs = scopeDepartmentIDs;
+        if (!Array.isArray(scopeDepartmentIDs) && oldAssignment) {
+            finalScopeDepartmentIDs = oldAssignment.scopeDepartmentIDs || [];
+        }
+        let finalScopeCostCenters = scopeCostCenters;
+        if (!Array.isArray(scopeCostCenters) && oldAssignment) {
+            finalScopeCostCenters = oldAssignment.scopeCostCenters || [];
+        }
+
         // 1. Calculate Flattened Permissions (The Speed Cache) via Utility (Now with Auto-Dependencies!)
         const flattenedPermissions = await recalculateFlattenedPermissions(roles, customPermissions, deniedPermissions);
 
@@ -443,6 +455,8 @@ export const HandleAssignPermissions = async (req, res) => {
                 roles,
                 scopeOrganizationIDs: finalScopeOrgIds,
                 excludeOwnOrgFromScope: finalExcludeOwnOrg,
+                scopeDepartmentIDs: finalScopeDepartmentIDs,
+                scopeCostCenters: finalScopeCostCenters,
                 customPermissions,
                 deniedPermissions,
                 flattenedPermissions,

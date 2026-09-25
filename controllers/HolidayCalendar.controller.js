@@ -9,6 +9,7 @@ import { HumanResources } from "../models/HR.model.js"
 import { guardOrgScope, resolveListOrgIds } from "../utils/orgScopeGuard.js"
 import { logAction } from "../utils/logger.js"
 import { buildHolidayIndex, normalizeHolidayDate } from "../utils/holidayResolver.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { HOLIDAY_SCOPE_TYPES, HOLIDAY_SCOPE_FIELD } from "../config/enums.js"
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -557,6 +558,7 @@ export const HandlePreviewAssignments = async (req, res) => {
                 .limit(limit)
                 .lean(),
         ])
+        await fillDeputedHostFields(employees)
 
         const year = parseInt(req.query.year, 10) || new Date().getUTCFullYear()
         const yearStart = new Date(Date.UTC(year, 0, 1))

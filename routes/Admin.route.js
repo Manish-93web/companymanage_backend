@@ -1,29 +1,83 @@
 import express from 'express'
 import {
-    HandleCreateOrganization,
-    HandleGetAllOrganizations,
-    HandleUpdateOrganization,
-    HandleCreateHR,
+    HandleBulkCreateOrganizations,
+    HandleBulkCreateDepartmentsForAdmin,
+    HandleBulkCreateDesignationsForAdmin,
+    HandleBulkCreateEmployeesForAdmin,
+    HandleTransferEmployee,
+    HandleReverseTransfer,
+    HandleGetTransferHistory,
+    HandleGetTransferPreview,
+    HandleGetTransferableOrgs,
+    HandleGetEligibleManagers,
+    HandleGetMatrixManagerCandidates,
+    HandleGetCrossOrgKPIs,
+    HandleBulkAssignManagers,
+    HandleGetReportingGraph,
+    HandleGetSubordinateCount,
+    HandleOrganizationOnboarding,
+    HandleBulkCreateSalarySetsForAdmin,
+    HandleBulkCreateLeaveTypesForAdmin,
+    HandleBulkImportAttendance,
+    HandleBulkImportLeaveBalances,
+    HandleBulkImportSalaries,
+    HandleBulkImportIncentives,
+    HandleGetEmpCodeConfig,
+    HandleUpdateEmpCodeConfig,
+    HandlePreviewEmpCode,
+    HandleRenumberEmpCodePreview,
+    HandleRenumberEmpCodeApply,
+    HandleGroupEmpCodeCollisionCheck,
+    HandleEmpCodeAudit,
+    HandleGetDashboardStats
+} from '../controllers/Admin.controller.js'
+
+import {
     HandleCreateOrgOwner,
     HandleGetOrgOwners,
+    HandleGetAllOwners,
     HandleResetOwnerPassword,
     HandleUpdateOrgOwner,
     HandleGetOwnerCandidates,
     HandleAddExistingOwner,
     HandleLinkOwnerEmployee,
-    HandleLinkHREmployee,
     HandleCreateEmployeeForHR,
-    HandleUnlinkHREmployee,
     HandleSyncOwnerPasswords,
-    HandleGetAllHR,
-    HandleVerifyHR,
-    HandleUpdateHR,
+} from '../controllers/Owner.controller.js'
+
+import {
+    HandleGetAllEmployees,
+    HandleResetEmployeePassword,
+    HandleEmployeeUpdate,
+    HandleCreateEmployeeForAdmin,
+} from '../controllers/Employee.controller.js'
+
+import {
+    HandleCreateOrganization,
+    HandleGetAllOrganizations,
+    HandleSyncHierarchy,
+    HandleDeleteOrganization,
+    HandleUpdateOrganization,
     HandleLinkHRToOrganization,
     HandleUnlinkHRFromOrganization,
-    HandleGetAllEmployees,
+    HandleForwardGeocode,
+    HandleReverseGeocode,
+    HandleGetOrgByTenantCode,
+    HandleUpdateOrgSubscription,
+} from '../controllers/Organization.controller.js'
+
+import {
+    HandleCreateHR,
+    HandleGetAllHR,
+    HandleExportHRUsers,
+    HandleVerifyHR,
+    HandleUpdateHRByAdmin,
     HandleResetHRPassword,
-    HandleResetEmployeePassword,
-    HandleUpdateEmployee,
+    HandleLinkHREmployee,
+    HandleUnlinkHREmployee,
+} from '../controllers/HR.controller.js'
+
+import {
     HandleGetAllAttendanceForAdmin,
     HandleGetAllSalariesForAdmin,
     HandleGetAllSalarySetsForAdmin,
@@ -40,48 +94,9 @@ import {
     HandleCreateDesignationForAdmin,
     HandleUpdateDesignationForAdmin,
     HandleDeleteDesignationForAdmin,
-    HandleCreateEmployeeForAdmin,
-    HandleBulkCreateOrganizations,
-    HandleBulkCreateDepartmentsForAdmin,
-    HandleBulkCreateDesignationsForAdmin,
-    HandleBulkCreateEmployeesForAdmin,
-    HandleDeleteOrganization,
-    HandleForwardGeocode,
-    HandleReverseGeocode,
-    HandleTransferEmployee,
-    HandleReverseTransfer,
-    HandleGetTransferHistory,
-    HandleGetTransferPreview,
-    HandleGetTransferableOrgs,
-    HandleSyncHierarchy,
-    HandleGetEligibleManagers,
-    HandleGetMatrixManagerCandidates,
-    HandleGetCrossOrgKPIs,
-    HandleBulkAssignManagers,
-    HandleGetReportingGraph,
-    HandleGetSubordinateCount,
-    HandleOrganizationOnboarding,
-    HandleBulkCreateSalarySetsForAdmin,
-    HandleBulkCreateLeaveTypesForAdmin,
-    HandleBulkImportAttendance,
-    HandleBulkImportLeaveBalances,
-    HandleBulkImportSalaries,
-    HandleBulkImportIncentives,
-    GetSidebarConfig,
-    UpdateSidebarConfig,
-    HandleGetEmpCodeConfig,
-    HandleUpdateEmpCodeConfig,
-    HandlePreviewEmpCode,
-    HandleRenumberEmpCodePreview,
-    HandleRenumberEmpCodeApply,
-    HandleGroupEmpCodeCollisionCheck,
-    HandleEmpCodeAudit,
-    HandleGetOrgByTenantCode,
-    HandleUpdateOrgSubscription,
-    HandleGetDashboardStats
-} from '../controllers/Admin.controller.js'
+} from '../controllers/LegacyAdminReads.controller.js'
 
-
+import { GetSidebarConfig, UpdateSidebarConfig, restrictSidebarConfigRoleAccess } from '../controllers/SidebarConfig.controller.js'
 import { HandleListCrossOrgApprovals, HandleReviewCrossOrgApproval } from '../controllers/CrossOrgApproval.controller.js'
 import { HandleManagerDashboard } from '../controllers/Manager.controller.js'
 import { VerifyAdminToken, VerifyHRorAdminToken } from '../middlewares/Auth.middleware.js'
@@ -121,6 +136,11 @@ router.delete("/organization/delete/:id", VerifyHRorAdminToken, authorize('ORG_D
 // gate as org-edit: a bare VerifyAdminToken would 401 the Owner/HR who edit their own org
 // from this very page. authorize('ORG_EDIT') auto-scopes on the :organizationID param.
 router.get("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetOrgOwners)
+// "All Organizations" aggregate view on the Owners screen — one request across every org the
+// caller may see (see HandleGetAllOwners), instead of the frontend firing the route above
+// once per org. No :organizationID param, so authorize('ORG_EDIT')'s hierarchy check is a
+// no-op here (nothing to scope to) — the controller does its own scoping via resolveListOrgIds.
+router.get("/organizations/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetAllOwners)
 router.post("/organization/:organizationID/owners/reset-password", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleResetOwnerPassword)
 router.patch("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleUpdateOrgOwner)
 router.get("/organization/:organizationID/owner-candidates", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetOwnerCandidates)
@@ -160,8 +180,9 @@ router.post("/incentive/bulk-import", VerifyHRorAdminToken, authorizeOrRole("PAY
 // HR Management routes for HR-Admins and Admins
 router.post("/hr/create", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleCreateHR)
 router.get("/hr/all", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleGetAllHR)
+router.get("/hr/export", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleExportHRUsers)
 router.patch("/hr/:id/verify", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleVerifyHR)
-router.patch("/hr/update", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleUpdateHR)
+router.patch("/hr/update", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleUpdateHRByAdmin)
 router.post("/hr/reset-password", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleResetHRPassword)
 router.post("/hr/link-employee", VerifyHRorAdminToken, authorizeOrRole("ORG_MANAGE", "HR-Admin", "Admin"), HandleLinkHREmployee)
 // Create a NEW Employee profile for an existing HR and link them (generalises the
@@ -173,11 +194,14 @@ router.post("/hr/unlink-employee", VerifyHRorAdminToken, authorizeOrRole("ORG_MA
 router.get("/dashboard-stats", VerifyHRorAdminToken, HandleGetDashboardStats)
 
 // Sidebar config GET — readable by any logged-in user (Admin/HR/Employee/Manager).
-// PUT is ALSO above the admin wall now — an Owner (HR account holding ROLE_MANAGE)
-// may save their own org-tree's sidebar config; a real platform Admin edits the
-// global template. Both are org-scoped inside UpdateSidebarConfig itself.
+// PUT is ALSO above the admin wall now — does NOT require the ROLE_MANAGE permission;
+// restrictSidebarConfigRoleAccess instead only lets a caller save a :role tab that is
+// actually among their own available roles (same computation as login's availableRoles,
+// including the HR<->Employee cross-link) — e.g. a Manager may save Manager, an Owner
+// may save HR (+ Employee/Manager if cross-linked), a real platform Admin may save any
+// role (the global template). Both GET and PUT are org-scoped inside their handlers.
 router.get("/sidebar-config/:role", VerifyHRorAdminToken, GetSidebarConfig)
-router.put("/sidebar-config/:role", VerifyHRorAdminToken, authorizeOrRole("ROLE_MANAGE", "Admin"), UpdateSidebarConfig)
+router.put("/sidebar-config/:role", VerifyHRorAdminToken, restrictSidebarConfigRoleAccess, UpdateSidebarConfig)
 
 // Shared Create-Employee endpoint (used by BOTH the Admin and HR create dialogs).
 // Registered ABOVE the admin-only wall below, with its OWN VerifyHRorAdminToken so
@@ -204,7 +228,7 @@ router.post("/hr/unlink-organization", HandleUnlinkHRFromOrganization)
 // Employee routes
 // router.get("/employee/all", HandleGetAllEmployees) // Moved to shared routes
 // /employee/create is registered ABOVE the admin wall (shared with HR) — see earlier.
-router.patch("/employee/update", HandleUpdateEmployee)
+router.patch("/employee/update", HandleEmployeeUpdate)
 router.post("/employee/reset-password", HandleResetEmployeePassword)
 
 // Attendance routes

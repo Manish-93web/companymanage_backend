@@ -1,14 +1,14 @@
 // FALLBACK — the "Bulk Import" dialog now does this automatically. Uploading a raw
 // greytHR "EmployeeSwipeDetails" export directly through the Bulk Import button on the
 // Visit Reports page (AdminImportDialog.jsx entity="VisitReport") auto-detects the format
-// and pairs swipes into visits client-side (Saint.Hrms.Frontend/src/utils/
+// and pairs swipes into visits client-side (DigitalBrandAI.Hrms.Frontend/src/utils/
 // greytHRSwipeImport.js — same algorithm as this script) — no template, no script run,
 // no engineer needed. This script now exists only for: reviewing the paired output
 // offline before a live DB session, or a raw-export variant the browser auto-detector
 // doesn't confidently recognize (its detection requires "Employee No" + "Swipe Date" +
 // "In/Out" columns present — see detectSwipeExportHeaders in that util file).
 //
-// Converts BiggPocket's raw greytHR "EmployeeSwipeDetails" exports into the SAINT
+// Converts BiggPocket's raw greytHR "EmployeeSwipeDetails" exports into the DigitalBrandAI
 // "Bulk Import" template shape for VisitReport (headers: EmpCode/ClientName/
 // CheckInDateTime/CheckOutDateTime/Remark/Outcome), producing a file that can still be
 // uploaded through the same button (the dialog also accepts an already-paired template).
@@ -20,7 +20,7 @@
 //
 // Why no fuzzy name-matching (unlike scripts/buildBpfplAttendanceImportTemplate.js, which
 // needed it for BiggPocket's attendance import): greytHR's "Employee No" column already
-// carries BPFT0xx codes that match SAINT's live empCode directly — confirmed via the
+// carries BPFT0xx codes that match DigitalBrandAI's live empCode directly — confirmed via the
 // BPFPL salary-import precedent (scripts/uploadBpfplSalaries.js matches BPFT* codes
 // exactly, no fuzzy logic needed there either). Different problem than the attendance
 // import, which had to bridge biometric device IDs that didn't align with empCode at all.

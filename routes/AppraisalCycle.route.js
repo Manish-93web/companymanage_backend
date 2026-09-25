@@ -2,10 +2,9 @@ import express from 'express'
 import { VerifyHRorAdminToken, VerifyAnyAuthenticatedUser } from '../middlewares/Auth.middleware.js'
 import { authorizeOrRole } from '../middlewares/authorizePermission.js'
 import {
-    HandleCreateAppraisalCycle,
+    HandleSaveAppraisalCycle,
     HandleGetAllAppraisalCycles,
     HandleGetAppraisalCycleById,
-    HandleUpdateAppraisalCycle,
     HandleActivateAppraisalCycle,
     HandleCloseAppraisalCycle,
     HandleDeleteAppraisalCycle,
@@ -28,15 +27,15 @@ const viewRoles = authorizeOrRole('APPRAISAL_VIEW', 'HR-HR', 'HR-Admin', 'HR-Man
 // Employee / Manager: get active cycles for their org (used in cycle picker dropdowns)
 router.get('/active',            VerifyAnyAuthenticatedUser, HandleGetActiveCyclesForEmployee)
 
-// Gated: /create makes a Draft-status cycle shell; /activate is the REAL creation moment —
-// it bulk-creates every eligible employee's Appraisal record (Appraisal.insertMany), the
-// structural analog of Letters' issueOneLetter. Every other route here (update/close/delete/
+// Single upsert endpoint — body.id present updates, absent creates. Replaces the old
+// POST /create + PATCH /update/:id pair. /activate is the REAL creation moment — it
+// bulk-creates every eligible employee's Appraisal record (Appraisal.insertMany), the
+// structural analog of Letters' issueOneLetter. Every other route here (close/delete/
 // stats/normalize/calibration, and all GETs) acts on an already-existing cycle/appraisal or
 // is read-only, so it stays ungated — same rule as Shifts/Letters/Loans.
-router.post('/create',           hrOrAdmin, roles, requireOrgFeature('appraisalModuleEnabled'), HandleCreateAppraisalCycle)
+router.post('/save',             hrOrAdmin, roles, requireOrgFeature('appraisalModuleEnabled'), HandleSaveAppraisalCycle)
 router.get('/all',               hrOrAdmin, viewRoles, HandleGetAllAppraisalCycles)
 router.get('/one/:id',           hrOrAdmin, viewRoles, HandleGetAppraisalCycleById)
-router.patch('/update/:id',      hrOrAdmin, roles, HandleUpdateAppraisalCycle)
 router.patch('/activate/:id',    hrOrAdmin, roles, requireOrgFeature('appraisalModuleEnabled'), HandleActivateAppraisalCycle)
 router.patch('/close/:id',       hrOrAdmin, roles, HandleCloseAppraisalCycle)
 router.delete('/delete/:id',     hrOrAdmin, roles, HandleDeleteAppraisalCycle)

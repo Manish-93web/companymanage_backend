@@ -217,23 +217,77 @@ const isDriverLine = (line, cfg) =>
  * before submitting, and can pin an exact amount by editing the row.
  */
 export const scaleStructureToCTC = (currentLines, setDocsById, oldCTC, targetCTC, oldTotalSalary = 0) => {
-    const ratio = oldCTC > 0 ? (Number(targetCTC) || 0) / oldCTC : 0
-    const scaled = (currentLines || []).map(raw => {
+    // Components the org has fixed (SalarySet.excludeFromHike) keep their exact amount —
+    // Children Education / Hostel Allowance are benefit ceilings, not merit pay.
+    //
+    // The hike still targets the WHOLE package, so the ratio is computed on the PARTICIPATING
+    // subtotal: the increase the fixed components do not absorb is redistributed across the
+    // ones that do, and the revision still lands exactly on the requested CTC. Subtracting the
+    // fixed total from both ends works without enumerating derived components — an HRA priced
+    // off Basic simply follows the Basic that moved.
+    //
+    // With nothing excluded, fixedTotal is 0 and this reduces to targetCTC / oldCTC — the
+    // identical arithmetic as before, so existing orgs are unaffected.
+    const fixedTotal = round2((currentLines || []).reduce((sum, raw) => {
+        const cfg = setDocsById.get(String(raw.set?._id || raw.set))
+        return (cfg?.type === 'Earning' && cfg?.excludeFromHike)
+            ? sum + Number(raw.amount ?? raw.value ?? 0)
+            : sum
+    }, 0))
+    const participatingOld = round2(oldCTC - fixedTotal)
+    const target = Number(targetCTC) || 0
+
+    /** Scale the driver lines by `ratio`; excluded and derived lines are left for the engine. */
+    const scaleLines = (ratio) => (currentLines || []).map(raw => {
         const line = copySalaryLine(raw)
         const cfg = setDocsById.get(String(line.set))
-        if (cfg?.type === 'Earning' && isDriverLine(line, cfg) && ratio > 0) {
+        if (cfg?.type === 'Earning' && !cfg?.excludeFromHike && isDriverLine(line, cfg) && ratio > 0) {
             line.value = round2(line.value * ratio)
             line.amount = round2(line.amount * ratio)
         }
         return line
     })
-    // A '% of Total Salary' structure is priced against this figure, so it has to move with
-    // the hike — leaving it behind would hold every such component at the pre-hike rupees
-    // while the Flat components rose, which reads as a partially-applied hike.
-    const newTotalSalary = oldTotalSalary > 0 && ratio > 0
-        ? round2(oldTotalSalary * ratio)
-        : oldTotalSalary
-    const priced = priceStructure(scaled, setDocsById, newTotalSalary)
+    const grossOf = (p) => round2((p.basicpay || 0) + (p.bonuses || 0))
+
+    // ── Why this is SOLVED rather than computed ──────────────────────────────
+    // Two things move together and neither can be derived from the other in one step:
+    //
+    //   * '% of Total Salary' components (Basic, and HRA through it) follow `newTotalSalary`
+    //   * Flat driver components follow the participating ratio
+    //
+    // Scaling Total Salary by the OVERALL ratio while scaling the drivers by the PARTICIPATING
+    // one leaves the two inconsistent, and the row misses the target: on the audit fixture a
+    // ₹1,48,200 → ₹1,78,200 raise with ₹24,000 held landed at ₹1,73,799 — ₹4,401 short. Both
+    // scalings are individually defensible; together they do not add up.
+    //
+    // So: tie them (drivers scale by newTotal / oldTotal) and bisect newTotal until the priced
+    // gross IS the target. Monotonic in newTotal, so a plain bisection converges. The engine
+    // stays the judge of every derived component — caps, conditions and the ESI ceiling are all
+    // honoured because it is the engine's own output being measured, not an algebraic model of it.
+    let newTotalSalary = oldTotalSalary
+    let scaled
+    let priced
+
+    if (oldTotalSalary > 0 && target > 0 && oldCTC > 0) {
+        let lo = 0, hi = Math.max(target * 4, oldTotalSalary * 4)
+        for (let i = 0; i < 60; i++) {
+            const mid = (lo + hi) / 2
+            const trial = priceStructure(scaleLines(mid / oldTotalSalary), setDocsById, mid)
+            const g = grossOf(trial)
+            newTotalSalary = round2(mid); scaled = scaleLines(mid / oldTotalSalary); priced = trial
+            if (Math.abs(g - target) < 0.5) break
+            if (g > target) hi = mid; else lo = mid
+        }
+    }
+
+    // No Total Salary to solve against (a purely Flat/Components structure): the participating
+    // ratio is exact on its own, which is what the audit's no-exclusions case confirms.
+    if (!priced) {
+        const ratio = participatingOld > 0 ? round2(target - fixedTotal) / participatingOld : 0
+        scaled = scaleLines(ratio)
+        priced = priceStructure(scaled, setDocsById, newTotalSalary)
+    }
+
     return { lines: priced.usedSets.length ? priced.usedSets : scaled, newTotalSalary, ...priced }
 }
 

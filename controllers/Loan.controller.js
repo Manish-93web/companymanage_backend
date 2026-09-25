@@ -4,6 +4,7 @@ import { HumanResources } from "../models/HR.model.js";
 import { Admin } from "../models/Admin.model.js";
 import { guardOrgScope, resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
 import { logAction } from "../utils/logger.js";
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from "../utils/authUtils.js";
 
 // Helper to resolve creator/approver info
 const resolveActorInfo = async (req) => {
@@ -255,6 +256,33 @@ export const HandleApplyLoan = async (req, res) => {
         logAction(req, "APPLY", "Loan", newLoan._id, "Loan", null, newLoan.toObject(),
             `Loan Applied: ₹${loanAmount} by Employee ${employee.firstname} ${employee.lastname || ""} (${employee.empCode})`
         )
+
+        // ── Notify managers: loan applied (non-blocking) ──
+        // Primary managers are approvers. Matrix managers get an FYI only. Fires regardless of
+        // whether a dynamic ApprovalWorkflow is configured for LOAN_REQUEST — same as
+        // Leave.controller.js's HandleApplyLeave, so the manager is notified even on the legacy
+        // (no-workflow-configured) path where nothing else would have told them.
+        try {
+            const { default: NotificationService } = await import("../utils/NotificationService.js");
+            const { resolveEmployeeManagers } = await import("../utils/managerTeamScope.js");
+            const empName = `${employee.firstname} ${employee.lastname || ""}`.trim();
+            const orgID = employee.organizationID;
+            const { primaryIds, matrixIds } = await resolveEmployeeManagers(employee);
+            const emitOne = async (ids, title, body) => {
+                if (!ids.length) return;
+                await NotificationService.emit({
+                    type: "loanApplied", orgID, title, body,
+                    recipients: ids.map(id => ({ user: id })),
+                    link: "/dashboard/loans", relatedModel: "Loan", relatedId: newLoan._id,
+                });
+            };
+            if (primaryIds.length > 0) {
+                await emitOne(primaryIds, "Loan Request", `${empName} applied for a ${newLoan.loanType} of ₹${Number(loanAmount).toLocaleString('en-IN')}`);
+            }
+            if (matrixIds.length > 0) {
+                await emitOne(matrixIds, "Loan Request (FYI)", `${empName} (matrix report) applied for a ${newLoan.loanType} of ₹${Number(loanAmount).toLocaleString('en-IN')}. Primary manager will approve.`);
+            }
+        } catch (_) { /* non-fatal */ }
 
         res.status(201).json({
             success: true,
@@ -696,6 +724,10 @@ export const HandleSkipEMI = async (req, res) => {
 
         await loan.save();
 
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan EMI Skipped: ${month}/${year} for employee ${loan.employee}`
+        );
+
         res.status(200).json({
             success: true,
             message: `EMI for ${month}/${year} skipped and schedule updated`,
@@ -752,6 +784,10 @@ export const HandleMarkEMIPaid = async (req, res) => {
 
         await loan.save();
 
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan EMI Marked Paid: ${month}/${year} for employee ${loan.employee}`
+        );
+
         res.status(200).json({
             success: true,
             message: `EMI for ${month}/${year} marked as Paid`,
@@ -759,6 +795,74 @@ export const HandleMarkEMIPaid = async (req, res) => {
         });
     } catch (error) {
         console.error("Mark EMI Paid Error:", error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Revert a manually-marked EMI back to Scheduled — undoes a wrong-month "Mark as Paid"
+// mistake (e.g. August's EMI was accidentally marked Paid against September's schedule
+// entry). Reverting restores the entry to 'Scheduled' so the salary engine
+// (utils/salaryEngine.js) can pick it up and deduct it again on the correct payroll run.
+export const HandleRevertEMIPaid = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { month, year, remarks } = req.body;
+
+        const loan = await Loan.findById(id);
+        if (!loan) return res.status(404).json({ success: false, message: "Loan not found" });
+        if (!(await guardOrgScope(req, res, loan.organizationID))) return;
+
+        const m = Number(month);
+        const y = Number(year);
+
+        const scheduleIdx = loan.repaymentSchedule.findIndex(s => s.month === m && s.year === y);
+        if (scheduleIdx === -1) return res.status(400).json({ success: false, message: "Month not found in schedule" });
+
+        const entry = loan.repaymentSchedule[scheduleIdx];
+        if (entry.status !== 'Paid') {
+            return res.status(400).json({ success: false, message: "This EMI is not marked as Paid" });
+        }
+        // An entry Paid via a locked salary calculation must be reversed by unlocking that
+        // calculation instead — SalaryCalculation.controller.js's HandleLockSalary unlock path
+        // is what keeps the calc's own loanBreakdown record in sync; reverting it here would
+        // desync the loan ledger from the (still-locked) payslip that already deducted it.
+        if (entry.remarks?.startsWith('Deducted via salary calculation')) {
+            return res.status(400).json({ success: false, message: "This EMI was deducted via a locked salary calculation. Unlock that salary calculation to reverse it instead." });
+        }
+
+        const paidAmt = entry.totalDeducted || entry.emiAmount;
+        entry.status = 'Scheduled';
+        entry.remarks = remarks || "Reverted to Scheduled manually";
+
+        loan.paidAmount = Math.max(0, Math.round((loan.paidAmount - paidAmt) * 100) / 100);
+        loan.remainingBalance = Math.round((loan.remainingBalance + paidAmt) * 100) / 100;
+        loan.paidInstallments = Math.max(0, loan.paidInstallments - 1);
+
+        if (loan.remainingBalance > 0 && loan.status === 'Completed') {
+            loan.status = 'Disbursed';
+        }
+
+        const actor = await resolveActorInfo(req);
+        await appendModificationLog(loan, "REVERT_EMI_PAID", actor,
+            [{ field: 'schedule', oldValue: `${m}/${y} Paid`, newValue: `${m}/${y} Scheduled` },
+             { field: 'paidAmount', oldValue: Math.round((loan.paidAmount + paidAmt) * 100) / 100, newValue: loan.paidAmount },
+             { field: 'remainingBalance', oldValue: Math.round((loan.remainingBalance - paidAmt) * 100) / 100, newValue: loan.remainingBalance }],
+            remarks || `EMI for ${month}/${year} reverted to Scheduled`
+        );
+
+        await loan.save();
+
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan EMI Reverted to Scheduled: ${month}/${year} for employee ${loan.employee}. Reason: ${remarks || 'Reverted to Scheduled manually'}`
+        );
+
+        res.status(200).json({
+            success: true,
+            message: `EMI for ${month}/${year} reverted to Scheduled`,
+            data: loan
+        });
+    } catch (error) {
+        console.error("Revert EMI Paid Error:", error);
         res.status(500).json({ success: false, message: error.message });
     }
 };
@@ -865,6 +969,10 @@ export const HandlePartialEMI = async (req, res) => {
 
         await loan.save();
         const updatedLoan = await Loan.findById(id).populate('employee', 'firstname lastname empCode');
+
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan Partial EMI: ₹${partial} for ${month}/${year} (₹${deficit} deferred via ${mode}), employee ${loan.employee}`
+        );
 
         res.status(200).json({
             success: true,
@@ -1019,6 +1127,10 @@ export const HandleExtraRecovery = async (req, res) => {
         await loan.save();
         const updatedLoan = await Loan.findById(id).populate('employee', 'firstname lastname empCode');
 
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan Extra Recovery: ₹${extra} for ${month}/${year} (${mode}), employee ${loan.employee}`
+        );
+
         res.status(200).json({
             success: true,
             message: `Extra recovery of ₹${extra.toLocaleString()} applied (${mode.replace(/_/g, ' ')})`,
@@ -1053,6 +1165,10 @@ export const HandleToggleLoanPause = async (req, res) => {
         );
 
         await loan.save();
+
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan ${loan.isPaused ? 'Paused' : 'Resumed'} for employee ${loan.employee}`
+        );
 
         res.status(200).json({
             success: true,
@@ -1315,7 +1431,7 @@ export const HandleGetLoanStatement = async (req, res) => {
         const { id } = req.params;
 
         const loan = await Loan.findById(id)
-            .populate('employee', 'firstname lastname empCode joiningDate contactnumber bankAccountNumber bankName')
+            .populate('employee', 'firstname lastname empCode joiningDate contactnumber bankAccountNumber bankName department costCenter')
             .populate('organizationID', 'name OrganizationURL');
 
         if (!loan) return res.status(404).json({ success: false, message: "Loan not found" });
@@ -1339,10 +1455,20 @@ export const HandleGetLoanStatement = async (req, res) => {
 
         const upcomingEMIs = loan.repaymentSchedule.filter(e => e.status === 'Scheduled').length;
 
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — this route is gated to
+        // HR/Admin/Manager only (no self-view branch), the loan approver viewing an
+        // applicant's bank details from Category C. maskResponseData handles a hydrated
+        // Mongoose doc with a populated sub-document via .toObject() internally (verified
+        // against SalaryCalculation's identical shape in step 3). ABAC (department/cost-center)
+        // layered on top — salary-band is NOT applied here, a loan's principal/balance is a
+        // different concept than the salary figures that mechanism targets.
+        const maskingContext = await resolveMaskingContext(req);
+        const maskedLoan = maskResponseData(loan, resolveMaskedFieldsForEmployee(maskingContext, loan.employee));
+
         res.status(200).json({
             success: true,
             data: {
-                loan,
+                loan: maskedLoan,
                 summary: {
                     totalPaid: Math.round(totalPaid * 100) / 100,
                     totalInterestPaid: Math.round(totalInterestPaid * 100) / 100,
@@ -1382,7 +1508,17 @@ export const HandleUpdateLoan = async (req, res) => {
         if (loanAmount !== undefined) loan.loanAmount = Number(loanAmount);
         if (tenureMonths !== undefined) loan.tenureMonths = Number(tenureMonths);
         if (startDate !== undefined) loan.startDate = startDate;
-        if (recoveryStart !== undefined) loan.recoveryStart = recoveryStart;
+        // Same field-by-field fallback as HandleCreateLoan — an unconditional overwrite here
+        // would null out recoveryStart whenever the edit form's selectors are left on "auto"
+        // (which submits {month:'', year:''}), silently discarding a previously-set custom
+        // recovery-start on unrelated edits.
+        if (recoveryStart !== undefined) {
+            const effectiveStartDate = startDate !== undefined ? startDate : loan.startDate;
+            loan.recoveryStart = {
+                month: recoveryStart?.month || effectiveStartDate.month,
+                year: recoveryStart?.year || effectiveStartDate.year
+            };
+        }
         if (description !== undefined) loan.description = description;
         if (paidInstallments !== undefined) loan.paidInstallments = Math.min(Number(paidInstallments), loan.tenureMonths);
         if (interestRate !== undefined) loan.interestRate = Number(interestRate);
@@ -1453,6 +1589,10 @@ export const HandleUpdateLoan = async (req, res) => {
         await loan.save();
 
         const updatedLoan = await Loan.findById(loan._id).populate('employee', 'firstname lastname empCode');
+
+        logAction(req, "UPDATE", "Loan", loan._id, "Loan", {}, loan.toObject(),
+            `Loan Updated for employee ${loan.employee}`
+        );
 
         res.status(200).json({
             success: true,

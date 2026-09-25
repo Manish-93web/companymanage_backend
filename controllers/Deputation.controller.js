@@ -11,7 +11,7 @@
 //  lookup rather than a full collection scan, and the record has somewhere to put an
 //  approval trail, extension history and letter links.
 //
-//  NOT changed: the HTTP contract. `Saint.Hrms.Frontend` is the LIVE copy and still
+//  NOT changed: the HTTP contract. `DigitalBrandAI.Hrms.Frontend` is the LIVE copy and still
 //  posts `toOrganizationID` / `salaryOrganizationID` and reads them back. Those two
 //  fields are translated to and from the ownership matrix at this boundary — see
 //  `toOwnership` / `toLegacySalaryOrg` below — so Phase 1 is a storage change the UI

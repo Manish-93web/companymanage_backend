@@ -13,7 +13,7 @@ const options = {
 		],
 		tags: [
 			// ─── AUTHENTICATION ───────────────────────────────────────────────────────────────────────
-			{ name: "Tenant - Dedicated DB",      description: "🗄️ Provision / migrate / route dedicated-database tenants (SAINT Admin) + public tenant resolve" },
+			{ name: "Tenant - Dedicated DB",      description: "🗄️ Provision / migrate / route dedicated-database tenants (DigitalBrandAI Admin) + public tenant resolve" },
 				{ name: "Auth - Employee",            description: "🔐 Employee login, logout, password reset, email verification, and session check" },
 			{ name: "Auth - HR",                  description: "🔐 HR login, logout, session check, and OTP verification" },
 			{ name: "Auth - Admin",               description: "🔐 Super-admin login, logout, and session check" },
@@ -75,6 +75,12 @@ const options = {
 			{ name: "Appraisal - Cycles",         description: "⭐ Manage appraisal cycles: create, activate, close, normalize scores, and calibrate" },
 			{ name: "Appraisal - Reviews",        description: "⭐ Self-assessment, manager review submission, and individual appraisal records" },
 			{ name: "Appraisal - Admin",          description: "⭐ HR/Admin: approve, reject, bulk-approve appraisals, and pay bonuses" },
+			{ name: "Performance - Goals",        description: "⭐ Per-employee goals / OKRs: create, track progress, cascade, and score into an appraisal" },
+			{ name: "Performance - Feedback",     description: "⭐ Continuous feedback notes and 1:1 meeting records, auto-linked to the appraisal cycle covering their date" },
+			{ name: "Performance - 360°",         description: "⭐ Peer / subordinate / skip-level review: nominate reviewers, answer invitations, and read the aggregated panel" },
+			{ name: "Performance - PIP",          description: "⭐ Performance Improvement Plans: SMART objectives, a fixed window, check-ins and a recorded outcome" },
+			{ name: "Engagement - Recognition",   description: "⭐ Peer recognition wall: give kudos, react, and (HR) moderate" },
+			{ name: "Engagement - Pulse",         description: "⭐ Pulse surveys and eNPS: short recurring surveys with anonymous, aggregated results" },
 			{ name: "Appraisal - Reports",        description: "⭐ Appraisal analytics: department-wise, rating distribution, increment impact, salary revision, and more" },
 			{ name: "Appraisal - Letters",        description: "⭐ Increment letters and salary revision documents for employees" },
 
@@ -136,7 +142,7 @@ const options = {
 			{ name: "Admin - Reports",            description: "🛠️ Admin-level cross-organization reports and data views" },
 			{ name: "Admin - Data Views",         description: "🛠️ Admin data views: attendance, salary, requests, notices, leave balances" },
 			{ name: "Admin - Imports",            description: "🛠️ Admin import utilities" },
-			{ name: "Plans & Subscriptions",      description: "💳 SAINT super-admin: dynamic plan catalog — features, monthly quotas (WhatsApp/Email/SMS/Storage), gauge limits, onboard defaults, + per-org usage" },
+			{ name: "Plans & Subscriptions",      description: "💳 DigitalBrandAI super-admin: dynamic plan catalog — features, monthly quotas (WhatsApp/Email/SMS/Storage), gauge limits, onboard defaults, + per-org usage" },
 
 			// ─── OTHER ────────────────────────────────────────────────────────────────────────────────
 			{ name: "Dashboard",                  description: "📈 Employee and manager dashboard summary data" },
@@ -195,6 +201,7 @@ const options = {
 
 			// ─── APPROVAL WORKFLOW ────────────────────────────────────────────────────────────────────
 			{ name: "Approval Workflow",          description: "⚙️ Dynamic multi-step approval workflow engine: define workflows, track instances, and take approval actions" },
+			{ name: "Unified Approval Inbox",     description: "📥 Single cross-module read aggregator (Leave, Reimbursement, Regularization, Visit Report, General Request, Profile Update, Loan, Salary Revision, Resignation, Custom Workflow) for Manager/HR/Admin — 'Approval Inbox' screen. Read-only: each item's Approve/Reject still goes through that module's OWN endpoint (see each item's `module` field, documented on the tag's endpoints below)." },
 
 			// ─── TEMPLATE MANAGEMENT ──────────────────────────────────────────────────────────────────
 			{ name: "Template Management",        description: "📄 HR document templates: create, version, publish, and generate documents (Offer Letter, Appointment Letter, etc.)" },
@@ -1056,7 +1063,7 @@ const options = {
 						lastname: { type: "string" },
 						email: { type: "string" },
 						contactnumber: { type: "string" },
-						profilePhoto: { type: "string", description: "Profile picture — an <img>-loadable signed media URL (e.g. `/api/v1/media?ref=…&sig=…`) on read; stored internally as a file ref. Upload via `POST /api/v1/employee/photo` (multipart, no base64)." },
+						profilePhoto: { type: "string", description: "Profile picture — an <img>-loadable signed media URL (e.g. `/api/v1/media?ref=…&sig=…`) on read; stored internally as a blob ref. Upload via `POST /api/v1/employee/photo` (multipart, no base64)." },
 						dob: { type: "string", format: "date" },
 						role: { type: "string" },
 						empCode: { type: "string" },
@@ -1182,7 +1189,7 @@ const options = {
 				},
 				EmployeeDocument: {
 					type: "object",
-					description: "An employee's KYC / statutory / education / experience document. The file is stored via the secure-upload stack (local disk) and served ONLY through the authenticated `/api/v1/secure-file` proxy — `fileUrl` is an internal reference, never a public URL.",
+					description: "An employee's KYC / statutory / education / experience document. The file is stored via the secure-upload stack (blob in prod) and served ONLY through the authenticated `/api/v1/secure-file` proxy — `fileUrl` is an internal reference, never a public URL.",
 					properties: {
 						_id: { type: "string" },
 						employee: { type: "string", description: "Employee _id" },
@@ -1505,7 +1512,7 @@ const options = {
 								lat: { type: "number" },
 								lng: { type: "number" },
 								distanceFromZone: { type: "number", description: "Meters between check-in coords and zone center (Haversine)." },
-								photoURL: { type: "string", description: "Signed media URL on READ. On WRITE send a base64 data URI — the server stores it to disk, stores only a ref, and returns a short-lived signed /api/v1/media URL (default 7d TTL). Do not persist the returned URL." },
+								photoURL: { type: "string", description: "Signed media URL on READ. On WRITE send a base64 data URI — the server uploads it to Azure Blob, stores only a ref, and returns a short-lived signed /api/v1/media URL (default 7d TTL). Do not persist the returned URL." },
 								notes: { type: "string" },
 								device: { type: "string", description: "Read-only. Resolved server-side from the employee's own HR-approved registered device (Employee.device — see DeviceRequestsPage). Empty for a web-only session, since device registration is a mobile-only concept." }
 							}
@@ -1985,7 +1992,7 @@ const options = {
 				}
 			},
 			/* ================= AUTH ROUTES ================= */
-			/* ================= PLANS & SUBSCRIPTIONS (SAINT super-admin only) ================= */
+			/* ================= PLANS & SUBSCRIPTIONS (DigitalBrandAI super-admin only) ================= */
 			"/api/v1/plan": {
 				get: {
 					tags: ["Plans & Subscriptions"],
@@ -2404,7 +2411,7 @@ const options = {
 					tags: ["Dashboard"],
 					security: [{ bearerAuth: [] }],
 					summary: "Subscription warning banner status (trial ending, seat limit near/over, etc.) for the caller's org",
-					description: "SAINT super-admin (no org context) always returns show:false — nothing to warn about.",
+					description: "DigitalBrandAI super-admin (no org context) always returns show:false — nothing to warn about.",
 					responses: { 200: { description: "{ isAdmin, show, ...warning detail }" } }
 				}
 			},
@@ -2885,7 +2892,7 @@ const options = {
 					tags: ["Employee"],
 					security: [{ bearerAuth: [] }],
 					summary: "Upload / Update Employee Profile Photo",
-					description: "Uploads a profile picture as **raw binary multipart** (never base64) and stores it on disk (category `profile-photos`).\n\n**Access & target resolution**\n- Any authenticated user may update **their own** photo (omit `employeeId`).\n- **HR** may update any employee **within their org hierarchy** by passing `employeeId`.\n- **Admin** may update any employee by passing `employeeId`.\n\nThe response `profilePhoto` is a signed, `<img>`-loadable media URL.",
+					description: "Uploads a profile picture as **raw binary multipart** (never base64) and stores it in blob storage (category `profile-photos`).\n\n**Access & target resolution**\n- Any authenticated user may update **their own** photo (omit `employeeId`).\n- **HR** may update any employee **within their org hierarchy** by passing `employeeId`.\n- **Admin** may update any employee by passing `employeeId`.\n\nThe response `profilePhoto` is a signed, `<img>`-loadable media URL.",
 					requestBody: {
 						required: true,
 						content: {
@@ -2922,7 +2929,7 @@ const options = {
 					tags: ["Employee - Admin"],
 					security: [{ bearerAuth: [] }],
 					summary: "Update Employee",
-					description: "Updates an employee. Accepts **any subset** of the fields on `DetailedEmployee`, including all extended greytHR/Keka fields (salutation, middleName, displayName, personalEmail, alternateContactNumber, placeOfBirth, religion, casteCategory, motherName, marriageDate, physicallyChallenged/disabilityType/disabilityPercentage, internationalWorker, covidVaccination, voterIDNumber, nameAsPerAadhaar, nameAsPerPAN, accountType, paymentMode, workLocation, costCenter, businessUnit, dependents[]).\n\n`profilePhoto` may be sent inline (a data-URL is stored to disk automatically), but the preferred path is the dedicated **multipart** endpoint `POST /api/v1/employee/photo`. Nested objects (addresses, covidVaccination) and array fields (dependents, previousEmployment) are replaced wholesale.",
+					description: "Updates an employee. Accepts **any subset** of the fields on `DetailedEmployee`, including all extended greytHR/Keka fields (salutation, middleName, displayName, personalEmail, alternateContactNumber, placeOfBirth, religion, casteCategory, motherName, marriageDate, physicallyChallenged/disabilityType/disabilityPercentage, internationalWorker, covidVaccination, voterIDNumber, nameAsPerAadhaar, nameAsPerPAN, accountType, paymentMode, workLocation, costCenter, businessUnit, dependents[]).\n\n`profilePhoto` may be sent inline (a data-URL is stored to blob storage automatically), but the preferred path is the dedicated **multipart** endpoint `POST /api/v1/employee/photo`. Nested objects (addresses, covidVaccination) and array fields (dependents, previousEmployment) are replaced wholesale.",
 					requestBody: { content: { "application/json": { schema: { allOf: [ { type: "object", properties: { employeeId: { type: "string", description: "Target employee _id" } } }, { $ref: "#/components/schemas/DetailedEmployee" } ] } } } },
 					responses: { 200: { description: "OK" } }
 				}
@@ -4239,7 +4246,7 @@ const options = {
 					tags: ["Visit Tracking - Schedules"],
 					security: [{ bearerAuth: [] }],
 					summary: "Bulk-import historical visit records (VISIT_SCHEDULE_MANAGE)",
-					description: "For historical field-visit data from a client's previous system (already reshaped client-side — either a hand-filled SAINT template, or a raw greytHR 'EmployeeSwipeDetails' export auto-detected and paired into visits by the Bulk Import dialog itself; employeeID is pre-resolved either way, not a raw code). Every created record gets source:'Imported', status:'Completed', verificationStatus:'Verified' (auto-approved — historical data shouldn't clutter the live approval queue). Not all-or-none at the HTTP layer: each row is validated independently and per-row outcomes are returned in data.perRow, mirroring POST /incentive/bulk's contract. The dialog itself is not all-or-none either — rows that don't resolve client-side (unknown employee, bad dates) are reported as skipped, not blocking the rest of a large historical file, and large files are chunked into 1000-row calls before ever reaching this endpoint.",
+					description: "For historical field-visit data from a client's previous system (already reshaped client-side — either a hand-filled DigitalBrandAI template, or a raw greytHR 'EmployeeSwipeDetails' export auto-detected and paired into visits by the Bulk Import dialog itself; employeeID is pre-resolved either way, not a raw code). Every created record gets source:'Imported', status:'Completed', verificationStatus:'Verified' (auto-approved — historical data shouldn't clutter the live approval queue). Not all-or-none at the HTTP layer: each row is validated independently and per-row outcomes are returned in data.perRow, mirroring POST /incentive/bulk's contract. The dialog itself is not all-or-none either — rows that don't resolve client-side (unknown employee, bad dates) are reported as skipped, not blocking the rest of a large historical file, and large files are chunked into 1000-row calls before ever reaching this endpoint.",
 					requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["rows"], properties: {
 						rows: { type: "array", maxItems: 2000, items: { type: "object", required: ["employeeID", "clientName", "checkInDateTime"], properties: {
 							employeeID: { type: "string", description: "Already resolved client-side against the requester's own employee list." },
@@ -6825,13 +6832,14 @@ const options = {
 
 			/* ================= APPRAISAL MODULE ================= */
 			// Appraisal Templates
-			"/api/v1/appraisal-template/create": {
+			"/api/v1/appraisal-template/save": {
 				post: {
 					tags: ["Appraisal - Templates"],
 					security: [{ bearerAuth: [] }],
-					summary: "Create Appraisal Template",
-					requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/AppraisalTemplate" } } } },
-					responses: { 201: { description: "Created" } }
+					summary: "Create or Update Appraisal Template (single upsert endpoint)",
+					description: "Body.id present → updates that template; absent → creates a new one. Replaces the old separate create/update routes.",
+					requestBody: { content: { "application/json": { schema: { allOf: [{ $ref: "#/components/schemas/AppraisalTemplate" }, { type: "object", properties: { id: { type: "string", description: "Omit to create; pass an existing template's _id to update it" } } }] } } } },
+					responses: { 200: { description: "Created or updated" } }
 				}
 			},
 			"/api/v1/appraisal-template/all": {
@@ -6839,7 +6847,14 @@ const options = {
 					tags: ["Appraisal - Templates"],
 					security: [{ bearerAuth: [] }],
 					summary: "Get All Templates",
-					responses: { 200: { description: "OK" } }
+					parameters: [
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Case-insensitive match against name/description" },
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants); Admin sees all when omitted" },
+						{ in: "query", name: "isActive", schema: { type: "string", enum: ["true", "false"] } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20 } }
+					],
+					responses: { 200: { description: "OK — { success, data, pagination: { total, page, limit, pages } }" } }
 				}
 			},
 			"/api/v1/appraisal-template/one/{id}": {
@@ -6849,16 +6864,6 @@ const options = {
 					summary: "Get Template by ID",
 					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
 					responses: { 200: { description: "OK" } }
-				}
-			},
-			"/api/v1/appraisal-template/update/{id}": {
-				patch: {
-					tags: ["Appraisal - Templates"],
-					security: [{ bearerAuth: [] }],
-					summary: "Update Template",
-					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
-					requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/AppraisalTemplate" } } } },
-					responses: { 200: { description: "Updated" } }
 				}
 			},
 			"/api/v1/appraisal-template/delete/{id}": {
@@ -6872,13 +6877,14 @@ const options = {
 			},
 
 			// Appraisal Cycles
-			"/api/v1/appraisal-cycle/create": {
+			"/api/v1/appraisal-cycle/save": {
 				post: {
 					tags: ["Appraisal - Cycles"],
 					security: [{ bearerAuth: [] }],
-					summary: "Create Appraisal Cycle",
-					requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/AppraisalCycle" } } } },
-					responses: { 201: { description: "Created" } }
+					summary: "Create or Update Appraisal Cycle (single upsert endpoint)",
+					description: "Body.id present → updates that cycle (Draft: all fields; Active/Closed/Completed: only name/deadlines/effectiveFrom/notes/bellCurve); absent → creates a new Draft cycle. Replaces the old separate create/update routes.",
+					requestBody: { content: { "application/json": { schema: { allOf: [{ $ref: "#/components/schemas/AppraisalCycle" }, { type: "object", properties: { id: { type: "string", description: "Omit to create; pass an existing cycle's _id to update it" } } }] } } } },
+					responses: { 200: { description: "Created or updated" } }
 				}
 			},
 			"/api/v1/appraisal-cycle/all": {
@@ -6886,7 +6892,14 @@ const options = {
 					tags: ["Appraisal - Cycles"],
 					security: [{ bearerAuth: [] }],
 					summary: "Get All Cycles",
-					responses: { 200: { description: "OK" } }
+					parameters: [
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Case-insensitive match against cycle name" },
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants); Admin sees all when omitted" },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Draft", "Active", "Closed", "Completed"] } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20 } }
+					],
+					responses: { 200: { description: "OK — { success, data, pagination: { total, page, limit, pages } }" } }
 				}
 			},
 			"/api/v1/appraisal-cycle/one/{id}": {
@@ -6896,16 +6909,6 @@ const options = {
 					summary: "Get Cycle by ID",
 					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
 					responses: { 200: { description: "OK" } }
-				}
-			},
-			"/api/v1/appraisal-cycle/update/{id}": {
-				patch: {
-					tags: ["Appraisal - Cycles"],
-					security: [{ bearerAuth: [] }],
-					summary: "Update Cycle",
-					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
-					requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/AppraisalCycle" } } } },
-					responses: { 200: { description: "Updated" } }
 				}
 			},
 			"/api/v1/appraisal-cycle/activate/{id}": {
@@ -7035,7 +7038,10 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Get Cycle Summary Report",
-					parameters: [{ in: "query", name: "cycleId", required: true, schema: { type: "string" } }],
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants)" }
+					],
 					responses: { 200: { description: "OK" } }
 				}
 			},
@@ -7045,34 +7051,1087 @@ const options = {
 					security: [{ bearerAuth: [] }],
 					summary: "Get Employee Appraisal History",
 					description: "Employees may only view their own history; HR/Admin/Manager can pass employeeId to view any employee's.",
-					parameters: [{ in: "query", name: "employeeId", schema: { type: "string" }, description: "Required for HR/Admin/Manager; ignored (self) for Employee role" }],
+					parameters: [
+						{ in: "query", name: "employeeId", schema: { type: "string" }, description: "Required for HR/Admin/Manager; ignored (self) for Employee role" },
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants)" }
+					],
 					responses: { 200: { description: "OK" }, 400: { description: "employeeId is required" } }
 				}
 			},
-			"/api/v1/appraisal/reports/department-summary": {
+
+			/* ================= PERFORMANCE: GOALS (Phase B) ================= */
+			// Three list surfaces on ONE resource router, differing by SCOPE not by role
+			// prefix: /my is self-service, /my-team is the caller's resolved team, /all is
+			// org-wide. Same shape the Appraisal and Leave modules already use, and the
+			// `/my-*` + `/team-*` convention in API_ARCHITECTURE.md §9.
+			"/api/v1/goal/my": {
 				get: {
-					tags: ["Appraisal - Reports"],
+					tags: ["Performance - Goals"],
 					security: [{ bearerAuth: [] }],
-					summary: "Get Department Summary Report",
-					parameters: [{ in: "query", name: "departmentId", schema: { type: "string" } }],
+					summary: "Get My Goals",
+					description: "The caller's own goals. Employee token.",
+					parameters: [
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Not-Started", "In-Progress", "Completed", "Cancelled"] } },
+						{ in: "query", name: "category", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
 					responses: { 200: { description: "OK" } }
 				}
 			},
-			"/api/v1/appraisal/reports/bonus-distribution": {
+			"/api/v1/goal/for-cycle/{cycleId}": {
 				get: {
-					tags: ["Appraisal - Reports"],
+					tags: ["Performance - Goals"],
 					security: [{ bearerAuth: [] }],
-					summary: "Get Bonus Distribution Report",
+					summary: "Get My Goals For An Appraisal Cycle",
+					description: "Goals tagged to the cycle, plus untagged goals whose due date falls inside the cycle's performance period. This is the list the self-assessment screen scores.",
+					parameters: [
+						{ in: "path", name: "cycleId", required: true, schema: { type: "string" } }
+					],
+					responses: { 200: { description: "OK" }, 404: { description: "Cycle not found" } }
+				}
+			},
+			"/api/v1/goal/my-team": {
+				get: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get Team Goals (Manager)",
+					description: "Goals of the caller's resolved team (reporting + matrix + team entity + host-manager deputations). `employeeId` may only narrow within that team.",
+					parameters: [
+						{ in: "query", name: "employeeId", schema: { type: "string" }, description: "Narrow to one report. 403 if they are not in your team." },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Not-Started", "In-Progress", "Completed", "Cancelled"] } },
+						{ in: "query", name: "category", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" }, 403: { description: "That employee is not in your team" } }
+				}
+			},
+			"/api/v1/goal/all": {
+				get: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get All Goals (HR/Admin)",
+					description: "Every goal in the caller's org scope. Requires APPRAISAL_VIEW (or HR/Admin role).",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants)" },
+						{ in: "query", name: "employeeId", schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Not-Started", "In-Progress", "Completed", "Cancelled"] } },
+						{ in: "query", name: "category", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
 					responses: { 200: { description: "OK" } }
 				}
 			},
-			"/api/v1/appraisal/letters/download/{appraisalId}": {
+			"/api/v1/goal/reports/progress-summary": {
 				get: {
-					tags: ["Appraisal - Letters"],
+					tags: ["Performance - Goals"],
 					security: [{ bearerAuth: [] }],
-					summary: "Download Increment Letter",
-					parameters: [{ in: "path", name: "appraisalId", required: true, schema: { type: "string" } }],
-					responses: { 200: { description: "PDF file" } }
+					summary: "Goal Progress Summary",
+					description: "Totals, average progress, employees with goals, and overdue count for the caller's org scope.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/goal/one/{id}": {
+				get: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get Goal By Id",
+					description: "Self, the employee's manager, or HR/Admin in scope.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "Not authorized" }, 404: { description: "Goal not found" } }
+				}
+			},
+			"/api/v1/goal/save": {
+				post: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Create Or Update A Goal",
+					description: "Single upsert — `id` in the body decides create vs update. Gated by the `appraisalModuleEnabled` org toggle (create entry point).",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										id: { type: "string", description: "Present = update that goal; absent = create a new one" },
+										employeeID: { type: "string", description: "Whose goal. Defaults to the caller when omitted. Ignored on update — a goal cannot change owner." },
+										title: { type: "string" },
+										description: { type: "string" },
+										category: { type: "string", enum: ["Individual", "Team", "Organizational", "Development"] },
+										weightage: { type: "number", minimum: 0, maximum: 100, description: "Relative weight within the employee's goal set. Not required to sum to 100 — scoring normalizes by the weight actually present." },
+										measurementType: { type: "string", enum: ["Percentage", "Number", "Currency", "Milestone"] },
+										targetValue: { type: "number" },
+										currentValue: { type: "number" },
+										unit: { type: "string" },
+										progress: { type: "number", minimum: 0, maximum: 100 },
+										startDate: { type: "string", format: "date", nullable: true },
+										dueDate: { type: "string", format: "date", nullable: true },
+										status: { type: "string", enum: ["Not-Started", "In-Progress", "Completed", "Cancelled"] },
+										maxScore: { type: "number", minimum: 1, description: "Scale this goal is rated on inside an appraisal" },
+										appraisalCycleID: { type: "string", nullable: true },
+										parentGoalID: { type: "string", nullable: true, description: "Cascading — the goal this one rolls up into" }
+									},
+									required: ["title"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Saved" }, 400: { description: "Validation error" }, 403: { description: "Not authorized for this employee, or module disabled" } }
+				}
+			},
+			"/api/v1/goal/check-in": {
+				post: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Record Goal Progress",
+					description: "Appends to the goal's check-in log AND moves the goal's own progress/status forward. A check-in never revives a Cancelled goal.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										goalId: { type: "string" },
+										progress: { type: "number", minimum: 0, maximum: 100 },
+										currentValue: { type: "number" },
+										note: { type: "string" }
+									},
+									required: ["goalId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Progress updated" }, 403: { description: "Not authorized" }, 404: { description: "Goal not found" } }
+				}
+			},
+			"/api/v1/goal/score": {
+				post: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Score A Goal",
+					description: "Only the subject may write `selfScore`; only a manager/HR may write `managerScore`.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										goalId: { type: "string" },
+										selfScore: { type: "number" },
+										selfRemark: { type: "string" },
+										managerScore: { type: "number" },
+										managerRemark: { type: "string" }
+									},
+									required: ["goalId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Scored" }, 400: { description: "Score out of range" }, 403: { description: "Wrong side of the review" } }
+				}
+			},
+			"/api/v1/goal/delete/{id}": {
+				delete: {
+					tags: ["Performance - Goals"],
+					security: [{ bearerAuth: [] }],
+					summary: "Delete A Goal",
+					description: "Refused while other goals cascade from this one. Any score already snapshotted onto a submitted appraisal is unaffected.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Deleted" }, 400: { description: "Child goals cascade from this one" }, 403: { description: "Not authorized" } }
+				}
+			},
+
+			/* ================= PERFORMANCE: CONTINUOUS FEEDBACK (Phase B) ================= */
+			// Visibility contract, enforced per row in the controller:
+			//   Private -> the AUTHOR only (not the subject, not their manager, not HR).
+			//   Shared  -> author + subject + subject's managers + HR/Admin in scope.
+			// Every list also ORs in the caller's own notes regardless of visibility.
+			"/api/v1/continuous-feedback/my": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get Feedback About Me",
+					description: "Shared notes about the caller, plus anything the caller wrote.",
+					parameters: [
+						{ in: "query", name: "type", schema: { type: "string", enum: ["Feedback", "OneOnOne"] } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "goalId", schema: { type: "string" } },
+						{ in: "query", name: "sentiment", schema: { type: "string", enum: ["Praise", "Constructive", "Neutral"] } },
+						{ in: "query", name: "from", schema: { type: "string", format: "date" } },
+						{ in: "query", name: "to", schema: { type: "string", format: "date" } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/continuous-feedback/given": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get Feedback I Wrote",
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/continuous-feedback/my-team": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get Feedback About My Team (Manager)",
+					parameters: [
+						{ in: "query", name: "employeeId", schema: { type: "string" }, description: "Narrow to one report. 403 if they are not in your team." }
+					],
+					responses: { 200: { description: "OK" }, 403: { description: "That employee is not in your team" } }
+				}
+			},
+			"/api/v1/continuous-feedback/all": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get All Shared Feedback (HR/Admin)",
+					description: "Shared notes across the caller's org scope. Private notes are NEVER returned here — by design.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "employeeId", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/continuous-feedback/for-appraisal": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Feedback Roll-up For One Appraisal",
+					description: "Every Shared note about one employee inside one cycle's performance period, plus a tally (`summary`). Matches on the stamped cycle OR the date window, so notes written before the cycle existed still roll up.",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "employeeId", schema: { type: "string" }, description: "Defaults to the caller. Reading someone else's needs the same authority as writing about them." }
+					],
+					responses: { 200: { description: "OK" }, 400: { description: "cycleId is required" }, 403: { description: "Not authorized" } }
+				}
+			},
+			"/api/v1/continuous-feedback/one/{id}": {
+				get: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Get One Note",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "Private to its author, or not authorized" }, 404: { description: "Note not found" } }
+				}
+			},
+			"/api/v1/continuous-feedback/save": {
+				post: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Create Or Update A Note",
+					description: "Single upsert — `id` in the body decides create vs update. Only the AUTHOR may update. `appraisalCycleID` is auto-stamped from `meetingDate`, never supplied by the client. Gated by the `appraisalModuleEnabled` org toggle (create entry point).",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										id: { type: "string", description: "Present = update that note (author only)" },
+										type: { type: "string", enum: ["Feedback", "OneOnOne"], default: "Feedback" },
+										employeeID: { type: "string", description: "Who the note is about. Defaults to the caller." },
+										goalID: { type: "string", nullable: true, description: "Must belong to the same employee" },
+										title: { type: "string" },
+										content: { type: "string" },
+										sentiment: { type: "string", enum: ["Praise", "Constructive", "Neutral"] },
+										visibility: { type: "string", enum: ["Shared", "Private"], default: "Shared" },
+										meetingDate: { type: "string", format: "date" },
+										agenda: { type: "string", description: "1:1 only" },
+										actionItems: {
+											type: "array",
+											items: {
+												type: "object",
+												properties: {
+													text: { type: "string" },
+													dueDate: { type: "string", format: "date", nullable: true },
+													completed: { type: "boolean" }
+												}
+											}
+										}
+									},
+									required: ["content"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Saved" }, 400: { description: "Validation error" }, 403: { description: "Not the author, not authorized for this employee, or module disabled" } }
+				}
+			},
+			"/api/v1/continuous-feedback/toggle-action-item": {
+				post: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Tick / Untick A 1:1 Action Item",
+					description: "Open to the author AND the subject — an action item is usually the employee's to close.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										feedbackId: { type: "string" },
+										index: { type: "integer", minimum: 0 },
+										completed: { type: "boolean" }
+									},
+									required: ["feedbackId", "index"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Updated" }, 400: { description: "Action item not found" }, 403: { description: "Not the author or the employee" } }
+				}
+			},
+			"/api/v1/continuous-feedback/delete/{id}": {
+				delete: {
+					tags: ["Performance - Feedback"],
+					security: [{ bearerAuth: [] }],
+					summary: "Delete A Note",
+					description: "Author only. HR can read Shared notes but must not rewrite or remove someone else's words.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Deleted" }, 403: { description: "Only the author can delete this note" } }
+				}
+			},
+
+			/* ================= PERFORMANCE: 360° PEER REVIEW (§5c) ================= */
+			// Anonymity contract, enforced in HandleGetPeerReviewsForAppraisal:
+			//   The NOMINATION LIST always carries names (the manager has to chase people).
+			//   Review CONTENT is unattributed for everyone but HR/Admin when the template is
+			//   anonymous, and is withheld entirely until 2 reviews are in — one unattributed
+			//   response beside a list showing exactly one "Submitted" is not anonymous.
+			"/api/v1/peer-review/my-pending": {
+				get: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Reviews I Have Been Asked To Give",
+					description: "Any employee can be nominated, so this needs no appraisal permission — it is hard-scoped to the caller's own invitations. Never exposes the subject's own scores.",
+					parameters: [
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Invited", "Submitted", "Declined"], default: "Invited" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Filters on the subject's name/code, applied page-locally" },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/peer-review/one/{id}": {
+				get: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Open One Review Form",
+					description: "The nominated reviewer only. This is the one endpoint where review content is attributable, so nobody else may read it — HR reads content through /for-appraisal, where the anonymity contract is applied.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "This review was not assigned to you" }, 404: { description: "Not found" } }
+				}
+			},
+			"/api/v1/peer-review/submit": {
+				post: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Submit A 360° Review",
+					description: "Re-editable until the cycle's manager-review deadline passes or the appraisal is Approved/Rejected. Scores merge onto the question snapshot frozen at nomination, so a template edited since cannot change what was answered. Re-aggregates Appraisal.peerScores on success.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										reviewId: { type: "string" },
+										scores: {
+											type: "array",
+											description: "Partial submission is allowed — unscored questions drop out of the weighting rather than counting as zero.",
+											items: {
+												type: "object",
+												properties: {
+													criteriaName: { type: "string" },
+													score: { type: "number" },
+													remark: { type: "string" }
+												}
+											}
+										},
+										strengths: { type: "string" },
+										improvements: { type: "string" },
+										overallRemark: { type: "string" }
+									},
+									required: ["reviewId", "scores"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Submitted" }, 400: { description: "Score out of range, nothing scored, deadline passed, or cycle closed" }, 403: { description: "This review was not assigned to you" } }
+				}
+			},
+			"/api/v1/peer-review/decline": {
+				post: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Decline A Review Invitation",
+					description: "\"I have never worked with this person\" is better data than a guessed rating. Declining after submitting retracts the review from the aggregate.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: { reviewId: { type: "string" }, declineReason: { type: "string" } },
+									required: ["reviewId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Declined" }, 403: { description: "This review was not assigned to you" } }
+				}
+			},
+			"/api/v1/peer-review/for-appraisal": {
+				get: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "The 360° Panel For One Appraisal",
+					description: "Subject, their manager, or HR in scope. Returns the nomination list (always named), the aggregate, and review content subject to the anonymity contract — see `identitiesHidden` and `contentWithheld` in the response.",
+					parameters: [{ in: "query", name: "appraisalId", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "Not authorized for this appraisal" }, 404: { description: "Appraisal not found" } }
+				}
+			},
+			"/api/v1/peer-review/nominate": {
+				post: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Nominate 360° Reviewers",
+					description: "The subject's manager or HR in scope — NOT the subject themselves, by design. Partial success: each rejected nomination comes back in `skipped` with a reason rather than failing the batch.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										appraisalId: { type: "string" },
+										reviewers: {
+											type: "array",
+											items: {
+												type: "object",
+												properties: {
+													reviewerID: { type: "string" },
+													reviewerType: { type: "string", enum: ["Peer", "Subordinate", "Skip-Level", "Other"], default: "Peer" }
+												},
+												required: ["reviewerID"]
+											}
+										}
+									},
+									required: ["appraisalId", "reviewers"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Nominated (check `skipped`)" }, 400: { description: "360° not enabled on this template, appraisal already closed, or template has no questions" }, 403: { description: "Not authorized, or module disabled" } }
+				}
+			},
+			"/api/v1/peer-review/delete/{id}": {
+				delete: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "Remove A Reviewer",
+					description: "Removing an already-submitted review withdraws it from the score — the aggregate is recomputed immediately.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Removed" }, 400: { description: "Appraisal already Approved/Rejected" }, 403: { description: "Not authorized" } }
+				}
+			},
+			"/api/v1/peer-review/all": {
+				get: {
+					tags: ["Performance - 360°"],
+					security: [{ bearerAuth: [] }],
+					summary: "All 360° Reviews (HR)",
+					description: "HR/Admin, org-scoped. Names are always present: HR is never anonymised.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Invited", "Submitted", "Declined"] } },
+						{ in: "query", name: "employeeId", schema: { type: "string" } },
+						{ in: "query", name: "reviewerType", schema: { type: "string", enum: ["Peer", "Subordinate", "Skip-Level", "Other"] } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Reviewer name" },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/appraisal/reports/nine-box": {
+				get: {
+					tags: ["Appraisal - Reports"],
+					security: [{ bearerAuth: [] }],
+					summary: "9-Box Grid (Performance × Potential)",
+					description: "Performance is `finalRatingScore ?? managerRatingScore` (so the grid works during calibration, not only after approval); potential is `hrPotentialRating ?? potentialRating`. Bands are fixed thirds / 1-2,3,4-5 so the grid means the same thing in every org. Employees missing either axis come back in `unrated` with which axis is missing.",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
+					responses: { 200: { description: "OK" }, 400: { description: "cycleId is required" } }
+				}
+			},
+			/* ================= PERFORMANCE: IMPROVEMENT PLANS (§5e) ================= */
+			// Access model: HR in org scope, or the employee's manager, may write. The SUBJECT
+			// may only read their own plans and acknowledge them — never open, edit or close one.
+			// Draft plans are never returned to the subject: a plan still being written is not
+			// yet a plan, and is not how someone should first hear about it.
+			"/api/v1/pip/my": {
+				get: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "My Improvement Plans",
+					description: "The caller's own plans. Drafts are excluded, and a `status=Draft` query cannot ask its way past that.",
+					parameters: [
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Active", "Completed", "Cancelled"] } },
+						{ in: "query", name: "outcome", schema: { type: "string", enum: ["Successful", "Extended", "Unsuccessful"] } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pip/acknowledge": {
+				post: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Acknowledge My Plan",
+					description: "The subject confirms the plan was discussed with them. NOT an approval — a PIP cannot be refused — but a plan the employee never saw is the version that falls apart later. The only write an employee may make on their own plan.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: { pipId: { type: "string" }, employeeComment: { type: "string" } },
+									required: ["pipId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Acknowledged" }, 400: { description: "Plan is not Active" }, 403: { description: "Only the employee the plan is about can acknowledge it" } }
+				}
+			},
+			"/api/v1/pip/my-team": {
+				get: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "My Team's Improvement Plans",
+					description: "Resolved team scope (resolveManagedEmployeeIDs) — no org filter, so cross-org and matrix reports are included.",
+					parameters: [
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Draft", "Active", "Completed", "Cancelled"] } },
+						{ in: "query", name: "endingWithinDays", schema: { type: "integer" }, description: "Active plans ending within N days" },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pip/all": {
+				get: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "All Improvement Plans (HR)",
+					description: "HR/Admin, org-scoped, paginated and searchable.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Draft", "Active", "Completed", "Cancelled"] } },
+						{ in: "query", name: "outcome", schema: { type: "string", enum: ["Successful", "Extended", "Unsuccessful"] } },
+						{ in: "query", name: "employeeId", schema: { type: "string" } },
+						{ in: "query", name: "endingWithinDays", schema: { type: "integer" } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 200 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pip/reports/summary": {
+				get: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Improvement Plan Summary",
+					description: "Counts by status and outcome, plus how many are ending within 7 days or still unacknowledged.",
+					parameters: [{ in: "query", name: "organizationID", schema: { type: "string" } }],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pip/one/{id}": {
+				get: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "One Improvement Plan",
+					description: "Subject, their manager, or HR in scope. The subject is refused on a Draft.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "Not authorized, or the plan is still a Draft" }, 404: { description: "Not found" } }
+				}
+			},
+			"/api/v1/pip/save": {
+				post: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Create Or Update A Plan",
+					description: "Single upsert — `id` present updates, absent creates. One open (Draft or Active) plan per employee at a time: two concurrent plans make \"did they pass?\" unanswerable. Opens as a Draft unless `status: \"Active\"` is passed. `hrRemark` is ignored unless the caller is HR/Admin.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										id: { type: "string", description: "Present = update, absent = create" },
+										employeeID: { type: "string", description: "Required on create" },
+										managerID: { type: "string", description: "Defaults to the employee's reporting (then matrix) manager" },
+										appraisalID: { type: "string", nullable: true },
+										appraisalCycleID: { type: "string", nullable: true },
+										title: { type: "string" },
+										reason: { type: "string" },
+										startDate: { type: "string", format: "date" },
+										endDate: { type: "string", format: "date" },
+										status: { type: "string", enum: ["Draft", "Active"], description: "Use /close to complete or cancel" },
+										hrRemark: { type: "string", description: "HR/Admin only" },
+										objectives: {
+											type: "array",
+											description: "At least one is required — a plan with nothing to achieve cannot be judged met or not.",
+											items: {
+												type: "object",
+												properties: {
+													title: { type: "string" },
+													description: { type: "string" },
+													successCriteria: { type: "string", description: "How the objective will objectively be judged met" },
+													targetDate: { type: "string", format: "date" }
+												},
+												required: ["title"]
+											}
+										}
+									}
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Updated" }, 201: { description: "Created" }, 400: { description: "Dates out of order, no objectives, or an open plan already exists" }, 403: { description: "Not authorized, or module disabled" } }
+				}
+			},
+			"/api/v1/pip/check-in": {
+				post: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Record A Check-in",
+					description: "Active plans only. Notes are required — an empty entry is not evidence of a conversation.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										pipId: { type: "string" },
+										notes: { type: "string" },
+										onTrack: { type: "boolean", nullable: true },
+										date: { type: "string", format: "date" }
+									},
+									required: ["pipId", "notes"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Recorded" }, 400: { description: "Plan is not Active, or notes are empty" }, 403: { description: "Not authorized" } }
+				}
+			},
+			"/api/v1/pip/update-objective": {
+				post: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Update One Objective",
+					description: "Addressed by INDEX, not subdocument id: /save rewrites the objectives array wholesale, so a subdocument id is not stable across an edit — the index is what the UI is showing.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										pipId: { type: "string" },
+										objectiveIndex: { type: "integer" },
+										status: { type: "string", enum: ["Not-Started", "In-Progress", "Achieved", "Not-Achieved"] },
+										progress: { type: "number", minimum: 0, maximum: 100 },
+										remark: { type: "string" }
+									},
+									required: ["pipId", "objectiveIndex"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Updated" }, 400: { description: "Plan is not Active, index out of range, or value out of range" }, 403: { description: "Not authorized" } }
+				}
+			},
+			"/api/v1/pip/close": {
+				post: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Close A Plan",
+					description: "Records the outcome and completes the plan, or cancels it with `cancel: true`. Final — the plan becomes read-only. Choose Extended when giving more time; that keeps this plan's record and lets a new one be opened.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										pipId: { type: "string" },
+										outcome: { type: "string", enum: ["Successful", "Extended", "Unsuccessful"], description: "Required unless cancelling" },
+										outcomeRemark: { type: "string" },
+										cancel: { type: "boolean", description: "Withdraw the plan instead of completing it" }
+									},
+									required: ["pipId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Closed" }, 400: { description: "Already closed, or no outcome given" }, 403: { description: "Not authorized" } }
+				}
+			},
+			"/api/v1/pip/delete/{id}": {
+				delete: {
+					tags: ["Performance - PIP"],
+					security: [{ bearerAuth: [] }],
+					summary: "Delete A Draft Plan",
+					description: "Drafts only. Once a plan has been Active the employee has seen it and it is part of the record — cancel it instead, which keeps the trail and says why.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Deleted" }, 400: { description: "Only a Draft can be deleted" }, 403: { description: "Not authorized" } }
+				}
+			},
+			/* ================= ENGAGEMENT: RECOGNITION WALL (§5f) ================= */
+			// Every employee-facing route needs NO permission at all: recognition only some
+			// employees may give is not recognition. Each is hard-scoped to req.ORGID / req.EMid.
+			// HR moderation and reporting reuse APPRAISAL_VIEW / APPRAISAL_MANAGE.
+			"/api/v1/kudos/wall": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "The Recognition Wall",
+					description: "The caller's OWN organization's feed, hidden posts excluded. Deliberately not the org-tree scope used elsewhere in this module — a wall is a social space, and a parent-company employee reading every subsidiary's in-jokes is not the feature.",
+					parameters: [
+						{ in: "query", name: "value", schema: { type: "string" }, description: "Company value tag" },
+						{ in: "query", name: "fromId", schema: { type: "string" } },
+						{ in: "query", name: "toId", schema: { type: "string" } },
+						{ in: "query", name: "from", schema: { type: "string", format: "date" } },
+						{ in: "query", name: "to", schema: { type: "string", format: "date" } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 100 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/my": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Kudos I Received",
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/given": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Kudos I Gave",
+					description: "Includes the caller's OWN hidden posts, with the moderation reason — a post that silently vanishes for its author is worse than one that says why.",
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/values": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Company Values In Use",
+					description: "The distinct value tags this org has already used. This is what replaces both a hardcoded value list and a per-org configuration screen — the vocabulary self-organizes from actual use.",
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/save": {
+				post: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Give Or Edit Kudos",
+					description: "Single upsert — `id` present edits your own post, absent creates. Recipients are NOT editable: changing who a kudos was for after people have reacted rewrites what they endorsed. Self-recognition is refused, as are recipients outside your organization or not Active.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										id: { type: "string", description: "Present = edit your own post" },
+										toIDs: { type: "array", items: { type: "string" }, description: "1–20 recipients; required on create" },
+										message: { type: "string", maxLength: 2000 },
+										value: { type: "string", description: "Free-text company value tag" }
+									},
+									required: ["message"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Updated" }, 201: { description: "Posted" }, 400: { description: "Empty message, self-recognition, or an invalid recipient" }, 403: { description: "Not your post, or module disabled" } }
+				}
+			},
+			"/api/v1/kudos/react": {
+				post: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "React To A Post",
+					description: "TOGGLES. The same type again removes it; a different type replaces it. One person, at most one reaction. Returns `removed: true` with no document when the reaction was cleared.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										kudosId: { type: "string" },
+										type: { type: "string", enum: ["clap", "celebrate", "heart", "strong", "star"] }
+									},
+									required: ["kudosId", "type"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Reacted or removed" }, 400: { description: "Unknown reaction, or the post is hidden" }, 403: { description: "Not your organization's wall" } }
+				}
+			},
+			"/api/v1/kudos/delete/{id}": {
+				delete: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Delete My Own Post",
+					description: "Author only. HR does not delete here — they hide, which keeps the record.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Removed" }, 403: { description: "Not your post" } }
+				}
+			},
+			"/api/v1/kudos/all": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "All Kudos (HR)",
+					description: "HR/Admin across their org scope, INCLUDING hidden posts, for moderation.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "hidden", schema: { type: "string", enum: ["true", "false"] } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 100 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/reports/summary": {
+				get: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Recognition Summary",
+					description: "Top receivers and givers, most-recognised values, and `neverRecognised` — the last is the point: the useful signal from a wall is not the leaderboard, it is who the wall has never mentioned.",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "from", schema: { type: "string", format: "date" } },
+						{ in: "query", name: "to", schema: { type: "string", format: "date" } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/kudos/moderate": {
+				post: {
+					tags: ["Engagement - Recognition"],
+					security: [{ bearerAuth: [] }],
+					summary: "Hide Or Restore A Post (HR)",
+					description: "Hides rather than deletes: a moderation decision that erases the evidence of itself is not auditable, and the author is shown the reason on their own /given list. A reason is required when hiding.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										kudosId: { type: "string" },
+										hidden: { type: "boolean", default: true },
+										reason: { type: "string", description: "Required when hiding; shown to the author" }
+									},
+									required: ["kudosId"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Hidden or restored" }, 400: { description: "No reason given" }, 403: { description: "Outside your organization scope" } }
+				}
+			},
+
+			/* ================= ENGAGEMENT: PULSE SURVEYS / eNPS (§5g) ================= */
+			// ANONYMITY: PulseResponse always records employeeID (that is what prevents one
+			// person answering fifty times), but for an anonymous survey NO endpoint projects it,
+			// results are aggregated only, and results are withheld entirely below 3 responses.
+			// An anonymous response is also not written to the audit log at all — logAction
+			// derives the actor from `req` and its overrides use `??`, so a non-attributable
+			// audit row cannot be written through it.
+			"/api/v1/pulse-survey/my-pending": {
+				get: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Surveys Addressed To Me",
+					description: "Active surveys whose audience includes the caller. Already-answered ones come back too, flagged, so the page can show \"done\" rather than an empty list that looks broken.",
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pulse-survey/respond": {
+				post: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Submit My Answers",
+					description: "Once per person, enforced by a unique index as well as a pre-check — the check gives a readable message, the index is what holds under a double-click. Each answer is validated against its question type and `required` flag.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										surveyId: { type: "string" },
+										answers: {
+											type: "array",
+											items: {
+												type: "object",
+												properties: {
+													questionIndex: { type: "integer" },
+													value: { type: "number", description: "Rating 1–5 or Scale 0–10" },
+													boolValue: { type: "boolean", description: "YesNo questions" },
+													text: { type: "string" }
+												},
+												required: ["questionIndex"]
+											}
+										}
+									},
+									required: ["surveyId", "answers"]
+								}
+							}
+						}
+					},
+					responses: { 201: { description: "Recorded" }, 400: { description: "Already answered, survey closed, or an answer out of range" }, 403: { description: "This survey was not sent to you" } }
+				}
+			},
+			"/api/v1/pulse-survey/all": {
+				get: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "All Surveys (HR)",
+					parameters: [
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Draft", "Active", "Closed"] } },
+						{ in: "query", name: "search", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 20, maximum: 100 } }
+					],
+					responses: { 200: { description: "OK" } }
+				}
+			},
+			"/api/v1/pulse-survey/save": {
+				post: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Create Or Update A Survey",
+					description: "Single upsert. On an ACTIVE survey only title, description and dates may change — questions, eNPS mode, audience and anonymity are frozen, because changing any of them silently re-labels answers already given.",
+					requestBody: {
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										id: { type: "string" },
+										organizationID: { type: "string", description: "Required for an Admin token, which has no ORGID" },
+										title: { type: "string" },
+										description: { type: "string" },
+										isENPS: { type: "boolean", description: "Prepends the standard 0–10 question at activation" },
+										anonymous: { type: "boolean", default: true },
+										startDate: { type: "string", format: "date" },
+										endDate: { type: "string", format: "date" },
+										departments: { type: "array", items: { type: "string" }, description: "Empty = everyone" },
+										designations: { type: "array", items: { type: "string" }, description: "Empty = everyone" },
+										questions: {
+											type: "array",
+											description: "Max 15. An eNPS survey is valid with none of its own.",
+											items: {
+												type: "object",
+												properties: {
+													text: { type: "string" },
+													type: { type: "string", enum: ["Rating", "Scale", "YesNo", "Text"] },
+													required: { type: "boolean", default: true }
+												},
+												required: ["text"]
+											}
+										}
+									},
+									required: ["title"]
+								}
+							}
+						}
+					},
+					responses: { 200: { description: "Updated" }, 201: { description: "Created as a Draft" }, 400: { description: "Frozen field changed on an active survey, or invalid questions" }, 403: { description: "Outside your scope, or module disabled" } }
+				}
+			},
+			"/api/v1/pulse-survey/activate/{id}": {
+				post: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Open A Survey For Responses",
+					description: "Freezes the audience size so the response rate has a stable denominator, and prepends the standard eNPS question when the survey is in eNPS mode.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Live" }, 400: { description: "Not a Draft, or no questions" }, 403: { description: "Outside your scope" } }
+				}
+			},
+			"/api/v1/pulse-survey/close/{id}": {
+				post: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Stop Accepting Responses",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Closed" }, 400: { description: "Not active" }, 403: { description: "Outside your scope" } }
+				}
+			},
+			"/api/v1/pulse-survey/delete/{id}": {
+				delete: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Delete A Draft Survey",
+					description: "Drafts only — an active or closed survey holds real responses.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "Deleted" }, 400: { description: "Not a Draft" }, 403: { description: "Outside your scope" } }
+				}
+			},
+			"/api/v1/pulse-survey/results/{id}": {
+				get: {
+					tags: ["Engagement - Pulse"],
+					security: [{ bearerAuth: [] }],
+					summary: "Aggregated Results",
+					description: "Aggregated per question, never per respondent, and employeeID is never projected. For an ANONYMOUS survey the whole content is withheld below 3 responses (`contentWithheld: true`) — with one or two answers, \"the anonymous results\" and a small team are the same thing. Carries a real eNPS score (% promoters − % detractors) when the survey is in eNPS mode.",
+					parameters: [{ in: "path", name: "id", required: true, schema: { type: "string" } }],
+					responses: { 200: { description: "OK" }, 403: { description: "Outside your scope" }, 404: { description: "Not found" } }
+				}
+			},
+			"/api/v1/appraisal/reports/peer-review-status": {
+				get: {
+					tags: ["Appraisal - Reports"],
+					security: [{ bearerAuth: [] }],
+					summary: "360° Review Completion",
+					description: "Per subject: how many reviewers were nominated, answered, or declined, and who they are. HR-only, so reviewer names are always included.",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
+					responses: { 200: { description: "OK" }, 400: { description: "cycleId is required" } }
 				}
 			},
 
@@ -8750,9 +9809,21 @@ const options = {
 					tags: ["Appraisal - Admin"],
 					security: [{ bearerAuth: [] }],
 					summary: "Get All Appraisals (HR / Admin)",
-					description: "Returns all appraisal records across the organization.",
+					description: "Returns paginated appraisal records across the organization.",
+					parameters: [
+						{ in: "query", name: "cycleId", schema: { type: "string" } },
+						{ in: "query", name: "status", schema: { type: "string", enum: ["Draft", "Self-Pending", "Manager-Pending", "HR-Pending", "Approved", "Rejected"] } },
+						{ in: "query", name: "departmentId", schema: { type: "string" } },
+						{ in: "query", name: "designationId", schema: { type: "string" } },
+						{ in: "query", name: "managerId", schema: { type: "string" } },
+						{ in: "query", name: "grade", schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Case-insensitive match against employee first/last name or emp code" },
+						{ in: "query", name: "organizationID", schema: { type: "string" }, description: "Narrow to one organization (+ its descendants)" },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 50 } }
+					],
 					responses: {
-						200: { description: "All appraisal records" },
+						200: { description: "OK — { success, data, pagination: { total, page, limit, pages } }" },
 						500: { description: "Server error" }
 					}
 				}
@@ -8845,6 +9916,11 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Department-Wise Appraisal Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against department name" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Department-wise appraisal summary" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8853,6 +9929,10 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Rating Distribution Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Rating distribution data" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8861,6 +9941,10 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Increment Impact Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Increment impact analysis" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8869,6 +9953,11 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Manager-Wise Appraisal Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against manager name" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Manager-wise appraisal data" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8877,6 +9966,13 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Top Performers Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 10 }, description: "Top-N cutoff, not a page size" },
+						{ in: "query", name: "departmentId", schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against employee first/last name or emp code" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Top performers list" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8885,6 +9981,10 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Pending & Overdue Appraisals Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Pending and overdue appraisal data" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8893,7 +9993,16 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Salary Revision Report (HR / Admin)",
-					responses: { 200: { description: "Salary revision data" }, 500: { description: "Server error" } }
+					description: "Paginated — `summary` totals are computed over the whole matched set, `revisions` is just the current page.",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "departmentId", schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against employee first/last name or emp code" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 50 } }
+					],
+					responses: { 200: { description: "OK — { success, data: { summary, revisions, pagination } }" }, 500: { description: "Server error" } }
 				}
 			},
 			"/api/v1/appraisal/reports/cycle-comparison": {
@@ -8901,6 +10010,11 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Cycle Comparison Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "currentCycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "previousCycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "Cycle comparison data" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8909,6 +10023,11 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "KPI Analysis Report (HR / Admin)",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against KPI criteria name" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } }
+					],
 					responses: { 200: { description: "KPI analysis data" }, 500: { description: "Server error" } }
 				}
 			},
@@ -8917,7 +10036,16 @@ const options = {
 					tags: ["Appraisal - Reports"],
 					security: [{ bearerAuth: [] }],
 					summary: "Score Variance Report (HR / Admin)",
-					responses: { 200: { description: "Score variance data" }, 500: { description: "Server error" } }
+					description: "Paginated (skip/limit via a `pagination` object in the response).",
+					parameters: [
+						{ in: "query", name: "cycleId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "threshold", schema: { type: "number", default: 15 }, description: "Minimum |self − manager| score gap to include" },
+						{ in: "query", name: "search", schema: { type: "string" }, description: "Match against employee name/empCode/department" },
+						{ in: "query", name: "organizationID", schema: { type: "string" } },
+						{ in: "query", name: "page", schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", schema: { type: "integer", default: 50 } }
+					],
+					responses: { 200: { description: "OK — { success, data, pagination }" }, 500: { description: "Server error" } }
 				}
 			},
 			"/api/v1/appraisal/pay-bonus": {
@@ -10137,32 +11265,37 @@ const options = {
 				get: {
 					tags: ["Admin - Bulk Imports"],
 					security: [{ bearerAuth: [] }],
-					summary: "Download a pre-filled Excel onboarding template",
-					description: "Single sheet 'Salaries' with all active employees pre-filled. Banner shows the org's active Earning SalarySets (parent-org inherited ones included). HR fills Monthly CTC + optional one-time Bonus per row.",
+					summary: "Fetch the data an onboarding template is built from",
+					description: "Returns JSON only — org info, every active employee, and each one's own Earning SalarySet resolution (parent-org inherited ones included, each with calcType/defaultValue/hasDefault/existingAmount). The .xlsx itself is built CLIENT-SIDE (BulkSalaryOnboardDialog.jsx, ExcelJS) from this response, one sheet 'Salaries' pre-filled with every active employee. A Flat component with no org-wide default gets an editable per-employee column; Percentage/Formula and defaulted Flat components get a live-formula/reference column.",
 					parameters: [
 						{ in: "query", name: "organizationID", required: true, schema: { type: "string" } },
 						{ in: "query", name: "month", schema: { type: "integer", minimum: 1, maximum: 12 } },
 						{ in: "query", name: "year", schema: { type: "integer" } }
 					],
-					responses: { 200: { description: "XLSX binary" }, 400: { description: "organizationID required" } }
+					responses: { 200: { description: "{ orgName, month, year, monthLabel, breakupHint, spansMultipleOrgs, componentNamesOrdered, employees[] }" }, 400: { description: "organizationID required" } }
 				}
 			},
 			"/api/v1/salary-bulk-onboard": {
 				post: {
 					tags: ["Admin - Bulk Imports"],
 					security: [{ bearerAuth: [] }],
-					summary: "Upload filled Excel — validate (dry-run) or apply bulk CTC onboarding",
-					description: "Two-phase: dryRun=true validates + returns per-row errors WITHOUT writing. dryRun=false applies (per-row failures don't block other rows). CTC is distributed across active Earning SalarySets using each set's own calcType + defaultValue. Parent-org SalarySets are inherited.",
-					requestBody: { required: true, content: { "multipart/form-data": { schema: { type: "object", required: ["file", "organizationID", "defaultMonth", "defaultYear"], properties: {
-						file: { type: "string", format: "binary", description: "Excel (.xlsx) produced by /template endpoint" },
+					summary: "Submit the (client-parsed, possibly edited) onboarding rows — validate (dry-run) or apply",
+					description: "The uploaded .xlsx is parsed CLIENT-SIDE, never uploaded as a file — this endpoint only ever receives the resulting structured rows. Two-phase: dryRun=true validates + returns per-row errors AND the rich statutory breakup preview WITHOUT writing. dryRun=false applies (per-row failures don't block other rows). CTC is distributed across active Earning SalarySets using each set's own calcType + defaultValue, or a row's own manualComponents figure for a Flat component with no org-wide default. Parent-org SalarySets are inherited.",
+					requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["rows", "organizationID", "defaultMonth", "defaultYear"], properties: {
+						rows: { type: "array", items: { type: "object", properties: {
+							identifier: { type: "string", description: "Contact number / Emp Code / Email — matched against the org's active employees" },
+							ctc: { type: "string", description: "Monthly CTC; blank/omitted skips this row" },
+							bonus: { type: "string", description: "One-time Bonus; blank/omitted = 0" },
+							manualComponents: { type: "object", description: "{ [SalarySet name]: amount } — only for Flat components with no org-wide default", additionalProperties: { type: "string" } },
+						} } },
 						organizationID: { type: "string" },
 						defaultMonth: { type: "integer", minimum: 1, maximum: 12 },
 						defaultYear: { type: "integer" },
 						dryRun: { type: "boolean", default: false, description: "true = validate only, no writes" }
 					} } } } },
 					responses: {
-						200: { description: "Summary + per-row errors (dry-run) OR summary + errors (apply)" },
-						400: { description: "Missing org / invalid period / unreadable file / no earning SalarySets configured" },
+						200: { description: "Summary + per-row errors (dry-run, with plan[].richBreakup) OR summary + errors (apply)" },
+						400: { description: "Missing org / invalid period / no rows / no earning SalarySets configured" },
 						403: { description: "Not authorized for this organization" }
 					}
 				}
@@ -10879,7 +12012,7 @@ const options = {
 										amount:      { type: "number", minimum: 0, example: 1450 },
 										description: { type: "string", example: "Round trip Uber from office to client site (Gurgaon → Delhi → office)" },
 										expenseDate: { type: "string", format: "date", example: "2026-05-12" },
-										proofUrls:   { type: "array", items: { type: "string", format: "uri" }, example: ["https://cdn.kuexa.com/proofs/abc.pdf"] }
+										proofUrls:   { type: "array", items: { type: "string", format: "uri" }, example: ["https://cdn.digitalbrandai.com/proofs/abc.pdf"] }
 									}
 								}
 							}
@@ -11309,24 +12442,63 @@ const options = {
 			"/api/v1/workflow/action/{instanceId}": {
 				post: {
 					tags: ["Approval Workflow"],
-					summary: "Take action on a workflow instance",
+					summary: "Take action on a workflow instance (Approve / Reject)",
+					description: "Caller must be one of the CURRENT stage's resolved reviewers (`getStageReviewers`) or Admin — 403 otherwise. Pass `currentLevel` (the level the caller is currently looking at) as a query param to guard against a race with another co-reviewer: if the instance has already advanced past that level, this returns 409 instead of silently acting on the wrong stage. `action` is case-sensitive and must be exactly `APPROVE` or `REJECT` — any other value is treated as a REJECT server-side.",
 					security: [{ bearerAuth: [] }],
-					parameters: [{ in: "path", name: "instanceId", required: true, schema: { type: "string" } }],
+					parameters: [
+						{ in: "path", name: "instanceId", required: true, schema: { type: "string" } },
+						{ in: "query", name: "currentLevel", required: false, schema: { type: "integer" }, description: "The `currentLevel` value from the instance/inbox item you're acting on. Recommended on every call — without it, the race-condition check is skipped." }
+					],
 					requestBody: {
+						required: true,
 						content: {
 							"application/json": {
 								schema: {
 									type: "object",
 									required: ["action"],
 									properties: {
-										action: { type: "string", enum: ["Approved", "Rejected"] },
+										action: { type: "string", enum: ["APPROVE", "REJECT"], description: "Exact uppercase strings only." },
 										remarks: { type: "string" }
 									}
 								}
 							}
 						}
 					},
-					responses: { 200: { description: "Action applied — workflow advances to next step or closes" } }
+					responses: {
+						200: { description: "Action applied — workflow advances to next stage, or closes (Approved/Rejected) if this was the last stage" },
+						403: { description: "Caller is not an authorized reviewer for the CURRENT stage (and isn't Admin)" },
+						404: { description: "Workflow instance not found" },
+						409: { description: "Stage already processed by someone else — `currentLevel` sent no longer matches the instance's current level" }
+					}
+				}
+			},
+			"/api/v1/workflow/undo/{instanceId}": {
+				post: {
+					tags: ["Approval Workflow"],
+					summary: "Undo/recall your own most recent action on a workflow instance",
+					description: "Only the reviewer who took the literal last action (or Admin, no time limit) may undo it, only if nobody has acted since, and only within 15 minutes of acting for a non-Admin. If that action had finalized the instance (Approved/Rejected), side effects on the target record (e.g. Leave balance/attendance) are reversed first and the stage reopens for a fresh decision. If undoing an Approved Leave whose month's salary is already locked, this returns 409 with `requiresConfirmation:true` the first time — resubmit with `acknowledgeLockedSalary:true` to proceed anyway.",
+					security: [{ bearerAuth: [] }],
+					parameters: [{ in: "path", name: "instanceId", required: true, schema: { type: "string" } }],
+					requestBody: {
+						required: false,
+						content: {
+							"application/json": {
+								schema: {
+									type: "object",
+									properties: {
+										acknowledgeLockedSalary: { type: "boolean", description: "Set true to proceed after a 409 requiresConfirmation response about an already-locked salary month." }
+									}
+								}
+							}
+						}
+					},
+					responses: {
+						200: { description: "Action undone — the request is open for review again" },
+						400: { description: "Nothing to undo, undo window (15 min) expired, or a System (auto-skip/escalation) action can't be undone" },
+						403: { description: "Not the reviewer who took the last action (and isn't Admin)" },
+						404: { description: "Workflow instance not found" },
+						409: { description: "requiresConfirmation — undoing this would affect an already-locked salary month; resubmit with acknowledgeLockedSalary:true" }
+					}
 				}
 			},
 			"/api/v1/workflow/instance/{id}": {
@@ -11348,6 +12520,128 @@ const options = {
 						{ in: "query", name: "entityType", required: true, schema: { type: "string" } }
 					],
 					responses: { 200: { description: "Active workflow instance for the target entity" } }
+				}
+			},
+
+			// ─── UNIFIED APPROVAL INBOX ───────────────────────────────────────────────────────────────
+			"/api/v1/approvals/inbox": {
+				get: {
+					tags: ["Unified Approval Inbox"],
+					summary: "Get the caller's Approval Inbox (all modules, one list)",
+					description: [
+						"Read-only aggregation across 9 sources — Leave, Reimbursement, Regularization (Attendance),",
+						"Visit Report, General Request, Profile Update, Loan, Salary Revision, Resignation, and any",
+						"Custom Workflow instance (`module:\"Workflow\"`) the caller is a resolved reviewer for.",
+						"Manager gets team-scope items (their primary + matrix subordinates) automatically merged",
+						"with anything they hold a module permission for (e.g. LEAVE_APPROVE) — no separate call needed.",
+						"",
+						"Pass `module` to fetch one source only (real DB-level pagination + accurate `total`); omit it",
+						"(or pass `module=All`) to get every source merged and sorted by `requestedOn` descending",
+						"(capped at 300 docs per source before the merge, then paginated in-memory).",
+						"",
+						"**Each returned item's `reviewMode` tells you how to act on it:**",
+						"- `\"inline\"` — safe to Approve/Reject directly from this list. Call that module's OWN",
+						"  approve/reject endpoint (see the `module` value below) — this inbox endpoint is read-only",
+						"  and has no approve/reject action of its own.",
+						"- `\"deeplink\"` — Loan, Salary Revision, and Resignation. These aren't a plain binary",
+						"  approve/reject (Loan approval sets disbursement terms, Salary Revision adjusts the CTC",
+						"  structure, Resignation is a multi-stage acknowledge→accept→relieve lifecycle) — open",
+						"  `deeplinkPath` in a WebView/browser instead of building an inline action for these three."
+					].join("\n"),
+					security: [{ bearerAuth: [] }],
+					parameters: [
+						{ in: "query", name: "module", required: false, schema: { type: "string", enum: ["All", "Leave", "Reimbursement", "Regularization", "VisitReport", "GeneralRequest", "ProfileUpdate", "Loan", "SalaryRevision", "Resignation", "Workflow"] }, description: "Omit or 'All' to merge every source." },
+						{ in: "query", name: "search", required: false, schema: { type: "string" }, description: "Matches requester name, employee code, or the item's summary line." },
+						{ in: "query", name: "organizationID", required: false, schema: { type: "string" }, description: "Narrow to this org + its descendants. Can only NARROW the caller's own access scope, never widen it." },
+						{ in: "query", name: "department", required: false, schema: { type: "string" }, description: "Narrow to this department + its descendants." },
+						{ in: "query", name: "page", required: false, schema: { type: "integer", default: 1 } },
+						{ in: "query", name: "limit", required: false, schema: { type: "integer", default: 20, maximum: 100 } }
+					],
+					responses: {
+						200: {
+							description: "Paginated, merged approval items",
+							content: {
+								"application/json": {
+									schema: {
+										type: "object",
+										properties: {
+											success: { type: "boolean" },
+											data: {
+												type: "array",
+												items: {
+													type: "object",
+													properties: {
+														_id: { type: "string" },
+														module: { type: "string", enum: ["Leave", "Reimbursement", "Regularization", "VisitReport", "GeneralRequest", "ProfileUpdate", "Loan", "SalaryRevision", "Resignation", "Workflow"] },
+														moduleLabel: { type: "string" },
+														requester: {
+															type: "object",
+															properties: {
+																_id: { type: "string" }, firstname: { type: "string" }, lastname: { type: "string" },
+																empCode: { type: "string" }, photo: { type: "string" }
+															}
+														},
+														requestedOn: { type: "string", format: "date-time" },
+														summary: { type: "string", description: "One-line human summary, e.g. \"Casual Leave · 11/9/2026 – 12/9/2026\"." },
+														details: {
+															type: "array",
+															items: { type: "object", properties: { label: { type: "string" }, value: { type: "string" } } },
+															description: "Full field breakdown for a detail/review view — richer than `summary`."
+														},
+														reviewMode: { type: "string", enum: ["inline", "deeplink"] },
+														deeplinkPath: { type: "string", description: "Frontend web route for this item, e.g. /dashboard/leaves. Mobile: only meaningful if opening a WebView." },
+														workflowInstanceID: { type: "string", nullable: true, description: "Set only when this specific request is routed through the Approval Workflow engine (org opted in for this event type). When set, approving/rejecting it (via the module's own endpoint) is undo-able via POST /api/v1/workflow/undo/{workflowInstanceID}." },
+														currentLevel: { type: "integer", description: "Only present when module=\"Workflow\" — the stage number to pass back as `currentLevel` when calling POST /api/v1/workflow/action/{_id}." },
+														coReviewerCount: { type: "integer", description: "How many OTHER reviewers can also act on this right now (e.g. 2 reporting managers). Informational only — the server's 409 race check is the real guard, not this number." }
+													}
+												}
+											},
+											pagination: {
+												type: "object",
+												properties: { page: { type: "integer" }, limit: { type: "integer" }, total: { type: "integer" }, pages: { type: "integer" } }
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"/api/v1/approvals/counts": {
+				get: {
+					tags: ["Unified Approval Inbox"],
+					summary: "Get per-module pending counts (for the Inbox's filter-chip badges)",
+					description: "Same access scope and `organizationID`/`department` filters as GET /api/v1/approvals/inbox, but returns only counts — used to render the \"All 43 · Leave 32 · Reimbursement 1 · ...\" chip row without fetching every item.",
+					security: [{ bearerAuth: [] }],
+					parameters: [
+						{ in: "query", name: "organizationID", required: false, schema: { type: "string" } },
+						{ in: "query", name: "department", required: false, schema: { type: "string" } }
+					],
+					responses: {
+						200: {
+							description: "Counts per module + total",
+							content: {
+								"application/json": {
+									schema: {
+										type: "object",
+										properties: {
+											success: { type: "boolean" },
+											data: {
+												type: "object",
+												properties: {
+													Leave: { type: "integer" }, Reimbursement: { type: "integer" }, Regularization: { type: "integer" },
+													VisitReport: { type: "integer" }, GeneralRequest: { type: "integer" }, ProfileUpdate: { type: "integer" },
+													Loan: { type: "integer" }, SalaryRevision: { type: "integer" }, Resignation: { type: "integer" },
+													Workflow: { type: "integer" }, total: { type: "integer" }
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
 				}
 			},
 
@@ -13939,7 +15233,7 @@ Object.assign(options.definition.paths, {
 		post: {
 			tags: ["Biometric"],
 			summary: "Ingest biometric punches (JSON webhook)",
-			description: "Machine-to-machine endpoint for a biometric device, cloud gateway (Cams/ZKBioTime), or the SAINT pusher agent. Auth: X-Device-Key header (per-org key) — NOT a user JWT. Dedicated-DB tenants also send X-Tenant-Code. Each punch maps to an employee (biometricId, then Emp Code) and is recorded as a check-in/out (auto-paired unless direction given). Idempotent + de-duplicated.",
+			description: "Machine-to-machine endpoint for a biometric device, cloud gateway (Cams/ZKBioTime), or the DigitalBrandAI pusher agent. Auth: X-Device-Key header (per-org key) — NOT a user JWT. Dedicated-DB tenants also send X-Tenant-Code. Each punch maps to an employee (biometricId, then Emp Code) and is recorded as a check-in/out (auto-paired unless direction given). Idempotent + de-duplicated.",
 			parameters: [
 				{ in: "header", name: "X-Device-Key", required: true, schema: { type: "string" }, description: "Per-org device secret." },
 				{ in: "header", name: "X-Tenant-Code", required: false, schema: { type: "string" }, description: "Only for dedicated-database tenants." },
@@ -14127,7 +15421,7 @@ Object.assign(options.definition.paths, {
 	"/api/v1/brand-profile/create": {
 		post: {
 			tags: ["Brand Profile"], security: [{ bearerAuth: [] }], summary: "Create a brand profile",
-			description: "isSystemDefault:true requires a SAINT super-admin; otherwise scoped to the caller's organization.",
+			description: "isSystemDefault:true requires a DigitalBrandAI super-admin; otherwise scoped to the caller's organization.",
 			requestBody: { required: true, content: { "application/json": { schema: {
 				type: "object", required: ["name"],
 				properties: { name: { type: "string" }, isSystemDefault: { type: "boolean" }, active: { type: "boolean" }, isDefault: { type: "boolean" }, sections: { type: "object", description: "Letterhead/footer/signatory section content" } },
@@ -14253,7 +15547,7 @@ Object.assign(options.definition.paths, {
 	"/api/v1/letter-type/create": {
 		post: {
 			tags: ["Letter Type"], security: [{ bearerAuth: [] }], summary: "Create a letter type",
-			description: "isSystemDefault:true requires a SAINT super-admin. `key` is lowercase snake_case (e.g. deputation_letter).",
+			description: "isSystemDefault:true requires a DigitalBrandAI super-admin. `key` is lowercase snake_case (e.g. deputation_letter).",
 			requestBody: { required: true, content: { "application/json": { schema: {
 				type: "object", required: ["key", "label"],
 				properties: { key: { type: "string" }, label: { type: "string" }, isSystemDefault: { type: "boolean" }, subjectType: { type: "string", enum: ["Employee", "Candidate"] }, promptFields: { type: "array", items: { type: "object" } }, policy: { type: "object" } },

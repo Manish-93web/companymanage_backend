@@ -1,6 +1,7 @@
 import { CompOffRequest } from "../models/CompOffRequest.model.js";
 import { Employee } from "../models/Employee.model.js";
 import { HumanResources } from "../models/HR.model.js";
+import { Admin } from "../models/Admin.model.js";
 import { WorkingHours } from "../models/WorkingHours.model.js";
 import { Attendance } from "../models/Attendance.model.js";
 import { buildHolidayIndex } from "../utils/holidayResolver.js";
@@ -33,6 +34,32 @@ export const HandleAllCompOffRequests = async (req, res) => {
         } else {
             // Own tree ∪ explicit multi-org grant — see docs/ORG_SCOPE.md.
             query = { organizationID: { $in: [...(await resolveScopedOrgIds(req))] } };
+        }
+
+        // Optional narrowing filters — mirrors HandleGetAllWFHODRequests so callers (e.g. the
+        // Attendance Calendar overlay) can scope this to one employee/month instead of the
+        // whole org's history.
+        const { status, employeeID, startDate, endDate } = req.query;
+        if (status && status !== 'All') query.status = status;
+        if (employeeID) {
+            // Manager's query.employee is already restricted to their subordinate set above —
+            // intersect instead of overwriting it, so this filter can't be used to read an
+            // arbitrary employee's requests outside their team.
+            if (req.Role === "Manager") {
+                const subIds = new Set(query.employee.$in.map(id => id.toString()));
+                query.employee = subIds.has(String(employeeID)) ? employeeID : { $in: [] };
+            } else {
+                query.employee = employeeID;
+            }
+        }
+        if (startDate || endDate) {
+            query.workedDate = {};
+            if (startDate) query.workedDate.$gte = new Date(startDate);
+            if (endDate) {
+                const end = new Date(endDate);
+                end.setUTCHours(23, 59, 59, 999);
+                query.workedDate.$lte = end;
+            }
         }
 
         const requests = await CompOffRequest.find(query)
@@ -87,6 +114,19 @@ export const HandleUpdateCompOffStatus = async (req, res) => {
             }
         }
 
+        // WorkingHours.attendanceApprovalType 'Manager-Only' — mirrors the identical guard in
+        // RegularizationRequest.controller.js / WFHODRequest.controller.js. Admin bypasses; a
+        // Manager caller already passed the primary-subordinate check above.
+        if (req.HRid) {
+            const whConfig = await WorkingHours.getActiveConfig(request.organizationID);
+            if (whConfig?.attendanceApprovalType === 'Manager-Only') {
+                return res.status(403).json({
+                    success: false,
+                    message: "This organization is set to Manager-Only attendance approval — only the employee's reporting manager can action this request."
+                });
+            }
+        }
+
         if (request.status !== "Pending") {
             return res.status(400).json({ success: false, message: `Request is already ${request.status}` });
         }
@@ -98,6 +138,8 @@ export const HandleUpdateCompOffStatus = async (req, res) => {
         if (req.Role === "Admin") {
             request.approvedByType = "Admin";
             request.approvedByName = "System Admin";
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) request.approvedByName = `${admin.firstname} ${admin.lastname || ""}`.trim();
         } else if (req.Role === "HR-HR" || req.Role === "HR-Admin" || req.Role === "HR-Manager") {
             request.approvedByType = "HumanResources";
             const hr = await HumanResources.findById(req.HRid || req.userId).select("firstname lastname");
@@ -199,6 +241,21 @@ export const HandleCreateCompOffRequest = async (req, res) => {
         const employee = await Employee.findById(employeeId);
         if (!employee) return res.status(404).json({ success: false, message: "Employee not found" });
 
+        if (req.Role === "Manager") {
+            // Manager may only create comp-off entries for primary subordinates; matrix is read-only.
+            const managerId = req.EMid || req.userId;
+            const isPrimary = await Employee.exists({ _id: employeeId, reportingManagerIDs: managerId });
+            if (!isPrimary) {
+                return res.status(403).json({ success: false, message: "You can only create comp-off requests for your primary subordinates." });
+            }
+        } else if (req.Role !== "Admin") {
+            // Own tree ∪ explicit multi-org grant — see docs/ORG_SCOPE.md.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            if (!allowedOrgIDs.some(id => id.toString() === employee.organizationID.toString())) {
+                return res.status(403).json({ success: false, message: "Unauthorized access to this employee" });
+            }
+        }
+
         const request = await CompOffRequest.create({
             employee: employeeId,
             workedDate,
@@ -214,6 +271,60 @@ export const HandleCreateCompOffRequest = async (req, res) => {
         );
 
         return res.status(200).json({ success: true, message: "Comp-Off Request created", data: request });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(400).json({ success: false, message: "A request already exists for this date and employee" });
+        }
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message });
+    }
+};
+
+/**
+ * PUT /api/v1/comp-off-request/:id
+ * Edit a Pending comp-off request's details (worked date, day type, days, remark).
+ * Only Pending requests can be edited — once Approved/Rejected the balance/attendance
+ * effects are already settled, so editing afterward would desync them.
+ */
+export const HandleUpdateCompOffRequestDetails = async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { workedDate, dayType, compOffDays, remark } = req.body;
+
+        const request = await CompOffRequest.findById(id);
+        if (!request) return res.status(404).json({ success: false, message: "Request not found" });
+
+        if (request.status !== "Pending") {
+            return res.status(400).json({ success: false, message: `Cannot edit a ${request.status} request` });
+        }
+
+        if (req.Role === "Manager") {
+            const managerId = req.EMid || req.userId;
+            const isPrimary = await Employee.exists({ _id: request.employee, reportingManagerIDs: managerId });
+            if (!isPrimary) {
+                return res.status(403).json({ success: false, message: "You can only edit comp-off requests for your primary subordinates." });
+            }
+        } else if (req.Role !== "Admin") {
+            // Own tree ∪ explicit multi-org grant — see docs/ORG_SCOPE.md.
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
+            if (!allowedOrgIDs.some(id => id.toString() === request.organizationID.toString())) {
+                return res.status(403).json({ success: false, message: "Unauthorized access to this request" });
+            }
+        }
+
+        const previous = { workedDate: request.workedDate, dayType: request.dayType, compOffDays: request.compOffDays, remark: request.remark };
+
+        if (workedDate !== undefined) request.workedDate = workedDate;
+        if (dayType !== undefined) request.dayType = dayType;
+        if (compOffDays !== undefined) request.compOffDays = compOffDays;
+        if (remark !== undefined) request.remark = remark;
+
+        await request.save();
+
+        logAction(req, "UPDATE", "CompOffRequest", request._id, "CompOffRequest", previous, request.toObject(),
+            `Comp-Off Request details edited for employee ${request.employee}`
+        );
+
+        return res.status(200).json({ success: true, message: "Comp-Off request updated", data: request });
     } catch (error) {
         if (error.code === 11000) {
             return res.status(400).json({ success: false, message: "A request already exists for this date and employee" });
@@ -338,7 +449,7 @@ export const HandleEmployeeCreateCompOffRequest = async (req, res) => {
                         title: "Comp-Off Request",
                         body: `${empName} requested Comp-Off for ${dayLabel} (${dayType}).`,
                         recipients: primaryIds.map(id => ({ user: id })),
-                        link: "/team-compoff", relatedModel: "CompOffRequest", relatedId: request._id,
+                        link: "/comp-off-requests", relatedModel: "CompOffRequest", relatedId: request._id,
                     });
                 }
                 if (matrixIds.length > 0) {
@@ -347,7 +458,7 @@ export const HandleEmployeeCreateCompOffRequest = async (req, res) => {
                         title: "Comp-Off Request (FYI)",
                         body: `${empName} (matrix report) requested Comp-Off for ${dayLabel}. Primary manager will approve.`,
                         recipients: matrixIds.map(id => ({ user: id })),
-                        link: "/team-compoff", relatedModel: "CompOffRequest", relatedId: request._id,
+                        link: "/comp-off-requests", relatedModel: "CompOffRequest", relatedId: request._id,
                     });
                 }
             } catch (_) { /* non-fatal */ }

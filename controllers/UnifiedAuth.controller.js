@@ -9,7 +9,6 @@ import { GenerateJwtTokenAndSetCookiesHR } from "../utils/generatejwttokenandset
 import { GenerateJwtTokenAndSetCookiesEmployee } from "../utils/generatejwttokenandsetcookies.js"
 import { logAction } from "../utils/logger.js"
 import { resolveAttendancePolicy, isAppPunchAllowed, resolveAttendanceGeoContext } from "../utils/attendancePolicy.js"
-import { checkDeviceApproval, checkOrIssueDeviceOtp, verifyDeviceOtp } from "../utils/deviceBinding.js"
 
 // Role priority for determining primaryRole when multiple matches found
 const ROLE_PRIORITY = { Admin: 4, HR: 3, Manager: 2, Employee: 1 }
@@ -21,37 +20,6 @@ const getHighestRole = (roles) => {
             ? normalizedRole
             : highest
     }, roles[0])
-}
-
-// Shared by HandleUnifiedLogin and HandleVerifyDeviceOtp — mints an Admin/HR session once
-// the password (and, for mobile, device) checks have already passed.
-const mintAdminSession = (req, res, admin, loginTenantCode) => {
-    const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
-    admin.lastlogin = new Date()
-    admin.save().catch(() => {})
-    logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
-        `Unified login — Admin matched: ${admin.email}`,
-        { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
-    )
-    return {
-        token,
-        data: { firstname: admin.firstname, lastname: admin.lastname, email: admin.email, role: "Admin" }
-    }
-}
-
-const mintHRSession = async (req, res, hr, loginTenantCode) => {
-    const token = GenerateJwtTokenAndSetCookiesHR(res, hr._id, hr.role, hr.organizationID._id, loginTenantCode)
-    hr.lastlogin = new Date()
-    hr.save().catch(() => {})
-    const hasChildren = await OrganizationHierarchy.exists({ parentOrganizationID: hr.organizationID._id })
-    logAction(req, "LOGIN", "Authentication", hr._id, "HumanResources", {}, {},
-        `Unified login — HR matched: ${hr.email}`,
-        { organizationID: hr.organizationID?._id, performedBy: hr._id, performedByName: `${hr.firstname} ${hr.lastname}`.trim(), role: `HR-${hr.role}`, outcome: "success" }
-    )
-    return {
-        token,
-        data: { ...hr.toObject(), hasChildren: !!hasChildren, type: "HRLogin" }
-    }
 }
 
 export const HandleUnifiedLogin = async (req, res) => {
@@ -73,12 +41,8 @@ export const HandleUnifiedLogin = async (req, res) => {
             })
         }
 
-        // Full device info is mandatory whenever the client declares itself mobile OR sent
-        // a partial device object (parity with /employee/login). Checking isMobileClient
-        // too — not just isWebRequest/device-presence as before — closes a gap where
-        // isMobile:true with NO device object at all would fall through as "web" here and
-        // later crash the Admin/HR device-OTP check below on an undefined `device`.
-        if ((isMobileClient || !isWebRequest) && (!device || !device.deviceId || !device.deviceModel || !device.deviceName || !device.osVersion)) {
+        // For non-web requests, full device info is mandatory (parity with /employee/login)
+        if (!isWebRequest && (!device.deviceModel || !device.deviceName || !device.osVersion)) {
             return res.status(400).json({
                 success: false,
                 message: "Device information is required (deviceId, deviceModel, deviceName, osVersion)",
@@ -93,23 +57,145 @@ export const HandleUnifiedLogin = async (req, res) => {
         const foundRoles = []
         const responseTokens = {}
         const responseData = {}
+        // Credentials that matched Admin/HR but were withheld because this is a mobile
+        // client. Used to tell "wrong password" apart from "right password, wrong surface".
+        const blockedPrivilegedRoles = []
+        // Set when the HR / Employee lookups below find a DIRECT password match, so the
+        // cross-link step after them (§ near foundRoles.length checks) knows which side,
+        // if either, still needs its linked counterpart resolved.
+        let matchedHR = null
+        let matchedEmployee = null
+
+        // Mints an HR session (token + cookie + response data) — shared by a direct HR
+        // password match below and by the cross-link step, which resolves an Employee's
+        // linkedHRID into a real HR session without a second password check (the person
+        // already proved their identity via the Employee credentials).
+        const attachHRSession = async (hr) => {
+            const token = GenerateJwtTokenAndSetCookiesHR(res, hr._id, hr.role, hr.organizationID._id, loginTenantCode)
+            hr.lastlogin = new Date()
+            hr.save().catch(() => {})
+
+            const hasChildren = await OrganizationHierarchy.exists({
+                parentOrganizationID: hr.organizationID._id
+            })
+
+            foundRoles.push("HR")
+            responseTokens.HRtoken = token
+            responseData.HRData = {
+                ...hr.toObject(),
+                hasChildren: !!hasChildren,
+                type: "HRLogin"
+            }
+        }
+
+        // Mints an Employee/Manager session — shared by a direct Employee password match
+        // below and by the cross-link step, which resolves an HR's linkedEmployeeID the
+        // same way. Device-binding is intentionally NOT replicated here: it only applies
+        // to the direct mobile Employee login (below), and a cross-link attach only ever
+        // runs when !isMobileClient (see the cross-link step), where device binding never
+        // applied in the first place.
+        const attachEmployeeSession = async (employee) => {
+            // Employee.role can be "Employee", "Manager", "HR", "Admin" — "HR"/"Admin"
+            // values here are display-only job titles; only "Employee"/"Manager" are
+            // valid auth roles from this collection.
+            const empAuthRole = (employee.role === "HR" || employee.role === "Admin")
+                ? "Employee"
+                : employee.role
+
+            // On mobile the app only renders the Employee/Manager surface, so an
+            // Employee record carrying a display-only "HR"/"Admin" role reports as
+            // its auth role instead — otherwise the app would render an HR shell.
+            // This MUST also be what's signed into the JWT (not just the response
+            // body) — RoleAuthorization("Employee", "Manager") on protected mobile
+            // routes checks the token's EMrole claim, and a raw "HR"/"Admin" value
+            // there would fail those checks even though login itself succeeded.
+            const reportedRole = isMobileClient ? empAuthRole : employee.role
+
+            const token = GenerateJwtTokenAndSetCookiesEmployee(
+                res,
+                employee._id,
+                reportedRole,
+                employee.organizationID?._id || employee.organizationID,
+                loginTenantCode,
+                employee.tokenVersion
+            )
+            employee.lastlogin = new Date()
+            employee.save().catch(() => {})
+
+            if (!foundRoles.includes(empAuthRole)) foundRoles.push(empAuthRole)
+            // A Manager is also an employee — add "Employee" so they can switch
+            // to self-service (leave, attendance, salary slips, etc.)
+            if (empAuthRole === "Manager" && !foundRoles.includes("Employee")) {
+                foundRoles.push("Employee")
+            }
+            responseTokens.EMtoken = token
+
+            // Resolve the attendance policy server-side so no client has to guess it.
+            // Both axes are returned because they are INDEPENDENT:
+            //   attendanceMode — WHERE work happens (Office/Field/Flexible)
+            //   punchMode      — HOW the punch is captured (Biometric/App/Both)
+            const { attendanceMode, punchMode } = await resolveAttendancePolicy(employee)
+
+            // Geofence anchor — the HOST office for a deputed employee, kept in parity
+            // with controllers/EmployeeAuth.controller.js. See utils/attendancePolicy.js
+            // for why this is not employee.organizationID.
+            const geo = await resolveAttendanceGeoContext(employee)
+
+            responseData.EMData = {
+                employeeID: employee._id,
+                organizationID: employee.organizationID?._id || employee.organizationID,
+                location: geo.location,
+                attendanceConfig: geo.attendanceConfig,
+                // Where `location`/the geofence radius came from. Equals organizationID
+                // unless the employee is deputed with the attendance axis on the host.
+                attendanceOrganizationID: geo.organizationID,
+                attendanceOrganizationName: geo.organizationName,
+                isDeputed: geo.isDeputed,
+                attendanceMode,
+                punchMode,
+                // Convenience flag — clients MUST hide the Check-In/Check-Out button
+                // when false. The check-in endpoint enforces it regardless.
+                canPunchFromApp: isAppPunchAllowed(punchMode),
+                role: reportedRole,
+                user: {
+                    firstname: employee.firstname,
+                    lastname: employee.lastname,
+                    empCode: employee.empCode,
+                    email: employee.email,
+                    contactNumber: employee.contactnumber,
+                    status: employee.status,
+                    role: reportedRole
+                }
+            }
+        }
+
         // ─── 1. Search Admin collection (email only) ──────────────────────────
         try {
             const admin = await Admin.findOne({ email: loginIdentifier })
             if (admin) {
                 const isMatch = await bcrypt.compare(password, admin.password)
-                if (isMatch) {
-                    // Mobile: an unverified/new device gets an emailed OTP challenge
-                    // instead of a token (see utils/deviceBinding.js) — Admin has no
-                    // superior to approve it the way Employee/Manager devices are.
-                    if (isMobileClient) {
-                        const challenge = await checkOrIssueDeviceOtp({ userType: "Admin", userDoc: admin, device, email: admin.email })
-                        if (challenge) return res.status(challenge.status).json(challenge.body)
-                    }
-                    const { token, data } = mintAdminSession(req, res, admin, loginTenantCode)
+                if (isMatch && isMobileClient) {
+                    // Mobile app has no Admin surface yet — withhold the token. If this
+                    // person also has an Employee profile they still get in below.
+                    blockedPrivilegedRoles.push("Admin")
+                } else if (isMatch) {
+                    const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
+                    admin.lastlogin = new Date()
+                    admin.save().catch(() => {})
+
                     foundRoles.push("Admin")
                     responseTokens.AdminToken = token
-                    responseData.AdminData = data
+                    responseData.AdminData = {
+                        firstname: admin.firstname,
+                        lastname: admin.lastname,
+                        email: admin.email,
+                        role: "Admin"
+                    }
+
+                    logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
+                        `Unified login — Admin matched: ${admin.email}`,
+                        { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
+                    )
                 }
             }
         } catch (_) { /* Admin search failed silently — continue */ }
@@ -131,18 +217,18 @@ export const HandleUnifiedLogin = async (req, res) => {
 
             if (hr) {
                 const isMatch = await bcrypt.compare(password, hr.password)
-                if (isMatch) {
-                    // Mobile: same self-service OTP device flow as Admin (see
-                    // utils/deviceBinding.js) — an HR who also has an Employee profile
-                    // still falls through to the Employee branch below either way.
-                    if (isMobileClient) {
-                        const challenge = await checkOrIssueDeviceOtp({ userType: "HumanResources", userDoc: hr, device, email: hr.email })
-                        if (challenge) return res.status(challenge.status).json(challenge.body)
-                    }
-                    const { token, data } = await mintHRSession(req, res, hr, loginTenantCode)
-                    foundRoles.push("HR")
-                    responseTokens.HRtoken = token
-                    responseData.HRData = data
+                if (isMatch && isMobileClient) {
+                    // Same as Admin — no HR surface on mobile yet. An HR who also has an
+                    // Employee profile falls through to the Employee branch below.
+                    blockedPrivilegedRoles.push("HR")
+                } else if (isMatch) {
+                    matchedHR = hr
+                    await attachHRSession(hr)
+
+                    logAction(req, "LOGIN", "Authentication", hr._id, "HumanResources", {}, {},
+                        `Unified login — HR matched: ${hr.email}`,
+                        { organizationID: hr.organizationID?._id, performedBy: hr._id, performedByName: `${hr.firstname} ${hr.lastname}`.trim(), role: `HR-${hr.role}`, outcome: "success" }
+                    )
                 }
             }
         } catch (_) { /* HR search failed silently — continue */ }
@@ -182,77 +268,55 @@ export const HandleUnifiedLogin = async (req, res) => {
                     // check (that gap let unregistered devices log in as long as the
                     // employee's display role happened to be HR/Admin).
                     if (!isWebRequest && (empAuthRole === "Employee" || empAuthRole === "Manager")) {
-                        const result = await checkDeviceApproval({ employee, device })
-                        if (result) return res.status(result.status).json(result.body)
-                    }
-
-                    // On mobile the app only renders the Employee/Manager surface, so an
-                    // Employee record carrying a display-only "HR"/"Admin" role reports as
-                    // its auth role instead — otherwise the app would render an HR shell.
-                    // This MUST also be what's signed into the JWT (not just the response
-                    // body) — RoleAuthorization("Employee", "Manager") on protected mobile
-                    // routes checks the token's EMrole claim, and a raw "HR"/"Admin" value
-                    // there would fail those checks even though login itself succeeded.
-                    const reportedRole = isMobileClient ? empAuthRole : employee.role
-
-                    const token = GenerateJwtTokenAndSetCookiesEmployee(
-                        res,
-                        employee._id,
-                        reportedRole,
-                        employee.organizationID?._id || employee.organizationID,
-                        loginTenantCode
-                    )
-                    employee.lastlogin = new Date()
-                    employee.save().catch(() => {})
-
-                    if (!foundRoles.includes(empAuthRole)) foundRoles.push(empAuthRole)
-                    // A Manager is also an employee — add "Employee" so they can switch
-                    // to self-service (leave, attendance, salary slips, etc.)
-                    if (empAuthRole === "Manager" && !foundRoles.includes("Employee")) {
-                        foundRoles.push("Employee")
-                    }
-                    responseTokens.EMtoken = token
-
-                    // Resolve the attendance policy server-side so no client has to guess it.
-                    // Both axes are returned because they are INDEPENDENT:
-                    //   attendanceMode — WHERE work happens (Office/Field/Flexible)
-                    //   punchMode      — HOW the punch is captured (Biometric/App/Both)
-                    // The web dashboard previously derived attendanceMode from a
-                    // department object that was often not populated, and silently fell
-                    // back to "Office" — this replaces that guess with the real cascade.
-                    const { attendanceMode, punchMode } = await resolveAttendancePolicy(employee)
-
-                    // Geofence anchor — the HOST office for a deputed employee, kept in parity
-                    // with controllers/EmployeeAuth.controller.js. See utils/attendancePolicy.js
-                    // for why this is not employee.organizationID.
-                    const geo = await resolveAttendanceGeoContext(employee)
-
-                    responseData.EMData = {
-                        employeeID: employee._id,
-                        organizationID: employee.organizationID?._id || employee.organizationID,
-                        location: geo.location,
-                        attendanceConfig: geo.attendanceConfig,
-                        // Where `location`/the geofence radius came from. Equals organizationID
-                        // unless the employee is deputed with the attendance axis on the host.
-                        attendanceOrganizationID: geo.organizationID,
-                        attendanceOrganizationName: geo.organizationName,
-                        isDeputed: geo.isDeputed,
-                        attendanceMode,
-                        punchMode,
-                        // Convenience flag — clients MUST hide the Check-In/Check-Out button
-                        // when false. The check-in endpoint enforces it regardless.
-                        canPunchFromApp: isAppPunchAllowed(punchMode),
-                        role: reportedRole,
-                        user: {
-                            firstname: employee.firstname,
-                            lastname: employee.lastname,
-                            empCode: employee.empCode,
-                            email: employee.email,
-                            contactNumber: employee.contactnumber,
-                            status: employee.status,
-                            role: reportedRole
+                        const { deviceId, deviceModel, deviceName, osVersion } = device
+                        const { GenerateRequest, DEVICE_REQUEST_TITLES } = await import("../models/GenerateRequest.model.js")
+                        if (employee.device && employee.device.deviceId) {
+                            if (employee.device.deviceId !== deviceId) {
+                                const pendingRequest = await GenerateRequest.findOne({
+                                    requesttitle: { $in: DEVICE_REQUEST_TITLES },
+                                    employee: employee._id,
+                                    status: "Pending"
+                                })
+                                return res.status(403).json({
+                                    success: false,
+                                    type: "UnifiedLogin",
+                                    isDifferentDevice: true,
+                                    isDeviceChangePending: !!pendingRequest,
+                                    message: pendingRequest
+                                        ? "Device change request already pending. Please wait for approval."
+                                        : "A different device was detected. Please request access for this new device."
+                                })
+                            }
+                        } else {
+                            // No device registered — auto-create approval request (existing flow).
+                            // Checked against BOTH device-request titles (not just "Device Approval")
+                            // so a retry can never stack a second pending row alongside one already
+                            // created via the self-service "Device Change Request" flow.
+                            const existingRequest = await GenerateRequest.findOne({
+                                requesttitle: { $in: DEVICE_REQUEST_TITLES },
+                                employee: employee._id,
+                                status: "Pending"
+                            })
+                            if (!existingRequest) {
+                                await GenerateRequest.create({
+                                    requesttitle: "Device Approval",
+                                    requestconent: `DeviceId: ${deviceId}, Model: ${deviceModel}, Name: ${deviceName}, OS: ${osVersion}`,
+                                    employee: employee._id,
+                                    department: employee.department,
+                                    organizationID: employee.organizationID?._id || employee.organizationID,
+                                    category: "Device"
+                                })
+                            }
+                            return res.status(403).json({
+                                success: false,
+                                type: "UnifiedLogin",
+                                message: "Device not registered. Approval request sent to Admin/Manager/HR. Please wait for approval."
+                            })
                         }
                     }
+
+                    matchedEmployee = employee
+                    await attachEmployeeSession(employee)
 
                     logAction(req, "LOGIN", "Authentication", employee._id, "Employee", {}, {},
                         `Unified login — Employee matched: ${employee.email || employee.empCode} (role: ${employee.role})`,
@@ -261,6 +325,51 @@ export const HandleUnifiedLogin = async (req, res) => {
                 }
             }
         } catch (_) { /* Employee search failed silently — continue */ }
+
+        // ─── Cross-link: same person, two separate login records ──────────────
+        // The three lookups above are fully independent per-collection password
+        // checks, so logging in with only one linked account's credentials never
+        // surfaced the other — even though HumanResources.linkedEmployeeID /
+        // Employee.linkedHRID exist precisely to record that an HR/Owner and an
+        // Employee/Manager record are the same person. Skip on mobile — it has no
+        // HR/Admin surface at all (see the withholding above), so a Manager whose
+        // linked HR account exists must still only ever get Manager/Employee here.
+        if (!isMobileClient) {
+            try {
+                if (matchedHR && matchedHR.linkedEmployeeID && !matchedEmployee) {
+                    const linkedEmployee = await Employee.findOne({
+                        _id: matchedHR.linkedEmployeeID,
+                        status: "Active"
+                    }).populate("organizationID", "location attendanceConfig name")
+                    if (linkedEmployee) {
+                        matchedEmployee = linkedEmployee
+                        await attachEmployeeSession(linkedEmployee)
+                    }
+                } else if (matchedEmployee && matchedEmployee.linkedHRID && !matchedHR) {
+                    const linkedHR = await HumanResources.findOne({
+                        _id: matchedEmployee.linkedHRID,
+                        status: { $ne: "Inactive" }
+                    }).populate({ path: "organizationID", populate: { path: "orgType" } })
+                    if (linkedHR) {
+                        matchedHR = linkedHR
+                        await attachHRSession(linkedHR)
+                    }
+                }
+            } catch (_) { /* cross-link resolution failed — the primary match above still succeeds */ }
+        }
+
+        // ─── Mobile: credentials were valid but only for a privileged role ────
+        // The password was right — this is an authorization refusal, not an auth
+        // failure, so it must never be reported as "Invalid credentials".
+        if (foundRoles.length === 0 && blockedPrivilegedRoles.length > 0) {
+            return res.status(403).json({
+                success: false,
+                type: "UnifiedLogin",
+                isMobileRestricted: true,
+                blockedRoles: blockedPrivilegedRoles,
+                message: `You are the ${blockedPrivilegedRoles.join("/")}. Please login via Web.`
+            })
+        }
 
         // ─── No match found in any collection ─────────────────────────────────
         if (foundRoles.length === 0) {
@@ -302,69 +411,6 @@ export const HandleUnifiedLogin = async (req, res) => {
             ...responseData
         })
 
-    } catch (error) {
-        return res.status(500).json({
-            success: false,
-            message: "Internal Server Error",
-            error: error.message,
-            type: "UnifiedLogin"
-        })
-    }
-}
-
-// ─── POST /api/auth/verify-device-otp ──────────────────────────────────────────
-// Completes the Admin/HR mobile device-verification flow (see utils/deviceBinding.js —
-// HandleUnifiedLogin issues the OTP challenge, this validates it). On success, mints the
-// same token/response shape a normal login would.
-export const HandleVerifyDeviceOtp = async (req, res) => {
-    const { identifier, otp, device } = req.body
-    if (!identifier || !otp || !device?.deviceId) {
-        return res.status(400).json({ success: false, message: "identifier, otp, and device are required" })
-    }
-
-    const loginIdentifier = identifier.toString().trim()
-    const loginTenantCode = (req.headers['x-tenant-code'] || '').toString().toUpperCase().trim() || null
-
-    try {
-        const admin = await Admin.findOne({ email: loginIdentifier })
-        const userType = admin ? "Admin" : "HumanResources"
-        const userDoc = admin || await HumanResources.findOne({
-            $or: [{ email: loginIdentifier }, { contactnumber: loginIdentifier }],
-            status: { $ne: "Inactive" }
-        }).populate({ path: "organizationID", populate: { path: "orgType" } })
-
-        if (!userDoc) {
-            return res.status(400).json({ success: false, message: "Account not found." })
-        }
-
-        const result = await verifyDeviceOtp({ userType, userDoc, otp, device })
-        if (!result.ok) return res.status(result.status).json(result.body)
-
-        if (userType === "Admin") {
-            const { token, data } = mintAdminSession(req, res, userDoc, loginTenantCode)
-            return res.status(200).json({
-                success: true,
-                message: "Device verified. Login successful.",
-                type: "UnifiedLogin",
-                primaryRole: "Admin",
-                availableRoles: ["Admin", "HR", "Manager", "Employee"],
-                tenantCode: loginTenantCode,
-                AdminToken: token,
-                AdminData: data
-            })
-        }
-
-        const { token, data } = await mintHRSession(req, res, userDoc, loginTenantCode)
-        return res.status(200).json({
-            success: true,
-            message: "Device verified. Login successful.",
-            type: "UnifiedLogin",
-            primaryRole: "HR",
-            availableRoles: ["HR"],
-            tenantCode: loginTenantCode,
-            HRtoken: token,
-            HRData: data
-        })
     } catch (error) {
         return res.status(500).json({
             success: false,

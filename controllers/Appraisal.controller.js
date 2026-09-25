@@ -1,12 +1,18 @@
 import { Appraisal } from '../models/Appraisal.model.js'
 import { AppraisalCycle } from '../models/AppraisalCycle.model.js'
 import { AppraisalTemplate } from '../models/AppraisalTemplate.model.js'
+import { Goal } from '../models/Goal.model.js'
+import { PeerReview } from '../models/PeerReview.model.js'
 import { Employee } from '../models/Employee.model.js'
 import { Salary } from '../models/Salary.model.js'
 import { SalaryRevision } from '../models/SalaryRevision.model.js'
 import { logAction, logSalaryAction } from '../utils/logger.js'
-import { resolveScopedOrgIds } from '../utils/orgScopeGuard.js'
+import { resolveScopedOrgIds, resolveListOrgIds } from '../utils/orgScopeGuard.js'
+import { clampWeight, computeWeightedScore, blendWeightedHalves, nineBoxCell, NINE_BOX_LABELS } from '../utils/appraisalScoring.js'
 import mongoose from 'mongoose'
+
+// Case-insensitive substring search — same escaping convention as SalarySet.controller.js.
+const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /**
  * Returns org IDs visible to the requester:
@@ -45,22 +51,31 @@ const resolveApproverName = async (req) => {
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 /**
- * Compute weighted score (0–100) from kpiScores array.
- * scoreField: 'selfScore' | 'managerScore' | 'hrAdjustedScore'
+ * Blend the two halves of a rating: template KPI criteria and per-employee goals.
+ *
+ *   final = kpiHalf × (100 − goalWeightage)%  +  goalHalf × goalWeightage%
+ *
+ * goalWeightage 0 (the default on every template) short-circuits to the KPI half, so all
+ * pre-Phase-B data and every template that hasn't opted in scores exactly as before.
+ *
+ * Kept as the two-half entry point used by selfRatingScore / managerRatingScore, which
+ * have no peer component by definition — a peer's rating is neither the employee's own
+ * view nor the manager's. Peer input enters only at finalRatingScore.
  */
-const computeWeightedScore = (kpiScores, scoreField) => {
-    let totalWeight = 0
-    let weightedSum = 0
-    for (const k of kpiScores) {
-        const score = k[scoreField]
-        if (score !== null && score !== undefined && !isNaN(score)) {
-            weightedSum += (score / k.maxScore) * k.weightage
-            totalWeight += k.weightage
-        }
-    }
-    if (totalWeight === 0) return null
-    return parseFloat(((weightedSum / totalWeight) * 100).toFixed(2))
+const blendScores = (kpiHalf, goalHalf, goalWeightage) => {
+    const gw = clampWeight(goalWeightage)
+    return blendWeightedHalves([
+        { value: kpiHalf,  weight: 100 - gw },
+        { value: goalHalf, weight: gw },
+    ])
 }
+
+/** Weighted score across BOTH halves for one score field ('selfScore' | 'managerScore'). */
+const combineWeightedScore = (kpiScores, goalScores, goalWeightage, scoreField) => blendScores(
+    computeWeightedScore(kpiScores || [], scoreField),
+    computeWeightedScore(goalScores || [], scoreField),
+    goalWeightage
+)
 
 /**
  * Lookup increment rule by final score from template.incrementRules.
@@ -68,6 +83,127 @@ const computeWeightedScore = (kpiScores, scoreField) => {
 const lookupIncrementRule = (incrementRules, finalScore) => {
     if (!incrementRules || finalScore === null) return null
     return incrementRules.find(r => finalScore >= r.minScore && finalScore <= r.maxScore) || null
+}
+
+/**
+ * Resolve an appraisal's final rating score from its kpiScores.
+ * Priority: explicit override → HR-adjusted KPI score → manager score.
+ * Shared by HandleApproveAppraisal (real approval) and HandleGetAppraisalById's
+ * increment preview (read-only) so the two can never drift apart.
+ */
+const resolveFinalRatingScore = (
+    kpiScores, overrideFinalScore, goalScores = [], goalWeightage = 0,
+    peerScores = [], peerWeightage = 0
+) => {
+    if (overrideFinalScore !== undefined && overrideFinalScore !== null) {
+        return parseFloat(overrideFinalScore)
+    }
+    const hasHrAdjusted = (kpiScores || []).some(k => k.hrAdjustedScore !== null)
+
+    // Each half falls back to its own manager score INDEPENDENTLY. Resolving the fallback
+    // across the blended result instead would mean an HR adjustment on one KPI silently
+    // dropped the goal half out of the weighting entirely.
+    const kpiHalf = hasHrAdjusted
+        ? (computeWeightedScore(kpiScores || [], 'hrAdjustedScore') ?? computeWeightedScore(kpiScores || [], 'managerScore'))
+        : computeWeightedScore(kpiScores || [], 'managerScore')
+    const goalHalf = computeWeightedScore(goalScores || [], 'hrAdjustedScore')
+        ?? computeWeightedScore(goalScores || [], 'managerScore')
+    // The peer half has no self/manager pair — `peerScore` is already the mean across
+    // every submitted reviewer, aggregated by recomputePeerAggregate().
+    const peerHalf = computeWeightedScore(peerScores || [], 'hrAdjustedScore')
+        ?? computeWeightedScore(peerScores || [], 'peerScore')
+
+    // The KPI half takes whatever weight the other two haven't claimed, so peerWeightage 0
+    // (every pre-§5c template) leaves the KPI/goal split exactly as it was.
+    const gw = clampWeight(goalWeightage)
+    const pw = clampWeight(peerWeightage)
+    return blendWeightedHalves([
+        { value: kpiHalf,  weight: Math.max(0, 100 - gw - pw) },
+        { value: goalHalf, weight: gw },
+        { value: peerHalf, weight: pw },
+    ])
+}
+
+/**
+ * Bulk-approve's final score.
+ *
+ * Same three-half blend as resolveFinalRatingScore, but computed off the manager's raw
+ * numbers only: a bulk run has no per-row HR input, so per-KPI hrAdjustedScore is
+ * deliberately ignored. That is long-standing behaviour and is kept as-is.
+ *
+ * Peer input is NOT an HR adjustment, so it IS included — without it the same appraisal
+ * would score differently depending on whether HR clicked Approve or Bulk Approve.
+ */
+const resolveBulkRatingScore = (appraisal) => {
+    const gw = clampWeight(appraisal.goalWeightage)
+    const pw = clampWeight(appraisal.peerReviewConfig?.weightage)
+    return blendWeightedHalves([
+        { value: computeWeightedScore(appraisal.kpiScores || [], 'managerScore'),  weight: Math.max(0, 100 - gw - pw) },
+        { value: computeWeightedScore(appraisal.goalScores || [], 'managerScore'), weight: gw },
+        { value: computeWeightedScore(appraisal.peerScores || [], 'peerScore'),    weight: pw },
+    ])
+}
+
+/**
+ * Build `Appraisal.goalScores[]` from the employee's LIVE Goal rows.
+ *
+ * Runs at self-assessment time rather than at cycle activation because goals are commonly
+ * written after the cycle opens — snapshotting at activation would freeze an empty list.
+ * Re-running it on a re-edit picks up goals added since, while preserving anything already
+ * scored on the existing snapshot.
+ *
+ * Returns null when the template opted out (goalWeightage 0), meaning "don't touch
+ * goalScores at all" — which is every pre-Phase-B appraisal.
+ *
+ * @throws when a submitted self score is out of range (caught by the handler's try/catch,
+ *         same convention as the kpiScores range check directly below it).
+ */
+const buildGoalScoresSnapshot = async (appraisal, cycle, submitted = []) => {
+    if (!(Number(appraisal.goalWeightage) > 0)) return null
+
+    // Goals tagged to this cycle, plus untagged goals due inside its performance period —
+    // the same matching rule the employee's own Goals tab uses, so what they saw offered
+    // for scoring is exactly what gets scored.
+    const or = [{ appraisalCycleID: appraisal.appraisalCycleID }]
+    if (cycle?.periodStart && cycle?.periodEnd) {
+        or.push({ appraisalCycleID: null, dueDate: { $gte: cycle.periodStart, $lte: cycle.periodEnd } })
+    }
+    const goals = await Goal.find({
+        employeeID: appraisal.employeeID,
+        status: { $ne: 'Cancelled' },
+        $or: or,
+    }).lean()
+
+    const existingByGoal = new Map(
+        (appraisal.goalScores || []).map(g => [String(g.goalID), (g.toObject ? g.toObject() : g)])
+    )
+    const submittedRows = Array.isArray(submitted) ? submitted : []
+
+    return goals.map(g => {
+        const prev = existingByGoal.get(String(g._id)) || {}
+        const sub = submittedRows.find(s => String(s.goalID) === String(g._id))
+        const maxScore = g.maxScore || 5
+
+        let selfScore = sub?.selfScore !== undefined && sub.selfScore !== null
+            ? Number(sub.selfScore)
+            : (prev.selfScore ?? g.selfScore ?? null)
+        if (selfScore !== null && (isNaN(selfScore) || selfScore < 0 || selfScore > maxScore))
+            throw new Error(`Score for goal "${g.title}" must be between 0 and ${maxScore}`)
+
+        return {
+            goalID: g._id,
+            criteriaName: g.title,
+            description: g.description || "",
+            weightage: g.weightage || 0,
+            maxScore,
+            progress: g.progress || 0,
+            selfScore,
+            selfRemark: sub?.selfRemark !== undefined ? (sub.selfRemark || "") : (prev.selfRemark || g.selfRemark || ""),
+            managerScore: prev.managerScore ?? g.managerScore ?? null,
+            managerRemark: prev.managerRemark || g.managerRemark || "",
+            hrAdjustedScore: prev.hrAdjustedScore ?? null,
+        }
+    })
 }
 
 /**
@@ -129,12 +265,18 @@ export const HandleGetMyAppraisal = async (req, res) => {
 
 /**
  * POST /submit-self — Employee submits self-assessment
- * Body: { appraisalId, kpiScores: [{criteriaName, selfScore, selfRemark}], overallRemark, achievements, challenges, goals }
+ * Body: { appraisalId, kpiScores: [{criteriaName, selfScore, selfRemark}],
+ *         goalScores: [{goalID, selfScore, selfRemark}], overallRemark, achievements,
+ *         challenges, goals }
+ *
+ * NOTE the two similarly-named body fields: `goals` is the long-standing free-text
+ * "goals for next period" narrative on selfAssessment; `goalScores` is the Phase B
+ * per-goal rating array. They are unrelated.
  */
 export const HandleSubmitSelfAssessment = async (req, res) => {
     try {
         const employeeID = req.EMid
-        const { appraisalId, kpiScores, overallRemark, achievements, challenges, goals } = req.body
+        const { appraisalId, kpiScores, goalScores, overallRemark, achievements, challenges, goals } = req.body
 
         if (!appraisalId) return res.status(400).json({ success: false, message: "appraisalId is required" })
 
@@ -175,12 +317,22 @@ export const HandleSubmitSelfAssessment = async (req, res) => {
             }
         })
 
-        // Compute self rating score
-        const selfRatingScore = computeWeightedScore(updatedKpiScores, 'selfScore')
+        // Snapshot + self-score the employee's goals. Null when the template opted out
+        // (goalWeightage 0), in which case goalScores is left untouched entirely.
+        const updatedGoalScores = await buildGoalScoresSnapshot(appraisal, cycle, goalScores)
+
+        // Compute self rating score across both halves
+        const selfRatingScore = combineWeightedScore(
+            updatedKpiScores,
+            updatedGoalScores ?? appraisal.goalScores,
+            appraisal.goalWeightage,
+            'selfScore'
+        )
 
         const isReEdit = appraisal.status === "Manager-Pending"
         const updated = await Appraisal.findByIdAndUpdate(appraisalId, {
             kpiScores: updatedKpiScores,
+            ...(updatedGoalScores !== null && { goalScores: updatedGoalScores }),
             selfRatingScore,
             selfAssessment: {
                 overallRemark: overallRemark || "",
@@ -235,12 +387,15 @@ export const HandleGetMyTeamAppraisals = async (req, res) => {
 
 /**
  * POST /submit-manager-review — Manager submits their review
- * Body: { appraisalId, kpiScores: [{criteriaName, managerScore, managerRemark}], overallRemark, strengths, improvements, recommendation }
+ * Body: { appraisalId, kpiScores: [{criteriaName, managerScore, managerRemark}],
+ *         goalScores: [{goalID, managerScore, managerRemark}], overallRemark, strengths,
+ *         improvements, recommendation }
  */
 export const HandleSubmitManagerReview = async (req, res) => {
     try {
         const managerID = req.EMid
-        const { appraisalId, kpiScores, overallRemark, strengths, improvements, recommendation } = req.body
+        const { appraisalId, kpiScores, goalScores, overallRemark, strengths, improvements, recommendation,
+                potentialRating, potentialRemark } = req.body
 
         if (!appraisalId) return res.status(400).json({ success: false, message: "appraisalId is required" })
 
@@ -278,11 +433,49 @@ export const HandleSubmitManagerReview = async (req, res) => {
             }
         })
 
-        const managerRatingScore = computeWeightedScore(updatedKpiScores, 'managerScore')
+        // Merge the manager's goal ratings onto the snapshot the employee already froze at
+        // self-assessment time. Deliberately does NOT rebuild the snapshot from live goals:
+        // a goal added after the employee submitted must not silently appear in the review
+        // the manager is filling in.
+        const submittedGoalScores = Array.isArray(goalScores) ? goalScores : []
+        const updatedGoalScores = (appraisal.goalScores || []).map(existing => {
+            const row = existing.toObject ? existing.toObject() : existing
+            const submitted = submittedGoalScores.find(g => String(g.goalID) === String(row.goalID))
+            if (!submitted || submitted.managerScore === undefined) return row
+            const score = Number(submitted.managerScore)
+            if (isNaN(score) || score < 0 || score > row.maxScore)
+                throw new Error(`Manager score for goal "${row.criteriaName}" must be between 0 and ${row.maxScore}`)
+            return { ...row, managerScore: score, managerRemark: submitted.managerRemark || "" }
+        })
+
+        const managerRatingScore = combineWeightedScore(
+            updatedKpiScores, updatedGoalScores, appraisal.goalWeightage, 'managerScore'
+        )
+
+        // ── Potential rating: the 9-box grid's second axis (§5d) ──
+        // Only accepted when the template opted in, and deliberately NOT folded into
+        // managerRatingScore — performance and potential are orthogonal axes, and blending
+        // them collapses the grid back to one dimension.
+        const potentialFields = {}
+        if (appraisal.potentialRatingEnabled && potentialRating !== undefined) {
+            if (potentialRating === null || potentialRating === "") {
+                potentialFields.potentialRating = null
+            } else {
+                const pr = Number(potentialRating)
+                if (isNaN(pr) || pr < 1 || pr > 5)
+                    throw new Error("Potential rating must be between 1 and 5")
+                potentialFields.potentialRating = pr
+            }
+        }
+        if (appraisal.potentialRatingEnabled && potentialRemark !== undefined) {
+            potentialFields.potentialRemark = potentialRemark || ""
+        }
 
         const updated = await Appraisal.findByIdAndUpdate(appraisalId, {
             kpiScores: updatedKpiScores,
+            goalScores: updatedGoalScores,
             managerRatingScore,
+            ...potentialFields,
             managerReview: {
                 reviewerID: managerID,
                 reviewerName: managerName,
@@ -366,11 +559,13 @@ export const HandleDeleteManagerReview = async (req, res) => {
  */
 export const HandleGetAllAppraisals = async (req, res) => {
     try {
-        const { cycleId, status, departmentId, designationId, managerId, grade, page = 1, limit = 50 } = req.query
+        const { cycleId, status, departmentId, designationId, managerId, grade, search, page = 1, limit = 50 } = req.query
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
+        // Own tree ∪ explicit multi-org grant, narrowed to a picked org if one was requested —
+        // null (Admin, nothing picked) means no org filter at all. docs/ORG_SCOPE.md.
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
         const query = visibleOrgIds
-            ? { organizationID: { $in: visibleOrgIds } }
+            ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } }
             : {}
         if (cycleId) query.appraisalCycleID = cycleId
         if (status) query.status = status
@@ -378,11 +573,20 @@ export const HandleGetAllAppraisals = async (req, res) => {
         if (designationId) query['employeeSnapshot.designationID'] = designationId
         if (managerId) query['employeeSnapshot.reportingManagerID'] = new mongoose.Types.ObjectId(managerId)
         if (grade) query.finalGrade = grade
+        if (search && search.trim()) {
+            const re = new RegExp(escapeRegex(search.trim()), 'i')
+            query.$or = [
+                { 'employeeSnapshot.firstname': re },
+                { 'employeeSnapshot.lastname': re },
+                { 'employeeSnapshot.empCode': re },
+            ]
+        }
 
         const skip = (parseInt(page) - 1) * parseInt(limit)
         const [appraisals, total] = await Promise.all([
             Appraisal.find(query)
                 .populate('appraisalCycleID', 'name periodType periodStart periodEnd effectiveFrom status')
+                .populate('organizationID', 'name')
                 .sort({ 'employeeSnapshot.firstname': 1 })
                 .skip(skip)
                 .limit(parseInt(limit)),
@@ -411,7 +615,16 @@ export const HandleGetAppraisalById = async (req, res) => {
             .populate('appraisalCycleID')
             .populate('templateID', 'name ratingScale incrementRules')
         if (!appraisal) return res.status(404).json({ success: false, message: "Appraisal not found" })
-        return res.status(200).json({ success: true, data: appraisal })
+
+        // Live increment/bonus preview for HR, computed with the exact same pure function
+        // HandleApproveAppraisal uses — nothing persisted, additive response field only.
+        let incrementPreview = null
+        if (appraisal.status === 'HR-Pending' && appraisal.templateID?.incrementRules?.length) {
+            const finalRatingScore = resolveFinalRatingScore(appraisal.kpiScores, null, appraisal.goalScores, appraisal.goalWeightage, appraisal.peerScores, appraisal.peerReviewConfig?.weightage)
+            incrementPreview = { finalRatingScore, ...computeAppraisalIncrement(appraisal.templateID, finalRatingScore, appraisal.salarySnapshot) }
+        }
+
+        return res.status(200).json({ success: true, data: appraisal, incrementPreview })
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message })
     }
@@ -580,19 +793,8 @@ export const HandleApproveAppraisal = async (req, res) => {
             })
         }
 
-        // Determine final rating score
-        // Priority: HR override → HR-adjusted KPI score → manager score
-        let finalRatingScore
-        if (overrideFinalScore !== undefined && overrideFinalScore !== null) {
-            finalRatingScore = parseFloat(overrideFinalScore)
-        } else {
-            const hasHrAdjusted = kpiScores.some(k => k.hrAdjustedScore !== null)
-            if (hasHrAdjusted) {
-                finalRatingScore = computeWeightedScore(kpiScores, 'hrAdjustedScore') ?? computeWeightedScore(kpiScores, 'managerScore')
-            } else {
-                finalRatingScore = computeWeightedScore(kpiScores, 'managerScore')
-            }
-        }
+        // Determine final rating score — priority: HR override → HR-adjusted KPI score → manager score
+        const finalRatingScore = resolveFinalRatingScore(kpiScores, overrideFinalScore, appraisal.goalScores, appraisal.goalWeightage, appraisal.peerScores, appraisal.peerReviewConfig?.weightage)
 
         // Resolve grade / increment / bonus from the template rule — shared pure core.
         const {
@@ -844,7 +1046,10 @@ export const HandleBulkApproveAppraisals = async (req, res) => {
                 const template = await AppraisalTemplate.findById(appraisal.templateID)
                 if (!template) { errors.push(`${appraisal.employeeID}: template missing`); continue }
 
-                const finalRatingScore = computeWeightedScore(appraisal.kpiScores, 'managerScore')
+                // Goal- and peer-aware, but otherwise the exact previous semantics: bulk
+                // approve deliberately ignores per-KPI HR adjustments (there is no per-row
+                // HR input in a bulk run) and scores straight off the manager's numbers.
+                const finalRatingScore = resolveBulkRatingScore(appraisal)
                 // Resolve grade / increment from the template rule — shared pure core.
                 const { finalGrade, incrementType, incrementValue, incrementAmount, newBasicPay, currentBasicPay } =
                     computeAppraisalIncrement(template, finalRatingScore, appraisal.salarySnapshot)
@@ -934,11 +1139,10 @@ export const ReportCycleSummary = async (req, res) => {
         const { cycleId } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
-        const orgQuery = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
-        const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...orgQuery })
+        const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...orgMatch })
             .populate('templateID', 'name')
         if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
 
@@ -971,11 +1175,11 @@ export const ReportCycleSummary = async (req, res) => {
  */
 export const ReportDepartmentWise = async (req, res) => {
     try {
-        const { cycleId } = req.query
+        const { cycleId, search } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const result = await Appraisal.aggregate([
             { $match: { appraisalCycleID: new mongoose.Types.ObjectId(cycleId), ...orgMatch } },
@@ -1000,6 +1204,7 @@ export const ReportDepartmentWise = async (req, res) => {
                     completionRate: { $round: [{ $multiply: [{ $divide: ["$approved", "$total"] }, 100] }, 1] }
                 }
             },
+            ...(search && search.trim() ? [{ $match: { departmentName: new RegExp(escapeRegex(search.trim()), 'i') } }] : []),
             { $sort: { departmentName: 1 } }
         ])
 
@@ -1019,8 +1224,8 @@ export const ReportRatingDistribution = async (req, res) => {
         const { cycleId } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const gradeDistribution = await Appraisal.aggregate([
             {
@@ -1066,8 +1271,8 @@ export const ReportIncrementImpact = async (req, res) => {
         const { cycleId } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const [overall, byDept, byDesignation] = await Promise.all([
             Appraisal.aggregate([
@@ -1129,11 +1334,11 @@ export const ReportIncrementImpact = async (req, res) => {
  */
 export const ReportManagerWise = async (req, res) => {
     try {
-        const { cycleId } = req.query
+        const { cycleId, search } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const result = await Appraisal.aggregate([
             { $match: { appraisalCycleID: new mongoose.Types.ObjectId(cycleId), ...orgMatch } },
@@ -1159,6 +1364,7 @@ export const ReportManagerWise = async (req, res) => {
                     completionRate: { $round: [{ $multiply: [{ $divide: ["$reviewed", "$total"] }, 100] }, 1] }
                 }
             },
+            ...(search && search.trim() ? [{ $match: { managerName: new RegExp(escapeRegex(search.trim()), 'i') } }] : []),
             { $sort: { completionRate: -1 } }
         ])
 
@@ -1184,8 +1390,8 @@ export const ReportEmployeeHistory = async (req, res) => {
 
         if (!targetEmployee) return res.status(400).json({ success: false, message: "employeeId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const history = await Appraisal.find({ employeeID: targetEmployee, ...orgFilter })
             .populate('appraisalCycleID', 'name periodType periodStart periodEnd effectiveFrom status')
@@ -1205,11 +1411,11 @@ export const ReportEmployeeHistory = async (req, res) => {
  */
 export const ReportTopPerformers = async (req, res) => {
     try {
-        const { cycleId, limit = 10, departmentId } = req.query
+        const { cycleId, limit = 10, departmentId, search } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const matchStage = {
             appraisalCycleID: new mongoose.Types.ObjectId(cycleId),
@@ -1218,6 +1424,14 @@ export const ReportTopPerformers = async (req, res) => {
             finalRatingScore: { $ne: null }
         }
         if (departmentId) matchStage['employeeSnapshot.departmentID'] = new mongoose.Types.ObjectId(departmentId)
+        if (search && search.trim()) {
+            const re = new RegExp(escapeRegex(search.trim()), 'i')
+            matchStage.$or = [
+                { 'employeeSnapshot.firstname': re },
+                { 'employeeSnapshot.lastname': re },
+                { 'employeeSnapshot.empCode': re },
+            ]
+        }
 
         const result = await Appraisal.find(matchStage)
             .select('employeeSnapshot finalRatingScore finalGrade incrementAmount incrementType incrementValue salarySnapshot newBasicPay')
@@ -1241,8 +1455,8 @@ export const ReportPendingOverdue = async (req, res) => {
         const { cycleId } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...orgFilter })
         if (!cycle) return res.status(404).json({ success: false, message: "Cycle not found" })
@@ -1286,11 +1500,11 @@ export const ReportPendingOverdue = async (req, res) => {
  */
 export const ReportSalaryRevision = async (req, res) => {
     try {
-        const { cycleId, departmentId } = req.query
+        const { cycleId, departmentId, search, page = 1, limit = 50 } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const matchQuery = {
             appraisalCycleID: new mongoose.Types.ObjectId(cycleId),
@@ -1298,27 +1512,45 @@ export const ReportSalaryRevision = async (req, res) => {
             status: "Approved"
         }
         if (departmentId) matchQuery['employeeSnapshot.departmentID'] = new mongoose.Types.ObjectId(departmentId)
+        if (search && search.trim()) {
+            const re = new RegExp(escapeRegex(search.trim()), 'i')
+            matchQuery.$or = [
+                { 'employeeSnapshot.firstname': re },
+                { 'employeeSnapshot.lastname': re },
+                { 'employeeSnapshot.empCode': re },
+            ]
+        }
 
-        const revisions = await Appraisal.find(matchQuery)
-            .select('employeeSnapshot salarySnapshot newBasicPay newNetPay incrementType incrementValue incrementAmount finalGrade finalRatingScore salaryRevised salaryRevisedAt effectiveFrom')
-            .sort({ 'employeeSnapshot.departmentName': 1, 'employeeSnapshot.firstname': 1 })
-            .lean()
-
-        const totalOldBasicPay = revisions.reduce((s, r) => s + (r.salarySnapshot?.basicpay || 0), 0)
-        const totalNewBasicPay = revisions.reduce((s, r) => s + (r.newBasicPay || 0), 0)
-        const totalIncrementBudget = revisions.reduce((s, r) => s + (r.incrementAmount || 0), 0)
+        // Summary totals are computed over the WHOLE matched set (not just the paginated
+        // page), so the "Total Increment Budget" etc. stay correct regardless of which page
+        // of `revisions` is currently loaded.
+        const skip = (parseInt(page) - 1) * parseInt(limit)
+        const [revisions, total, totalsAgg] = await Promise.all([
+            Appraisal.find(matchQuery)
+                .select('employeeSnapshot salarySnapshot newBasicPay newNetPay incrementType incrementValue incrementAmount finalGrade finalRatingScore salaryRevised salaryRevisedAt effectiveFrom')
+                .sort({ 'employeeSnapshot.departmentName': 1, 'employeeSnapshot.firstname': 1 })
+                .skip(skip).limit(parseInt(limit))
+                .lean(),
+            Appraisal.countDocuments(matchQuery),
+            Appraisal.aggregate([
+                { $match: matchQuery },
+                { $group: { _id: null, totalOldBasicPay: { $sum: "$salarySnapshot.basicpay" }, totalNewBasicPay: { $sum: "$newBasicPay" }, totalIncrementBudget: { $sum: "$incrementAmount" } } }
+            ])
+        ])
+        const { totalOldBasicPay = 0, totalNewBasicPay = 0, totalIncrementBudget = 0 } = totalsAgg[0] || {}
 
         return res.status(200).json({
             success: true,
             data: {
                 summary: {
-                    totalEmployees: revisions.length,
+                    totalEmployees: total,
                     totalOldBasicPay,
                     totalNewBasicPay,
                     totalIncrementBudget,
                     avgIncrementPercent: totalOldBasicPay > 0 ? parseFloat(((totalIncrementBudget / totalOldBasicPay) * 100).toFixed(2)) : 0
                 },
-                revisions
+                revisions,
+                pagination: { total, page: parseInt(page), limit: parseInt(limit), pages: Math.ceil(total / limit) }
             }
         })
     } catch (error) {
@@ -1337,9 +1569,9 @@ export const ReportCycleComparison = async (req, res) => {
         if (!currentCycleId || !previousCycleId)
             return res.status(400).json({ success: false, message: "Both currentCycleId and previousCycleId are required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
-        const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
+        const orgFilter = orgMatch
 
         const buildCycleStats = async (cycleId) => {
             const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...orgFilter }).lean()
@@ -1408,11 +1640,11 @@ export const ReportCycleComparison = async (req, res) => {
  */
 export const ReportKpiAnalysis = async (req, res) => {
     try {
-        const { cycleId } = req.query
+        const { cycleId, search } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
 
         const result = await Appraisal.aggregate([
             { $match: { appraisalCycleID: new mongoose.Types.ObjectId(cycleId), ...orgMatch } },
@@ -1439,6 +1671,7 @@ export const ReportKpiAnalysis = async (req, res) => {
                     managerScorePercent: { $round: [{ $multiply: [{ $divide: ["$avgManagerScore", "$maxScore"] }, 100] }, 1] }
                 }
             },
+            ...(search && search.trim() ? [{ $match: { criteriaName: new RegExp(escapeRegex(search.trim()), 'i') } }] : []),
             { $sort: { managerScorePercent: 1 } }  // weakest KPIs first
         ])
 
@@ -1455,13 +1688,14 @@ export const ReportKpiAnalysis = async (req, res) => {
  */
 export const ReportScoreVariance = async (req, res) => {
     try {
-        const { cycleId, threshold = 15 } = req.query
+        const { cycleId, threshold = 15, search, page = 1, limit = 50 } = req.query
         if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
 
-        const visibleOrgIds = await getVisibleOrgIds(req)
-        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
+        const skip = (parseInt(page) - 1) * parseInt(limit)
 
-        const result = await Appraisal.aggregate([
+        const [agg] = await Appraisal.aggregate([
             {
                 $match: {
                     appraisalCycleID: new mongoose.Types.ObjectId(cycleId),
@@ -1496,10 +1730,32 @@ export const ReportScoreVariance = async (req, res) => {
                 }
             },
             { $match: { variance: { $gte: parseFloat(threshold) } } },
-            { $sort: { variance: -1 } }
+            ...(search && search.trim() ? [{
+                $match: {
+                    $or: [
+                        { employeeName: new RegExp(escapeRegex(search.trim()), 'i') },
+                        { empCode: new RegExp(escapeRegex(search.trim()), 'i') },
+                        { departmentName: new RegExp(escapeRegex(search.trim()), 'i') },
+                    ]
+                }
+            }] : []),
+            { $sort: { variance: -1 } },
+            {
+                $facet: {
+                    data: [{ $skip: skip }, { $limit: parseInt(limit) }],
+                    totalCount: [{ $count: "count" }],
+                }
+            }
         ])
 
-        return res.status(200).json({ success: true, data: result })
+        const result = agg?.data || []
+        const total = agg?.totalCount?.[0]?.count || 0
+
+        return res.status(200).json({
+            success: true,
+            data: result,
+            pagination: { total, page: parseInt(page), limit: parseInt(limit), pages: Math.ceil(total / limit) },
+        })
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message })
     }
@@ -1526,6 +1782,162 @@ export const ReportScoreVariance = async (req, res) => {
 //
 // `letterGeneratedAt` / `letterGeneratedBy` on Appraisal are still written — by the
 // trigger — so nothing that reads them broke.
+
+/**
+ * REPORT 13: 9-Box Grid (performance x potential)
+ * GET /reports/nine-box?cycleId=xxx&organizationID=yyy
+ *
+ * Closes roadmap gap #5 — Keka and Darwinbox both ship this and DigitalBrandAI's rating
+ * distribution was one-dimensional (grade only).
+ *
+ * Scores off `finalRatingScore ?? managerRatingScore` on purpose: finalRatingScore only
+ * exists once HR has approved, and the grid is most useful DURING calibration, while the
+ * conversation about who sits where is still open. Potential resolves
+ * `hrPotentialRating ?? potentialRating`, mirroring how finalGrade already overrides
+ * originalGrade on the performance axis.
+ *
+ * Employees missing either axis are not silently dropped — they come back in `unrated`
+ * with which axis is missing, because "nobody rated potential for half the org" is the
+ * single most likely reason this report looks wrong, and it should say so itself.
+ */
+export const ReportNineBox = async (req, res) => {
+    try {
+        const { cycleId } = req.query
+        if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
+
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
+
+        const rows = await Appraisal.find({
+            appraisalCycleID: cycleId,
+            ...orgMatch,
+            status: { $in: ["Manager-Pending", "HR-Pending", "Approved"] }
+        })
+            .select('employeeSnapshot finalRatingScore managerRatingScore finalGrade potentialRating hrPotentialRating potentialRemark organizationID')
+            .populate('organizationID', 'name')
+            .lean()
+
+        // grid[potentialBand][performanceBand] -> employees
+        const grid = {}
+        for (const pot of ["High", "Medium", "Low"]) {
+            grid[pot] = {}
+            for (const perf of ["Low", "Medium", "High"]) {
+                grid[pot][perf] = { label: NINE_BOX_LABELS[pot][perf], count: 0, employees: [] }
+            }
+        }
+
+        const unrated = []
+        for (const a of rows) {
+            const score = a.finalRatingScore ?? a.managerRatingScore ?? null
+            const potential = a.hrPotentialRating ?? a.potentialRating ?? null
+            const person = {
+                appraisalId: a._id,
+                empCode: a.employeeSnapshot?.empCode || "",
+                name: `${a.employeeSnapshot?.firstname || ""} ${a.employeeSnapshot?.lastname || ""}`.trim(),
+                department: a.employeeSnapshot?.departmentName || "",
+                designation: a.employeeSnapshot?.designationName || "",
+                organizationName: a.organizationID?.name || "",
+                ratingScore: score,
+                finalGrade: a.finalGrade || "",
+                potentialRating: potential,
+                potentialRemark: a.potentialRemark || ""
+            }
+
+            const cell = nineBoxCell(score, potential)
+            if (!cell) {
+                unrated.push({
+                    ...person,
+                    missing: [score === null ? "performance" : null, potential === null ? "potential" : null].filter(Boolean)
+                })
+                continue
+            }
+            const bucket = grid[cell.potentialBand][cell.performanceBand]
+            bucket.count++
+            bucket.employees.push({ ...person, boxLabel: cell.label })
+        }
+
+        const placed = rows.length - unrated.length
+        return res.status(200).json({
+            success: true,
+            data: {
+                grid,
+                unrated,
+                summary: {
+                    total: rows.length,
+                    placed,
+                    unratedCount: unrated.length,
+                    // The most common failure mode, surfaced rather than left to be inferred
+                    // from an empty-looking grid.
+                    missingPotential: unrated.filter(u => u.missing.includes("potential")).length
+                }
+            }
+        })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
+    }
+}
+
+/**
+ * REPORT 14: 360 Review Completion
+ * GET /reports/peer-review-status?cycleId=xxx&organizationID=yyy
+ *
+ * Who has been nominated, who has answered, and who is still sitting on an invitation —
+ * the operational question HR actually has while a 360 round is open. Reviewer NAMES are
+ * included: this is an HR-only report, and HR is never anonymised (see the anonymity
+ * contract in PeerReview.controller.js).
+ */
+export const ReportPeerReviewStatus = async (req, res) => {
+    try {
+        const { cycleId } = req.query
+        if (!cycleId) return res.status(400).json({ success: false, message: "cycleId is required" })
+
+        const visibleOrgIds = await resolveListOrgIds(req, req.query.organizationID)
+        const orgMatch = visibleOrgIds ? { organizationID: { $in: visibleOrgIds.map(id => new mongoose.Types.ObjectId(id)) } } : {}
+
+        const reviews = await PeerReview.find({ appraisalCycleID: cycleId, ...orgMatch })
+            .select('employeeID reviewerName reviewerType status submittedAt nominatedAt')
+            .populate('employeeID', 'firstname lastname empCode')
+            .lean()
+
+        // subject -> their reviewers
+        const bySubject = new Map()
+        for (const r of reviews) {
+            const key = String(r.employeeID?._id || r.employeeID)
+            const entry = bySubject.get(key) || {
+                employeeID: key,
+                empCode: r.employeeID?.empCode || "",
+                name: `${r.employeeID?.firstname || ""} ${r.employeeID?.lastname || ""}`.trim(),
+                invited: 0, submitted: 0, declined: 0, reviewers: []
+            }
+            if (r.status === "Invited") entry.invited++
+            else if (r.status === "Submitted") entry.submitted++
+            else if (r.status === "Declined") entry.declined++
+            entry.reviewers.push({
+                reviewerName: r.reviewerName,
+                reviewerType: r.reviewerType,
+                status: r.status,
+                submittedAt: r.submittedAt,
+                nominatedAt: r.nominatedAt
+            })
+            bySubject.set(key, entry)
+        }
+
+        const data = [...bySubject.values()].sort((a, b) => b.invited - a.invited)
+        return res.status(200).json({
+            success: true,
+            data,
+            summary: {
+                subjectsWithReviewers: data.length,
+                totalNominations: reviews.length,
+                submitted: reviews.filter(r => r.status === "Submitted").length,
+                pending: reviews.filter(r => r.status === "Invited").length,
+                declined: reviews.filter(r => r.status === "Declined").length
+            }
+        })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
+    }
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 //  BONUS PAYOUT

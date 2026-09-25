@@ -15,7 +15,7 @@ const NotificationConfigSchema = new Schema({
         unique: true
     },
 
-    // Phase 1 categories — BOTH of these are the PRODUCT feed (Digital BrandAI → every tenant:
+    // Phase 1 categories — BOTH of these are the PRODUCT feed (DigitalBrandAI → every tenant:
     // release notes, feature notifications), managed from the Announcements tab in
     // AdminSidebarConfigPage and written as AppNotification.category "whats_new".
     // They are NOT company notices; see `notices` below.
@@ -24,7 +24,7 @@ const NotificationConfigSchema = new Schema({
 
     // ── Company notices (models/Notice.model.js) ──────────────────────────────
     // One company telling its OWN staff about a holiday, a policy or an event. Kept apart
-    // from `announcements` on purpose: an org that mutes Digital BrandAI's release notes has not
+    // from `announcements` on purpose: an org that mutes DigitalBrandAI's release notes has not
     // asked to mute its own HR broadcasts, and one switch doing both would be invisible in
     // either UI. Read via TYPE_CONFIG_MAP.noticePublished in utils/NotificationService.js.
     // Defaults ON — a notice the author explicitly published and targeted is not a digest
@@ -54,6 +54,17 @@ const NotificationConfigSchema = new Schema({
         daysBefore: { type: Number, default: 7, min: 1, max: 30 },
         roles: [{ type: String }]
     },
+    // Self-assessment / manager-review deadline reminders (AppraisalCycle.selfAssessmentDeadline
+    // / managerReviewDeadline). Off by default like every other opt-in reminder here.
+    appraisalDeadlineReminder: {
+        enabled: { type: Boolean, default: false },
+        daysBefore: { type: Number, default: 3, min: 1, max: 30 },
+        roles: [{ type: String }],
+        // "company" = only this org's own appraisal cycles. "group" = this org + every
+        // descendant org's cycles too, for a Group-level config to cover its whole child
+        // tree from one place — same split as whatsapp.attendanceDigest.scope below.
+        scope: { type: String, enum: ["company", "group"], default: "company" },
+    },
 
     // ── Probation CONFIRMED (event, not a cron) ───────────────────────────────
     // Fires the moment HR/Owner confirms an employee. Unlike probationAlert (a
@@ -77,6 +88,14 @@ const NotificationConfigSchema = new Schema({
     // shift assignment that month), so `roles` is unused here but kept for schema
     // consistency with every other event in this file.
     shiftRosterPublished: { type: NotificationTypeConfigSchema, default: () => ({ enabled: true, roles: [] }) },
+
+    // ── Grievance module (events, not a cron) ─────────────────────────────────
+    // One shared toggle for every grievance lifecycle signal (raised/assigned/resolved/
+    // reopened) — same reasoning as deputationUpdate above: an org muting one of these
+    // still wants the others, but four near-identical toggles for one module's launch is
+    // not worth the settings-page clutter yet. Defaults ON — these are operational
+    // signals (a case needs handling), not a digest an org has to discover and turn on.
+    grievanceUpdates: { type: NotificationTypeConfigSchema, default: () => ({ enabled: true, roles: [] }) },
 
     // ── Regularization reminder (cron) ────────────────────────────────────────
     // Chases the EMPLOYEE who has attendance days that still need regularizing —

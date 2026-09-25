@@ -28,7 +28,7 @@
  *   5. If Kanpeki Group turns out to be a DEDICATED tenant database (not the shared default
  *      DB this connects to via MONGODB_URI), it says so instead of silently checking nothing.
  *
- * Usage (run from the Saint.Hrms.Backend folder, so .env and node_modules resolve):
+ * Usage (run from the DigitalBrandAI.Hrms.Backend folder, so .env and node_modules resolve):
  *   node scripts/fixShubhamKanpeki.js                                                     # dry run
  *   node scripts/fixShubhamKanpeki.js --apply --hrId=none --empId=<EMP0004 id>            # if no PermissionAssignment on EMP0004
  *   node scripts/fixShubhamKanpeki.js --apply --hrId=none --empId=<EMP0004 id> \

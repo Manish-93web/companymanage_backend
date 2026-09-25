@@ -1,5 +1,5 @@
 import express from 'express'
-import { HandleCreateSalary, HandleAllSalary, HandleSalary, HandleUpdateSalary, HandleDeleteSalary, HandleSalaryCtcPreview, HandleSalaryCtcForRecord, HandleSalaryBreakupPreview } from '../controllers/Salary.controller.js'
+import { HandleCreateSalary, HandleAllSalary, HandleSalary, HandleUpdateSalary, HandleDeleteSalary, HandleSalaryCtcPreview, HandleSalaryCtcForRecord, HandleSalaryBreakupPreview, HandleQuickAssignSalary, HandleExportSalaries } from '../controllers/Salary.controller.js'
 import { VerifyHRorAdminToken } from '../middlewares/Auth.middleware.js'
 import { authorize } from '../middlewares/authorizePermission.js'
 const router = express.Router()
@@ -17,6 +17,16 @@ router.post("/ctc-preview", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), Han
 router.post("/preview-breakup", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleSalaryBreakupPreview)
 
 router.get("/all", VerifyHRorAdminToken, authorize("PAYROLL_VIEW"), HandleAllSalary)
+
+// Server-side export (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — same PAYROLL_EXPORT permission the
+// frontend's export button PermissionGate checks, so anyone granted it (not just "Admin") can
+// use it. Declared before "/:salaryID" so the literal segment is never read as an id.
+router.get("/export", VerifyHRorAdminToken, authorize("PAYROLL_EXPORT"), HandleExportSalaries)
+
+// Set a structure for employees who have none — the Salaries page's "Salary Not Set" filter,
+// one employee (inline cell) or many (selected rows) through the same call. Declared before
+// the "/:salaryID" GET below so the literal segment is never read as an id.
+router.post("/quick-assign", VerifyHRorAdminToken, authorize("PAYROLL_EDIT"), HandleQuickAssignSalary)
 
 // CTC for one record — serves the stored value, or lazily prices + backfills it for
 // records saved before CTC pricing existed (Bulk Onboard / bulk-import / pre-feature).

@@ -55,6 +55,18 @@ const FullFinalSettlementSchema = new mongoose.Schema({
     // ── Deductions ────────────────────────────────────────────────────────────
     deductions: [DeductionLineSchema],
 
+    // The AssetAssignment rows whose recoveryAmount fed the "Asset Recovery" deduction
+    // line(s) above, stamped at Draft/recalculate time (utils/ffsEngine.js). Consumed
+    // (flipped pending → recovered_ffs) on approval — kept as an explicit reference rather
+    // than re-deriving "which recoveries were pending when this draft was built" from the
+    // employee's CURRENT pending recoveries, which could include ones opened after this
+    // draft was calculated (module plan §A4.3, §10 item 5 — a waive must reverse cleanly).
+    assetRecoveryAssignmentIDs: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'AssetAssignment',
+        default: []
+    }],
+
     // ── Totals (recomputed on save) ───────────────────────────────────────────
     grossEarnings: { type: Number, default: 0 },
     totalDeductions: { type: Number, default: 0 },

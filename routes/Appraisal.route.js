@@ -33,6 +33,8 @@ import {
     ReportCycleComparison,
     ReportKpiAnalysis,
     ReportScoreVariance,
+    ReportNineBox,
+    ReportPeerReviewStatus,
     // Optional Additions
     HandlePayBonus,
     HandleGetSalaryRevisionHistory
@@ -90,6 +92,9 @@ router.get('/reports/salary-revision',     hrOrAdmin, appraisalView, ReportSalar
 router.get('/reports/cycle-comparison',    hrOrAdmin, appraisalView, ReportCycleComparison)
 router.get('/reports/kpi-analysis',        hrOrAdmin, appraisalView, ReportKpiAnalysis)
 router.get('/reports/score-variance',      hrOrAdmin, appraisalView, ReportScoreVariance)
+// 9-box grid + 360 completion (Docs/APPRAISAL_MODULE_ROADMAP.md §5c/§5d)
+router.get('/reports/nine-box',            hrOrAdmin, appraisalView, ReportNineBox)
+router.get('/reports/peer-review-status',  hrOrAdmin, appraisalView, ReportPeerReviewStatus)
 
 // ─── Increment Letter — REMOVED (Phase 5b) ────────────────────────────────────
 // The hardcoded increment-letter generator was retired in favour of the Letter Engine.

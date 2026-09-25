@@ -9,11 +9,11 @@
 
 import { Leave } from "../models/Leave.model.js"
 import { Employee } from "../models/Employee.model.js"
-import { WorkingHours } from "../models/WorkingHours.model.js"
 import { getEffectiveGrant } from "./leaveProRata.js"
 import { calculateLeaveDays } from "./leaveCalculations.js"
-import { getOnLeaveStatuses } from "./leaveStatus.js"
+import { getOnLeaveStatusesForEmployee } from "./leaveStatus.js"
 import { getPlanContext, applyPlanOverrideToLeaveType } from "./leavePlanResolver.js"
+import { sumAdjustments } from "./leaveAdjustmentEngine.js"
 
 // Model-2 available balance for one leave type:
 //   available = openingBalance + grant − manualTaken − systemTaken − encashedDays   (clamped ≥ 0)
@@ -32,18 +32,23 @@ export const computeModel2Available = async (employee, leaveTypeDoc, leaveTypeId
     const override = planCtx.overrides.get(leaveTypeId.toString()) || null;
     const ltForCalc = applyPlanOverrideToLeaveType(leaveTypeDoc, override);
     const allocated = getEffectiveGrant(ltForCalc, balanceEntry, employee, { planOverride: override });
+    // F3 manual HR adjustments — must match the employee-facing balance display
+    // (leaveBalanceList.js) and the create-leave validation (Leave.controller.js), or an
+    // approval can reject a leave the employee was correctly allowed to apply for.
+    const adjustmentDays = await sumAdjustments(employee._id, leaveTypeId);
 
     // Which statuses count as "taken" is org-configurable (WorkingHours.leaveApprovalMode).
     // Default 'FinalApproval' → ['Approved'] (behaviour-neutral vs the historical hardcoded value).
-    const whcForBalance = await WorkingHours.getActiveConfig(employee.organizationID);
+    // Resolved from the EMPLOYEE's `leavePolicyOrgID`, so a deputed employee's balance counts the
+    // same statuses their calendar and payroll do (utils/leaveStatus.js).
     const otherApproved = await Leave.find({
-        employee: employee._id, leaveType: leaveTypeId, status: { $in: getOnLeaveStatuses(whcForBalance) }, _id: { $ne: excludeLeaveId }
+        employee: employee._id, leaveType: leaveTypeId, status: { $in: await getOnLeaveStatusesForEmployee(employee) }, _id: { $ne: excludeLeaveId }
     }).select("startdate enddate isHalfDay lopDays");
     // LOP-flagged days were never deducted from balance — exclude them from "taken".
     const systemTaken = otherApproved.reduce((sum, l) =>
         sum + Math.max(0, calculateLeaveDays(l.startdate, l.enddate, l.isHalfDay) - (l.lopDays || 0)), 0
     );
-    return { available: Math.max(0, openingBalance + allocated - manualTaken - systemTaken - encashedDays), balanceEntry };
+    return { available: Math.max(0, openingBalance + allocated + adjustmentDays - manualTaken - systemTaken - encashedDays), balanceEntry };
 };
 
 // Apply the BALANCE effect of an approval/rejection transition for ONE leave (no attendance).

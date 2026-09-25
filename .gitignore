@@ -6,9 +6,3 @@ node_modules
 # Firebase Admin SDK service account — NEVER commit
 config/firebase-service-account.json
 *-firebase-adminsdk-*.json
-
-# Data dumps (real employee/payroll records) — never commit
-backups/
-
-# Scratch reference data extracted from real letters (names, addresses, salaries)
-_extracted/

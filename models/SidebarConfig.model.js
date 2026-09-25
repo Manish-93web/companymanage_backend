@@ -61,6 +61,23 @@ const SidebarConfigSchema = new Schema({
         ref: 'Organization',
         default: null
     },
+
+    // Personal (per-employee) override identity — both null = the shared org/role
+    // default described above; exactly one set = that ONE person's own customized
+    // copy of this role's sidebar, layered on top of the same merge-with-defaults
+    // pipeline (self-service "Customize My Sidebar", see
+    // Docs/SIDEBAR_HOW_IT_WORKS.md §4a). employeeID is a Manager/Employee's own
+    // override; hrID is an HR/Owner's. Never both set on the same document.
+    employeeID: {
+        type: Schema.Types.ObjectId,
+        ref: 'Employee',
+        default: null
+    },
+    hrID: {
+        type: Schema.Types.ObjectId,
+        ref: 'HumanResources',
+        default: null
+    },
     // Feature 6: Default landing page after login
     defaultPage: { type: String, default: 'dashboard-data' },
 
@@ -88,6 +105,10 @@ const SidebarConfigSchema = new Schema({
     timestamps: true
 });
 
-SidebarConfigSchema.index({ role: 1, organizationID: 1 }, { unique: true });
+// Widened from {role, organizationID} to also include the personal-override identity
+// fields — a document with both employeeID and hrID null is still the one shared
+// org/role default (unique per role+org, exactly as before); a document with one of
+// them set is that one person's own override (unique per role+org+person). See §4a.
+SidebarConfigSchema.index({ role: 1, organizationID: 1, employeeID: 1, hrID: 1 }, { unique: true });
 
 export const SidebarConfig = tenantModel('SidebarConfig', SidebarConfigSchema);

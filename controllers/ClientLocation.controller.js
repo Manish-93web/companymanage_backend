@@ -6,6 +6,7 @@ import { logAction } from "../utils/logger.js";
 import { fetchAncestorOrganizationIds } from "../utils/hierarchy.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
 import { detectZones } from "../utils/geocoding.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 
 const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -397,6 +398,7 @@ export const GetEmployeesByLocation = async (req, res) => {
         const employees = await Employee.find(empQuery, 'firstname lastname empCode liveTrackingEnabled department designation')
             .populate('department', 'name')
             .populate('designation', 'name');
+        await fillDeputedHostFields(employees);
 
         res.status(200).json({ success: true, data: employees });
     } catch (error) {
@@ -424,6 +426,7 @@ export const GetEmployeesGeoConfig = async (req, res) => {
             .populate('designation', 'name')
             .populate('allowedLocationIDs', 'name address radiusMeters')
             .lean();
+        await fillDeputedHostFields(employees);
 
         res.status(200).json({ success: true, data: employees });
     } catch (error) {

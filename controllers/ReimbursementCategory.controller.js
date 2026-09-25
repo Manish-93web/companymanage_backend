@@ -3,6 +3,7 @@ import { Reimbursement } from "../models/Reimbursement.model.js"
 import { Organization } from "../models/Organization.model.js"
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { logAction } from "../utils/logger.js"
+import { isOrgInScope } from "../utils/orgScopeGuard.js"
 
 const DEFAULT_CATEGORIES = [
     { name: 'Travel',     color: '#2563eb', icon: 'Plane' },
@@ -78,7 +79,19 @@ export const HandleAllCategories = async (req, res) => {
 export const HandleActiveCategories = async (req, res) => {
     try {
         await ensureSystemDefaults()
-        const targetOrgID = req.ORGID
+        // Admin has NO req.ORGID, so without an explicit organizationID this returns every
+        // tenant's active categories — fine for an Admin-wide picker, wrong for a per-org one
+        // (e.g. the Salary Bulk Workspace org selector). Honour an explicit organizationID,
+        // but only after the shared scope guard approves it — mirrors IncentiveType's
+        // HandleActiveIncentiveTypes (IncentiveType.controller.js).
+        const requestedOrgID = req.query.organizationID
+        let targetOrgID = req.ORGID
+        if (requestedOrgID) {
+            if (!(await isOrgInScope(req, requestedOrgID))) {
+                return res.status(403).json({ success: false, message: "Organization out of scope" })
+            }
+            targetOrgID = requestedOrgID
+        }
         if (!targetOrgID && req.Role !== 'Admin') {
             return res.status(400).json({ success: false, message: "Organization ID is required" })
         }

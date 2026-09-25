@@ -22,7 +22,7 @@
  *   - CLONE (`POST /clone/:letterTypeID`) copies the system row into the caller's org,
  *     resetting `numbering.counter`/`counterCycle` to a fresh series. From then on the
  *     org row wins over the system row of the same `key` in the list endpoint.
- *   - Only a Digital BrandAI super-admin (req.AdminId, no req.ORGID) may create/edit system rows.
+ *   - Only a DigitalBrandAI super-admin (req.AdminId, no req.ORGID) may create/edit system rows.
  * ─────────────────────────────────────────────────────────────────────────────
  *
  * Other invariants enforced here:
@@ -235,7 +235,7 @@ const sanitizeNumbering = (raw) => {
     return { value: out };
 };
 
-const POLICY_BOOLEANS = ['requiresApproval', 'emailOnIssue', 'requiresAcknowledgement', 'storeToVault', 'allowBulk'];
+const POLICY_BOOLEANS = ['requiresApproval', 'emailOnIssue', 'requiresAcknowledgement', 'storeToVault', 'allowBulk', 'holdForRelease'];
 
 /**
  * `existing` is the row's current policy (empty on create). It is needed because
@@ -399,7 +399,7 @@ const systemDefaultBlock = (res, doc, verb) =>
         data: { letterTypeID: doc._id, key: doc.key },
     });
 
-// May the caller act on system-default rows? Only the Digital BrandAI super-admin.
+// May the caller act on system-default rows? Only the DigitalBrandAI super-admin.
 const isSuperAdmin = (req) => !!req.AdminId && !req.ORGID;
 
 /**
@@ -490,16 +490,33 @@ export const HandleAllLetterTypes = async (req, res) => {
         const scopeOrgIds = await resolveLetterScopeOrgIds(orgId);
         const scopeFilter = orgId
             ? buildLetterTypeScopeFilter(scopeOrgIds)
-            // A super-admin with no org context sees nothing rather than the retired system
-            // rows: those are no longer a concept (Docs/LETTERS_HOW_IT_WORKS.md §0), and a
-            // stale backend copy re-creating them must not make them visible again.
-            : { _id: null };
+            // A super-admin with no org context sees every tenant's OWN letter types —
+            // never a resurrected system-default row (organizationID: null; the shipped
+            // catalog is retired, Docs/LETTERS_HOW_IT_WORKS.md §0), which a stale backend
+            // copy could still write. Each row is tagged with its owning org's name below.
+            : { organizationID: { $ne: null } };
         const rows = await LetterType.find(scopeFilter).lean();
 
-        // 2. Collapse to one row per key. The helper annotates source / inheritedFrom /
-        //    isOverride, which the "Customised" and "Inherited" badges read.
-        const resolved = orgId ? mergeByScopePrecedence(rows, scopeOrgIds, 'key')
-            : rows.map((r) => ({ ...r, source: 'system', inheritedFrom: null, isOverride: false }));
+        // 2. Collapse to one row per key — but ONLY within a single org's own scope chain.
+        //    Across UNRELATED tenants "offer_letter" is not one row shadowing another, it is
+        //    two companies' own letters, and merging by key would silently drop one of them.
+        //    So the org-less (cross-tenant) branch skips the merge and instead attaches each
+        //    row's owning org's name, for an "Offer Letter - Packmen Exim" style label.
+        let resolved;
+        if (orgId) {
+            resolved = mergeByScopePrecedence(rows, scopeOrgIds, 'key');
+        } else {
+            const orgIds = [...new Set(rows.map((r) => String(r.organizationID)))];
+            const orgs = await Organization.find({ _id: { $in: orgIds } }).select('name').lean();
+            const orgNameById = new Map(orgs.map((o) => [String(o._id), o.name]));
+            resolved = rows.map((r) => ({
+                ...r,
+                source: 'organization',
+                inheritedFrom: null,
+                isOverride: false,
+                organizationName: orgNameById.get(String(r.organizationID)) || '',
+            }));
+        }
 
         // 3. Only NOW apply the caller's filters, to the winners.
         const wantActive = (req.query.active !== undefined && req.query.active !== '')
@@ -515,7 +532,15 @@ export const HandleAllLetterTypes = async (req, res) => {
             if (wantActive !== null && !!r.active !== wantActive) return false;
             if (searchRx && !(searchRx.test(str(r.label)) || searchRx.test(str(r.key)) || searchRx.test(str(r.description)))) return false;
             return true;
-        }).sort((a, b) => (a.order - b.order) || String(a.label).localeCompare(String(b.label)));
+        }).sort((a, b) => {
+            // Cross-tenant listing: group by owning org first, so the picker reads as
+            // company-by-company rather than an interleaved jumble.
+            if (!orgId) {
+                const orgCompare = String(a.organizationName || '').localeCompare(String(b.organizationName || ''));
+                if (orgCompare) return orgCompare;
+            }
+            return (a.order - b.order) || String(a.label).localeCompare(String(b.label));
+        });
 
         return res.status(200).json({
             success: true,
@@ -567,7 +592,7 @@ export const HandleCreateLetterType = async (req, res) => {
         if (wantsSystem && !isSuperAdmin(req)) {
             return res.status(403).json({
                 success: false,
-                message: 'Only a Digital BrandAI super-admin can create a system-default letter type.',
+                message: 'Only a DigitalBrandAI super-admin can create a system-default letter type.',
             });
         }
 
@@ -1064,7 +1089,15 @@ export const HandleLetterTypeCoverage = async (req, res) => {
 
         const orgFilter = requested
             ? { $or: [{ _id: requested }, { parentOrganization: requested }] }
-            : { _id: { $in: scopedIds } };
+            : scopedIds.length
+                ? { _id: { $in: scopedIds } }
+                // The only way to reach this branch with an empty scopedIds is a super-admin
+                // (the guard above already rejected everyone else) — show every tenant, same as
+                // HandleAllLetterTypes' cross-tenant branch does for the identical caller/case.
+                // Without this, a super-admin viewing "All organizations" always queried
+                // `_id: { $in: [] }`, which matches zero orgs and renders as "no letter types
+                // exist anywhere" regardless of how many actually do.
+                : {};
 
         const orgs = await Organization.find(orgFilter)
             .select('name parentOrganization')
@@ -1250,6 +1283,10 @@ export const HandleGetLetterTypeOptions = async (_req, res) => {
                 subjectType: e.subjectType,
             })),
             promptFieldTypes: PROMPT_FIELD_TYPES,
+            // What a prompt field can RESOLVE from instead of asking again (working hours,
+            // weekly off) — served so the promptFields editor's autoSource picker never
+            // hardcodes the token list (config/letterAutoSources.js is the one source).
+            autoSourceCatalog: AUTO_SOURCE_TOKENS.map((token) => ({ token, label: AUTO_SOURCES[token]?.label || token })),
             numberingResetCycles: NUMBERING_RESET_CYCLES,
             approverModes: LETTER_APPROVER_MODES,
             approverUserTypes: LETTER_APPROVER_USER_TYPES,

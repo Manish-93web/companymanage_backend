@@ -4,7 +4,7 @@ import { Shift } from "../models/Shift.model.js";
 import { Organization } from "../models/Organization.model.js";
 import { WorkingHours } from "../models/WorkingHours.model.js";
 import { ShiftSchedule } from "../models/ShiftSchedule.model.js";
-import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js";
+import { fetchDescendantOrganizationIds, fetchAncestorOrganizationIds } from "../utils/hierarchy.js";
 import { resolveScopedOrgIds, isOrgInScope } from "../utils/orgScopeGuard.js";
 import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js";
 import { logAction } from "../utils/logger.js";
@@ -138,8 +138,11 @@ export const HandleAssignShift = async (req, res) => {
             }
         }
 
-        // Verify shift exists and belongs to organization
-        const shift = await Shift.findOne({ _id: shiftID, organizationID: orgID, isActive: true });
+        // Verify shift exists and belongs to organization — a shift may live on this org or be
+        // inherited from a Group-org shift shared down the hierarchy (project_group_org_shared_masters).
+        const shiftOrgAncestors = await fetchAncestorOrganizationIds(orgID);
+        const allowedShiftOrgIds = [orgID, ...shiftOrgAncestors];
+        const shift = await Shift.findOne({ _id: shiftID, organizationID: { $in: allowedShiftOrgIds }, isActive: true });
         if (!shift) {
             return res.status(404).json({
                 success: false,
@@ -204,7 +207,7 @@ export const HandleAssignShift = async (req, res) => {
                 // Verify shift exists
                 const patternShift = await Shift.findOne({
                     _id: pattern.shiftID,
-                    organizationID: orgID,
+                    organizationID: { $in: allowedShiftOrgIds },
                     isActive: true
                 });
                 if (!patternShift) {
@@ -552,11 +555,13 @@ export const HandleUpdateAssignment = async (req, res) => {
             }
         }
 
-        // Validate shift if being updated
+        // Validate shift if being updated — shift may live on the assignment's org or be
+        // inherited from a Group-org shift shared down the hierarchy (project_group_org_shared_masters).
         if (updateData.shiftID) {
+            const assignmentOrgAncestors = await fetchAncestorOrganizationIds(existingAssignment.organizationID);
             const shift = await Shift.findOne({
                 _id: updateData.shiftID,
-                organizationID: existingAssignment.organizationID,
+                organizationID: { $in: [existingAssignment.organizationID, ...assignmentOrgAncestors] },
                 isActive: true
             });
             if (!shift) {
@@ -720,8 +725,10 @@ export const HandleBulkAssignShifts = async (req, res) => {
             });
         }
 
-        // Verify shift exists
-        const shift = await Shift.findOne({ _id: shiftID, organizationID: orgID, isActive: true });
+        // Verify shift exists — a shift may live on this org or be inherited from a Group-org
+        // shift shared down the hierarchy (project_group_org_shared_masters).
+        const bulkOrgAncestors = await fetchAncestorOrganizationIds(orgID);
+        const shift = await Shift.findOne({ _id: shiftID, organizationID: { $in: [orgID, ...bulkOrgAncestors] }, isActive: true });
         if (!shift) {
             return res.status(404).json({
                 success: false,

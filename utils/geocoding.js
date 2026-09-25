@@ -34,7 +34,7 @@ export const fetchLocationName = async (locationCoordinates) => {
         // if (!result) {
         //     const response = await fetch(
         //         `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}`,
-        //         { headers: { 'User-Agent': 'SaintHRMS/1.0', 'Accept-Language': 'en' } }
+        //         { headers: { 'User-Agent': 'DigitalBrandAI/1.0', 'Accept-Language': 'en' } }
         //     );
         //     if (response.ok) {
         //         const data = await response.json();
@@ -88,7 +88,7 @@ export const forwardGeocode = async (address) => {
         // Fallback to Nominatim
         const response = await fetch(
             `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&limit=1`,
-            { headers: { 'User-Agent': 'SaintHRMS/1.0', 'Accept-Language': 'en' } }
+            { headers: { 'User-Agent': 'DigitalBrandAI/1.0', 'Accept-Language': 'en' } }
         );
         if (!response.ok) return null;
         const data = await response.json();

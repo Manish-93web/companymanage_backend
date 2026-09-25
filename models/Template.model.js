@@ -66,6 +66,15 @@ const TemplateSchema = new Schema({
             enabled: { type: Boolean, default: true },
             order:   { type: Number, default: 0 },
             config:  { type: mongoose.Schema.Types.Mixed, default: {} },
+            // Names a BOOLEAN prompt field; composeLetterHtml (LetterComposer.service.js)
+            // wraps this block's output in {{#if <this>}}, so its whole presence is a
+            // per-issuance answer instead of a fixed design choice. `enabled` above is the
+            // design-time twin — permanently on/off vs decided at issue time. Left
+            // undeclared here once already silently stripped it on every save (mongoose
+            // drops fields a sub-schema doesn't define), so a design edited afterwards in
+            // the Letter Builder would have quietly lost the gate — see
+            // Docs/LETTERS_HOW_IT_WORKS.md §3c.
+            visibleIf: { type: String, default: '' },
         }, { _id: false })],
         default: [],
     },
@@ -113,7 +122,7 @@ const TemplateSchema = new Schema({
      * the old text forever and the improvement reaches nobody. But a row a super-admin has
      * customised must never be reverted on deploy.
      *
-     * Why not `updatedBy`: the Template controller sets it from `req.HRid`, so a Digital BrandAI
+     * Why not `updatedBy`: the Template controller sets it from `req.HRid`, so a DigitalBrandAI
      * super-admin's edit (which carries `req.AdminId`) leaves it null — the row would look
      * untouched and their work would be overwritten.
      * Why not `version === 1`: a seeder-driven upgrade has to bump the version to bust the

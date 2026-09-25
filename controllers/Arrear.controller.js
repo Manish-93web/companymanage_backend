@@ -3,6 +3,7 @@ import { Employee } from "../models/Employee.model.js";
 import { SalaryCalculation } from "../models/SalaryCalculation.model.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
 import { logAction } from "../utils/logger.js";
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js";
 
 // Month name helper
 const MONTH_NAMES = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -45,6 +46,7 @@ export const HandleGetArrears = async (req, res) => {
                 .lean(),
             Arrear.countDocuments(query)
         ]);
+        await fillDeputedHostFields(arrears.map(a => a.employee).filter(Boolean));
 
         // Count pending arrears for badge
         const pendingCount = await Arrear.countDocuments({

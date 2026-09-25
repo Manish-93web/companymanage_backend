@@ -8,6 +8,7 @@ import { logAction } from "../utils/logger.js"
 import { guardOrgScope } from "../utils/orgScopeGuard.js"
 import { fetchAncestorOrganizationIds, fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { SALARY_SET_BASE_TYPES } from "../config/enums.js"
+import { buildSalarySetsWorkbook } from "../utils/salarySetsExportExcel.js"
 
 const uniqueIds = (ids) => [...new Set(ids.filter(Boolean).map(String))]
 
@@ -113,6 +114,16 @@ const detectStatutoryConflict = async (name, calcType, orgID) => {
  *     now limited to the component's own organization and its descendants — which is exactly
  *     the set of employees who can reference it — and a system default (no organizationID),
  *     usable everywhere, still has to look everywhere but reports a count without names.
+ *
+ *  3. IT COUNTED LINES WORTH ₹0. "In use" has to mean "this component pays or deducts
+ *     something", because that is the only thing inactivating can break: payroll resolves
+ *     configs with `isActive: true` (SalaryCalculation.controller.js), so an inactive set
+ *     simply stops producing a breakdown row. For a line already worth ₹0 that is a no-op,
+ *     yet a roster of ₹0 lines — which Bulk Onboard used to write for every component with
+ *     no defaultValue — made the component permanently un-inactivatable, and the refusal
+ *     named 50 employees who were being paid exactly nothing through it. A line counts now
+ *     only if its `value` OR its `amount` is non-zero: `value` alone catches a Percentage
+ *     line whose rupees haven't been recomputed yet, so the test errs toward refusing.
  */
 const checkSalarySetUsage = async (salarySetId) => {
     const set = await SalarySet.findById(salarySetId).select('organizationID isSystemDefault').lean();
@@ -141,9 +152,10 @@ const checkSalarySetUsage = async (salarySetId) => {
         { $group: { _id: '$employee', salarySets: { $first: '$salarySets' } } },
     ]);
 
+    const carriesMoney = (l) => (Number(l.value) || 0) !== 0 || (Number(l.amount) || 0) !== 0;
     const stillUsing = new Set(
         latestPerEmployee
-            .filter(row => (row.salarySets || []).some(l => String(l.set) === String(salarySetId)))
+            .filter(row => (row.salarySets || []).some(l => String(l.set) === String(salarySetId) && carriesMoney(l)))
             .map(row => String(row._id))
     );
 
@@ -166,7 +178,7 @@ export const HandleCreateSalarySet = async (req, res) => {
     try {
         const {
             name, type, calcType, description, isActive, organizationID, isSystemDefault, formulaConfig, baseComponents, defaultValue,
-            category, taxability, taxSection, taxExemptionLimit, baseType,
+            category, taxability, taxSection, taxExemptionLimit, baseType, isBalancingComponent, subtractStatutory, excludeFromHike,
             includeInPFBase, includeInESIBase, includeInGratuityBase, includeInBonusBase
         } = req.body
         if (!name) return res.status(400).json({ success: false, message: "Salary Set Name is required" })
@@ -217,11 +229,27 @@ export const HandleCreateSalarySet = async (req, res) => {
             isSystemDefault: isSystem,
             formulaConfig: formulaConfig || undefined,
             baseComponents: baseComponents || [],
-            // Only meaningful for Percentage; forced back to the default on the other calc
-            // types so a component retyped Percentage→Flat→Percentage cannot resurface with a
-            // stale '% of Total Salary' setting nobody chose.
-            baseType: (calcType === 'Percentage' && SALARY_SET_BASE_TYPES.includes(baseType))
+            // Meaningful for Percentage AND Formula — both take their amount from a base, and
+            // a Formula priced off the Total Salary is what makes a balancing allowance
+            // ("the CTC minus Basic, HRA and employer PF/ESI") expressible at all. Forced back
+            // to the default on Flat, so a component retyped Percentage→Flat→Percentage cannot
+            // resurface with a stale '% of Total Salary' setting nobody chose.
+            baseType: ((calcType === 'Percentage' || calcType === 'Formula') && SALARY_SET_BASE_TYPES.includes(baseType))
                 ? baseType : 'Components',
+            // Only a Formula subtracts from a base, so the flags are refused anywhere else
+            // rather than stored and silently ignored by the engine.
+            subtractStatutory: calcType === 'Formula' ? {
+                employerPF:  subtractStatutory?.employerPF === true || subtractStatutory?.employerPF === "true",
+                employerESI: subtractStatutory?.employerESI === true || subtractStatutory?.employerESI === "true",
+            } : { employerPF: false, employerESI: false },
+            // Held at its current amount by a revision. Earnings only — a deduction has no
+            // part in a hike, so the flag is refused there rather than silently ignored.
+            excludeFromHike: type === 'Earning'
+                ? (excludeFromHike === true || excludeFromHike === "true") : false,
+            // Only a Flat Earning can absorb the CTC remainder, so the flag is refused
+            // anywhere else rather than stored and silently ignored by the solve.
+            isBalancingComponent: (type === 'Earning' && calcType === 'Flat')
+                ? (isBalancingComponent === true || isBalancingComponent === "true") : false,
             defaultValue: defaultValue !== undefined ? defaultValue : null,
             category: category || "Other",
             taxability: taxability || "Taxable",
@@ -240,30 +268,102 @@ export const HandleCreateSalarySet = async (req, res) => {
     }
 }
 
+/**
+ * Shared by HandleAllSalarySets (the on-screen list) and HandleExportSalarySets (the
+ * server-side file) — same org-scope query for both, so the export can never show a
+ * different set of components than the list it's exporting from
+ * (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md §3).
+ */
+const buildSalarySetListQuery = async (req) => {
+    if (req.Role === "Admin") {
+        return req.query.organizationID ? { organizationID: req.query.organizationID } : {}
+    }
+    if (req.query.type === 'system') {
+        return { isSystemDefault: true }
+    }
+    // Standard User (HR/Employee)
+    const currentOrgID = req.ORGID
+    const scopeIDs = uniqueIds([currentOrgID, ...(await fetchAncestorOrganizationIds(currentOrgID))])
+
+    // A group-level login (Owner/HR pinned to the parent company) manages the child
+    // companies' components, and those live BELOW it — ancestors-only returns an empty
+    // list. Opt-in via ?includeDescendants=true so the pickers that ask "what may THIS
+    // org use" keep the narrower inherit-downwards rule.
+    if (req.query.includeDescendants === 'true') {
+        scopeIDs.push(...(await fetchDescendantOrganizationIds(currentOrgID)))
+    }
+
+    return { organizationID: { $in: uniqueIds(scopeIDs) } }
+}
+
 export const HandleAllSalarySets = async (req, res) => {
     try {
-        let query = {}
-        if (req.Role === "Admin") {
-            if (req.query.organizationID) query.organizationID = req.query.organizationID
-        } else if (req.query.type === 'system') {
-            query = { isSystemDefault: true };
-        } else {
-            // Standard User (HR/Employee)
-            const currentOrgID = req.ORGID;
-            const scopeIDs = uniqueIds([currentOrgID, ...(await fetchAncestorOrganizationIds(currentOrgID))]);
-
-            // A group-level login (Owner/HR pinned to the parent company) manages the child
-            // companies' components, and those live BELOW it — ancestors-only returns an empty
-            // list. Opt-in via ?includeDescendants=true so the pickers that ask "what may THIS
-            // org use" keep the narrower inherit-downwards rule.
-            if (req.query.includeDescendants === 'true') {
-                scopeIDs.push(...(await fetchDescendantOrganizationIds(currentOrgID)));
-            }
-
-            query = { organizationID: { $in: uniqueIds(scopeIDs) } };
-        }
+        const query = await buildSalarySetListQuery(req)
         const sets = await SalarySet.find(query).populate("organizationID", "name").sort({ createdAt: -1 })
         return res.status(200).json({ success: true, data: sets })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: error.message })
+    }
+}
+
+// Server-side Salary Sets export (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — the same org-scoped
+// query HandleAllSalarySets uses (§3), so the download can never disagree with what the page
+// shows. Gated by PAYROLL_EXPORT — the same permission key the frontend's own export button
+// PermissionGate checks — rather than by role.
+export const HandleExportSalarySets = async (req, res) => {
+    try {
+        const query = await buildSalarySetListQuery(req)
+        let sets = await SalarySet.find(query).populate("organizationID", "name").sort({ createdAt: -1 })
+
+        // Narrow to the org actually picked on screen (ancestors ∪ descendants) — the SAME
+        // second-pass filter SalarySetsPage.jsx's `salarySetRows` applies client-side on top of
+        // its own unfiltered fetch. Applied here rather than folded into
+        // buildSalarySetListQuery's Admin branch (an exact-match `organizationID` lookup other
+        // callers of that query may already depend on) so this additive export endpoint can't
+        // regress anything sharing the query builder.
+        const { organizationID } = req.query
+        if (organizationID && organizationID !== "all") {
+            const allowedOrgIds = new Set(uniqueIds([
+                organizationID,
+                ...(await fetchAncestorOrganizationIds(organizationID)),
+                ...(await fetchDescendantOrganizationIds(organizationID)),
+            ]))
+            sets = sets.filter(s => allowedOrgIds.has((s.organizationID?._id || s.organizationID || "").toString()))
+        }
+
+        if (!sets.length) {
+            return res.status(404).json({ success: false, message: "There are no salary sets to export" })
+        }
+
+        // Requested org's name wins, looked up directly — a requested org can have zero DIRECT
+        // rows (every match belongs to a descendant), which would otherwise fall through to
+        // whichever row happens to sort first and put the wrong org's name in the filename.
+        // Falls back to the caller's own home org (HR/Owner with no filter), then "All
+        // Organizations" (Admin, unfiltered) — same precedence the frontend's own orgName
+        // fallback used client-side.
+        let orgName = "All Organizations"
+        if (organizationID && organizationID !== "all") {
+            orgName = (await Organization.findById(organizationID).select("name").lean())?.name || "Organization"
+        } else if (req.ORGID && req.ORGID !== "all") {
+            orgName = (await Organization.findById(req.ORGID).select("name").lean())?.name || "Organization"
+        }
+
+        // A bulk export is a downloadable extraction across many components at once — logged
+        // the same shape HandleExportSalaries/HandleExportEmployees use: targetId null + a
+        // count in newData, module "Salary" (targetModel "SalarySet" identifies what was
+        // exported without needing its own module-enum entry).
+        logAction(req, "READ", "Salary", null, "SalarySet",
+            { organizationID: (organizationID && organizationID !== 'all') ? organizationID : null },
+            { organizationID: (organizationID && organizationID !== 'all') ? organizationID : null, exportedCount: sets.length },
+            `Exported Salary Sets — ${orgName} (${sets.length} records)`)
+
+        const workbook = buildSalarySetsWorkbook({ salarySets: sets, orgName })
+        const fileName = `Salary_Sets_${orgName.replace(/\s+/g, '_')}_${new Date().toLocaleDateString('en-GB').replace(/\//g, '-')}.xlsx`
+
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`)
+        await workbook.xlsx.write(res)
+        return res.end()
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message })
     }
@@ -318,10 +418,34 @@ export const HandleUpdateSalarySet = async (req, res) => {
         // Same rule as create: a '% of Total Salary' setting only survives while the component
         // is still a Percentage. Retyping it to Flat or Formula resets the field rather than
         // leaving a hidden setting that would take effect again on a later retype.
-        if (calcType !== undefined && calcType !== 'Percentage') {
+        if (calcType !== undefined && calcType !== 'Percentage' && calcType !== 'Formula') {
             updateData.baseType = 'Components';
         } else if (req.body.baseType !== undefined) {
             updateData.baseType = SALARY_SET_BASE_TYPES.includes(req.body.baseType) ? req.body.baseType : 'Components';
+        }
+        if (type !== undefined && type !== 'Earning') {
+            updateData.excludeFromHike = false;
+        } else if (req.body.excludeFromHike !== undefined) {
+            updateData.excludeFromHike = req.body.excludeFromHike === true || req.body.excludeFromHike === "true";
+        }
+        // Same rule: retyping away from Formula clears the statutory subtractions rather than
+        // leaving them set on a component that can no longer act on them.
+        if (calcType !== undefined && calcType !== 'Formula') {
+            updateData.subtractStatutory = { employerPF: false, employerESI: false };
+        } else if (req.body.subtractStatutory !== undefined) {
+            const ss = req.body.subtractStatutory || {};
+            updateData.subtractStatutory = {
+                employerPF:  ss.employerPF === true || ss.employerPF === "true",
+                employerESI: ss.employerESI === true || ss.employerESI === "true",
+            };
+        }
+        // Same rule: only a Flat Earning can absorb the CTC remainder, so retyping a balancing
+        // component to Percentage/Formula (or to a Deduction) clears the flag rather than
+        // leaving it set on a component the solve can no longer use as an anchor.
+        if ((calcType !== undefined && calcType !== 'Flat') || (type !== undefined && type !== 'Earning')) {
+            updateData.isBalancingComponent = false;
+        } else if (req.body.isBalancingComponent !== undefined) {
+            updateData.isBalancingComponent = req.body.isBalancingComponent === true || req.body.isBalancingComponent === "true";
         }
 
         // Duplicate guard on rename: block renaming to a name (case/whitespace-insensitive)

@@ -6,8 +6,18 @@ import { fetchDescendantOrganizationIds } from '../utils/hierarchy.js'
 import { resolveScopedOrgIds, guardOrgScope } from '../utils/orgScopeGuard.js'
 import { getDepartmentDescendantIds, getDesignationDescendantIds } from '../utils/hierarchyHelpers.js'
 import { logAction } from '../utils/logger.js'
+import { fillDeputedHostFields } from '../utils/deputationVisibility.js'
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+// Admin → unrestricted (null); HR/Manager → own tree ∪ any explicit scope grant. Mirrors
+// LeaveType.controller.js's identical helper — lets a parent/Group-org HR target a policy at
+// one specific child org instead of always falling back to their own login org.
+const getAccessibleOrgIDSet = async (req) => {
+    if (req.Role === "Admin") return null
+    if (!req.ORGID && !(req.scopeOrganizationIDs?.length)) return new Set()
+    return await resolveScopedOrgIds(req)
+}
 
 const getIp = (req) => {
     const forwarded = req.headers?.['x-forwarded-for']
@@ -132,9 +142,13 @@ export const HandleCreatePolicy = async (req, res) => {
             return res.status(400).json({ success: false, message: "content is required for inline type policies" })
         }
 
-        const organizationID = req.Role === 'Admin' ? req.body.organizationID : req.ORGID
+        const allowedOrgs = await getAccessibleOrgIDSet(req)
+        const organizationID = req.Role === 'Admin' ? req.body.organizationID : (req.body.organizationID || req.ORGID)
         if (!organizationID) {
             return res.status(400).json({ success: false, message: "organizationID is required" })
+        }
+        if (allowedOrgs && !allowedOrgs.has(organizationID.toString())) {
+            return res.status(403).json({ success: false, message: "Picked organization is outside your scope" })
         }
 
         const policy = await Policy.create({
@@ -660,6 +674,7 @@ export const HandlePolicyAcknowledgments = async (req, res) => {
                 ]
             })
             .sort({ cycle: -1, status: 1, acknowledgedAt: -1 })
+        await fillDeputedHostFields(acknowledgments.map(a => a.employee).filter(Boolean))
 
         const filtered = departmentID
             ? acknowledgments.filter(a => a.employee?.department?._id?.toString() === departmentID)

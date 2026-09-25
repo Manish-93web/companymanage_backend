@@ -1,5 +1,7 @@
 import { WFHODRequest } from "../models/WFHODRequest.model.js";
 import { Employee } from "../models/Employee.model.js";
+import { HumanResources } from "../models/HR.model.js";
+import { Admin } from "../models/Admin.model.js";
 import { Attendance } from "../models/Attendance.model.js";
 import { WorkingHours } from "../models/WorkingHours.model.js";
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js";
@@ -324,6 +326,19 @@ export const HandleUpdateWFHODStatus = async (req, res) => {
             }
         }
 
+        // WorkingHours.attendanceApprovalType 'Manager-Only' — mirrors the identical guard in
+        // RegularizationRequest.controller.js. Admin still bypasses; a Manager caller already
+        // passed the primary-subordinate check above, so only HR needs blocking here.
+        if (req.HRid) {
+            const whConfig = await WorkingHours.getActiveConfig(request.organizationID);
+            if (whConfig?.attendanceApprovalType === 'Manager-Only') {
+                return res.status(403).json({
+                    success: false,
+                    message: "This organization is set to Manager-Only attendance approval — only the employee's reporting manager can action this request."
+                });
+            }
+        }
+
         if (request.status !== 'Pending') {
             return res.status(400).json({ success: false, message: `Request is already ${request.status}` });
         }
@@ -334,17 +349,24 @@ export const HandleUpdateWFHODStatus = async (req, res) => {
         request.approvedBy = req.HRid || req.AdminId || req.EMid || req.userId;
         request.approvedAt = new Date();
 
+        // req.user is never set by VerifyHRorAdminToken (the middleware on this route) — it
+        // only carries req.HRid/req.EMid/req.Role — so `req.user?.firstname` was always
+        // undefined here and approvedByName silently stayed "" for every Manager/HR approval
+        // (only Admin's hardcoded literal ever rendered, and even that wasn't the real person's
+        // name). Look the name up directly for all three roles instead.
         if (req.Role === "Admin") {
             request.approvedByType = "Admin";
             request.approvedByName = "System Admin";
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) request.approvedByName = `${admin.firstname} ${admin.lastname || ""}`.trim();
         } else if (req.Role === "Manager") {
             request.approvedByType = "Employee"; // Manager is an Employee with manager role
+            const mgr = await Employee.findById(req.EMid || req.userId).select("firstname lastname");
+            if (mgr) request.approvedByName = `${mgr.firstname} ${mgr.lastname || ""}`.trim();
         } else {
             request.approvedByType = "HumanResources";
-        }
-
-        if (req.user?.firstname) {
-            request.approvedByName = `${req.user.firstname} ${req.user.lastname || ""}`.trim();
+            const hr = await HumanResources.findById(req.HRid || req.userId).select("firstname lastname");
+            if (hr) request.approvedByName = `${hr.firstname} ${hr.lastname || ""}`.trim();
         }
 
         await request.save();
@@ -376,6 +398,24 @@ export const HandleUpdateWFHODStatus = async (req, res) => {
             { status, remark: remark || "" },
             `${request.requestType} request ${status} for employee ${request.employee}`
         );
+
+        // Fire-and-forget: notify the employee of approval/rejection
+        try {
+            const { default: NotificationService } = await import("../utils/NotificationService.js");
+            const dateStr = new Date(request.date).toLocaleDateString('en-IN');
+            const verb = status === 'Approved' ? 'approved' : 'rejected';
+            await NotificationService.emit({
+                type: status === 'Approved' ? 'wfhodApproved' : 'wfhodRejected',
+                orgID: request.organizationID,
+                title: `${request.requestType} Request ${status}`,
+                body: `Your ${request.requestType} request for ${dateStr} was ${verb} by ${request.approvedByName || request.approvedByType}${remark ? ` — "${remark}"` : ''}`,
+                recipients: [{ user: request.employee, userType: 'Employee' }],
+                link: '/my-wfh-od-requests',
+                relatedModel: 'WFHODRequest',
+                relatedId: request._id,
+                priority: status === 'Rejected' ? 'high' : 'normal',
+            });
+        } catch (_) { /* non-fatal */ }
 
         return res.status(200).json({
             success: true,
@@ -480,19 +520,40 @@ export const HandleBulkUpdateWFHODStatus = async (req, res) => {
 
         const requests = await WFHODRequest.find({ _id: { $in: requestIds }, status: 'Pending' });
 
+        // WorkingHours.attendanceApprovalType 'Manager-Only' — same guard as the single
+        // endpoint (only matters when caller is HR; Admin bypasses, Manager already scoped to
+        // primary subordinates above). MUST use getActiveConfig (hierarchy-aware, walks up to
+        // the nearest ancestor with an active config) and NOT a flat WorkingHours.find — a
+        // child org with no WorkingHours doc of its own inherits Manager-Only from its parent,
+        // and a flat find would miss that entirely, letting HR bulk-approve right past it.
+        // getActiveConfig is memory-cached per org (15 min), so this is cheap even per-org.
+        let managerOnlyOrgIds = null;
+        if (req.HRid) {
+            const uniqueOrgIds = [...new Set(requests.map(r => r.organizationID.toString()))];
+            const configs = await Promise.all(uniqueOrgIds.map(id => WorkingHours.getActiveConfig(id)));
+            managerOnlyOrgIds = new Set(
+                uniqueOrgIds.filter((id, i) => configs[i]?.attendanceApprovalType === 'Manager-Only')
+            );
+        }
+
         const approverId = req.HRid || req.AdminId || req.EMid || req.userId;
         let approvedByType = "HumanResources";
         let approvedByName = "";
 
+        // req.user is never set by VerifyHRorAdminToken — see the identical note in
+        // HandleUpdateWFHODStatus. Same approver for the whole batch, so resolved once here.
         if (req.Role === "Admin") {
             approvedByType = "Admin";
             approvedByName = "System Admin";
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) approvedByName = `${admin.firstname} ${admin.lastname || ""}`.trim();
         } else if (req.Role === "Manager") {
             approvedByType = "Employee";
-        }
-
-        if (req.user?.firstname) {
-            approvedByName = `${req.user.firstname} ${req.user.lastname || ""}`.trim();
+            const mgr = await Employee.findById(req.EMid || req.userId).select("firstname lastname");
+            if (mgr) approvedByName = `${mgr.firstname} ${mgr.lastname || ""}`.trim();
+        } else {
+            const hr = await HumanResources.findById(req.HRid || req.userId).select("firstname lastname");
+            if (hr) approvedByName = `${hr.firstname} ${hr.lastname || ""}`.trim();
         }
 
         const results = { processed: 0, skipped: 0 };
@@ -504,6 +565,10 @@ export const HandleBulkUpdateWFHODStatus = async (req, res) => {
                 continue;
             }
             if (allowedOrgIDs && !allowedOrgIDs.includes(request.organizationID.toString())) {
+                results.skipped++;
+                continue;
+            }
+            if (managerOnlyOrgIds?.has(request.organizationID.toString())) {
                 results.skipped++;
                 continue;
             }
@@ -536,6 +601,24 @@ export const HandleBulkUpdateWFHODStatus = async (req, res) => {
                     { upsert: true, new: true, setDefaultsOnInsert: true }
                 );
             }
+
+            // Fire-and-forget: notify the employee of approval/rejection
+            try {
+                const { default: NotificationService } = await import("../utils/NotificationService.js");
+                const dateStr = new Date(request.date).toLocaleDateString('en-IN');
+                const verb = status === 'Approved' ? 'approved' : 'rejected';
+                await NotificationService.emit({
+                    type: status === 'Approved' ? 'wfhodApproved' : 'wfhodRejected',
+                    orgID: request.organizationID,
+                    title: `${request.requestType} Request ${status}`,
+                    body: `Your ${request.requestType} request for ${dateStr} was ${verb} by ${approvedByName || approvedByType}${remark ? ` — "${remark}"` : ''}`,
+                    recipients: [{ user: request.employee, userType: 'Employee' }],
+                    link: '/my-wfh-od-requests',
+                    relatedModel: 'WFHODRequest',
+                    relatedId: request._id,
+                    priority: status === 'Rejected' ? 'high' : 'normal',
+                });
+            } catch (_) { /* non-fatal */ }
 
             results.processed++;
         }
@@ -588,14 +671,36 @@ export const HandleAdminCreateWFHOD = async (req, res) => {
             }
         }
 
+        // WorkingHours.attendanceApprovalType 'Manager-Only' — this endpoint creates the
+        // request already-Approved, i.e. skips approval entirely, so it's just as much a side
+        // door around Manager-Only as the update-status endpoint would be. Admin bypasses.
+        if (req.HRid) {
+            const whConfig = await WorkingHours.getActiveConfig(employee.organizationID);
+            if (whConfig?.attendanceApprovalType === 'Manager-Only') {
+                return res.status(403).json({
+                    success: false,
+                    message: "This organization is set to Manager-Only attendance approval — only the employee's reporting manager can mark WFH/OD for them."
+                });
+            }
+        }
+
         const normalizedDate = new Date(date);
         normalizedDate.setUTCHours(0, 0, 0, 0);
 
         const actorId = req.AdminId || req.HRid;
         const actorType = req.AdminId ? 'Admin' : 'HumanResources';
-        const actorName = req.user?.firstname
-            ? `${req.user.firstname} ${req.user.lastname || ''}`.trim()
-            : (req.AdminId ? 'System Admin' : 'HR');
+        // req.user is never set by VerifyHRorAdminToken — see the identical note in
+        // HandleUpdateWFHODStatus. This route is Admin/HR-Admin only, never Manager. Look up
+        // the real person's name in both cases — a generic "System Admin"/"HR" literal isn't
+        // the actor, it's a label, and the whole point of this fix is showing who really did it.
+        let actorName = req.AdminId ? 'System Admin' : 'HR';
+        if (req.AdminId) {
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) actorName = `${admin.firstname} ${admin.lastname || ""}`.trim();
+        } else if (req.HRid) {
+            const hr = await HumanResources.findById(req.HRid).select("firstname lastname");
+            if (hr) actorName = `${hr.firstname} ${hr.lastname || ""}`.trim();
+        }
 
         const request = await WFHODRequest.create({
             employee: employeeID,
@@ -684,6 +789,18 @@ export const HandleAdminCreateWFHODRange = async (req, res) => {
             }
         }
 
+        // WorkingHours.attendanceApprovalType 'Manager-Only' — see the identical guard in
+        // HandleAdminCreateWFHOD above.
+        if (req.HRid) {
+            const whConfig = await WorkingHours.getActiveConfig(employee.organizationID);
+            if (whConfig?.attendanceApprovalType === 'Manager-Only') {
+                return res.status(403).json({
+                    success: false,
+                    message: "This organization is set to Manager-Only attendance approval — only the employee's reporting manager can mark WFH/OD for them."
+                });
+            }
+        }
+
         const start = new Date(startDate);
         start.setUTCHours(0, 0, 0, 0);
         const end = new Date(endDate);
@@ -695,9 +812,17 @@ export const HandleAdminCreateWFHODRange = async (req, res) => {
 
         const actorId = req.AdminId || req.HRid;
         const actorType = req.AdminId ? 'Admin' : 'HumanResources';
-        const actorName = req.user?.firstname
-            ? `${req.user.firstname} ${req.user.lastname || ''}`.trim()
-            : (req.AdminId ? 'System Admin' : 'HR');
+        // req.user is never set by VerifyHRorAdminToken — see the identical note in
+        // HandleUpdateWFHODStatus. This route is Admin/HR-Admin only, never Manager. Look up
+        // the real person's name in both cases, not a generic "System Admin"/"HR" label.
+        let actorName = req.AdminId ? 'System Admin' : 'HR';
+        if (req.AdminId) {
+            const admin = await Admin.findById(req.AdminId).select("firstname lastname");
+            if (admin) actorName = `${admin.firstname} ${admin.lastname || ""}`.trim();
+        } else if (req.HRid) {
+            const hr = await HumanResources.findById(req.HRid).select("firstname lastname");
+            if (hr) actorName = `${hr.firstname} ${hr.lastname || ""}`.trim();
+        }
 
         const groupId = randomUUID();
         const docs = [];

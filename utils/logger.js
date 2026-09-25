@@ -185,7 +185,15 @@ const getIp = (req) => {
  * @param {Object}  newData     New state (for UPDATE diff)
  * @param {String}  description Human-readable description
  * @param {Object}  overrides   Optional — override any extracted value:
- *                              { organizationID, performedBy, performedByName, role, outcome, ipAddress, userAgent }
+ *                              { organizationID, performedBy, performedByName, role, outcome, ipAddress, userAgent,
+ *                                allowNoOrg }
+ *                              `allowNoOrg: true` — write the entry even when no organizationID resolves at all
+ *                              (e.g. an Admin action that genuinely spans every tenant, like exporting every
+ *                              organization's data at once — there is no single org to attribute it to). Without
+ *                              this, such an event is silently dropped by the no-org guard below along with every
+ *                              other org-less non-Authentication call, which is the right default for a normal
+ *                              per-org action missing its org by mistake but wrong for one that's deliberately
+ *                              cross-org.
  */
 export const logAction = (
     req,
@@ -208,8 +216,12 @@ export const logAction = (
                 (newData && newData.organizationID) ??
                 null;
 
-            // Only skip logging if orgID is absent AND this is NOT an auth/admin event
-            if (!organizationID && module !== "Authentication" && !overrides.organizationID) {
+            // Only skip logging if orgID is absent AND this is NOT an auth event AND the
+            // caller hasn't explicitly said a missing org is expected here (allowNoOrg —
+            // see the JSDoc above). Note: overrides.organizationID is already folded into
+            // `organizationID` above, so this is the ONLY remaining escape hatch for a
+            // genuinely org-less-by-design event.
+            if (!organizationID && module !== "Authentication" && !overrides.allowNoOrg) {
                 return;
             }
 
@@ -306,6 +318,32 @@ export const logAction = (
                     const restNew = { ...(val2 || {}) }; delete restNew.moduleToggles;
                     if (normalizeForCompare(restOld) !== normalizeForCompare(restNew)) {
                         changes.push({ field: key, oldVal: restOld, newVal: restNew });
+                    }
+                    continue;
+                }
+
+                // Organization.biometricConfig carries the webhook deviceKey (a live credential —
+                // must never land in a log's `changes[]` in plaintext) and a `devices` array that's
+                // mostly noise in a diff. Same decomposition approach as featuresConfig above:
+                // one changes[] entry per real setting, deviceKey masked, devices summarized to a count.
+                if (targetModel === "Organization" && key === "biometricConfig") {
+                    const oldBio = (val1 && typeof val1 === "object") ? val1 : {};
+                    const newBio = (val2 && typeof val2 === "object") ? val2 : {};
+                    const bioKeys = new Set([...Object.keys(oldBio), ...Object.keys(newBio)]);
+                    for (const bKey of bioKeys) {
+                        const v1 = oldBio[bKey], v2 = newBio[bKey];
+                        if (bKey === "devices") {
+                            const n1 = (v1 || []).length, n2 = (v2 || []).length;
+                            if (n1 === n2) continue;
+                            changes.push({ field: "biometricConfig.devices", oldVal: `${n1} machine(s)`, newVal: `${n2} machine(s)` });
+                            continue;
+                        }
+                        if (normalizeForCompare(v1) === normalizeForCompare(v2)) continue;
+                        changes.push({
+                            field: `biometricConfig.${bKey}`,
+                            oldVal: bKey.toLowerCase() === "devicekey" ? maskValue(v1) : (v1 ?? null),
+                            newVal: bKey.toLowerCase() === "devicekey" ? maskValue(v2) : (v2 ?? null),
+                        });
                     }
                     continue;
                 }

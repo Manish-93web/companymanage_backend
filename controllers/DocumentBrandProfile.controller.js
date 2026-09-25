@@ -192,6 +192,11 @@ const buildSectionUpdate = (body) => {
             if (v === null) return { error: 'watermark.opacity must be between 0.01 and 1' };
             set['watermark.opacity'] = v;
         }
+        if (w.fullPage !== undefined) {
+            const b = sectionBool(w.fullPage, 'watermark.fullPage');
+            if (b.error) return b;
+            set['watermark.fullPage'] = b.value;
+        }
     }
 
     // ── page ──────────────────────────────────────────────────────────────────
@@ -468,7 +473,7 @@ export const HandleCreateBrandProfile = async (req, res) => {
         if (wantsSystem && !isSuperAdmin(req)) {
             return res.status(403).json({
                 success: false,
-                message: 'Only a Digital BrandAI super-admin can create a system-default brand profile.',
+                message: 'Only a DigitalBrandAI super-admin can create a system-default brand profile.',
             });
         }
 

@@ -8,6 +8,7 @@ import { resolveScopedOrgIds, isOrgInScope } from "../utils/orgScopeGuard.js";
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js";
 import { logAction } from "../utils/logger.js";
 import { storeImageIfInline } from "../utils/mediaUpload.js";
+import { buildVisitReportsWorkbook, fmtDateDDMMYYYY } from "../utils/visitReportsExportExcel.js";
 
 // Device label for a check-in/check-out, resolved from the employee's own HR-approved
 // registered device (Employee.device — see DeviceRequestsPage.jsx / EmplyoeeAuth.controller.js)
@@ -354,13 +355,13 @@ export const CreateVisitReport = async (req, res) => {
             return res.status(400).json({ success: false, message: "Select or type at least one client." });
         }
 
-        // Start the file write FIRST. It depends on nothing else in this handler, so
-        // kicking it off here overlaps it with the DB reads below instead of serialising
-        // it after them — on a phone selfie that is the single longest step. Safe to start
-        // before validation: the ONLY path that rejects a submit (mandatory selfie MISSING)
-        // by definition has no image to upload, so this can never orphan a file. Rejection
-        // is captured, not thrown, so a write failure surfaces at the await below rather
-        // than as an unhandled rejection.
+        // Start the blob upload FIRST. It is a round-trip to Azure that depends on nothing
+        // else in this handler, so kicking it off here overlaps it with the DB reads below
+        // instead of serialising it after them — on a phone selfie that is the single
+        // longest step. Safe to start before validation: the ONLY path that rejects a
+        // submit (mandatory selfie MISSING) by definition has no image to upload, so this
+        // can never orphan a blob. Rejection is captured, not thrown, so an Azure outage
+        // surfaces at the await below rather than as an unhandled rejection.
         const zoneIds = cleanClients.map(c => c.clientLocationID).filter(Boolean);
         const selfiePromise = storeImageIfInline(rawSelfie, { category: 'visit-photos', subpath: String(employeeID) })
             .then(ref => ({ ref }), err => ({ err }));
@@ -554,7 +555,7 @@ export const CheckInVisit = async (req, res) => {
         // Device label from the employee's own registered device — see resolveDeviceLabel.
         const employeeForDevice = await Employee.findById(req.EMid).select("device").lean();
 
-        // Move an inline base64 photo into disk storage; keep only the ref.
+        // Move an inline base64 photo into blob storage; keep only the ref.
         photoURL = await storeImageIfInline(photoURL, { category: 'visit-photos', subpath: String(req.EMid) });
 
         if (!["Scheduled", "Missed"].includes(visit.status)) {
@@ -634,7 +635,7 @@ export const CheckOutVisit = async (req, res) => {
         // Device label from the employee's own registered device — see resolveDeviceLabel.
         const employeeForDevice = await Employee.findById(req.EMid).select("device").lean();
 
-        // Move an inline base64 photo into disk storage; keep only the ref.
+        // Move an inline base64 photo into blob storage; keep only the ref.
         photoURL = await storeImageIfInline(photoURL, { category: 'visit-photos', subpath: String(req.EMid) });
 
         if (visit.status !== "Visit-Started") {
@@ -776,71 +777,146 @@ const buildVisitScopeFilter = async (req) => {
 // Defaults to last 30 days when no dates supplied (UI overrides as needed).
 // `search` narrows on the EMPLOYEE (name / employee code) server-side so the
 // reviewer isn't limited to searching whatever rows happened to be loaded.
+// Shared by GetVisitReports and HandleExportVisitReports (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md
+// §3) — both need the IDENTICAL scoped/filtered/sorted visit set, so the export can never
+// silently show a different set of visits than the list view. Returns the populated visit
+// array, or null when the requester has no scope at all (caller turns that into a 403).
+const fetchVisitReportsForRequest = async (req) => {
+    const { startDate, endDate, status } = req.query;
+    const search = (req.query.search || "").trim();
+
+    // Date filter (on the schedule date for missed visits; or fall back to checkIn.time for completed)
+    const dateFilter = {};
+    if (startDate) dateFilter.$gte = new Date(startDate);
+    if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        dateFilter.$lte = end;
+    }
+    // Default to last 30 days if no range provided
+    if (!startDate && !endDate) {
+        const thirtyDaysAgo = new Date();
+        thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+        dateFilter.$gte = thirtyDaysAgo;
+    }
+
+    // Scope: which employees can this requester see?
+    const employeeFilter = await buildVisitScopeFilter(req);
+    if (!employeeFilter) return null;
+
+    const query = { ...employeeFilter };
+    if (Object.keys(dateFilter).length > 0) query.scheduledDate = dateFilter;
+    if (status && status !== "All") query.verificationStatus = status;
+
+    // Optional org filter (the shared OrganizationDropdown) — an org node plus its
+    // WHOLE descendant subtree, same expansion every other org-scoped list endpoint
+    // uses (see fetchDescendantOrganizationIds callers). ANDed with the scope filter
+    // above, never widens past what the requester is already allowed to see.
+    const orgFilterID = (req.query.organizationID || "").trim();
+    if (orgFilterID && orgFilterID !== "all") {
+        const orgIds = [orgFilterID, ...(await fetchDescendantOrganizationIds(orgFilterID))];
+        const orgEmps = await Employee.find({ organizationID: { $in: orgIds } }, "_id");
+        query.$and = [...(query.$and || []), { employeeID: { $in: orgEmps.map(e => e._id) } }];
+    }
+
+    // Employee search — every token must hit one of name / code, so
+    // "john d" narrows instead of widening. ANDed with the scope filter
+    // above (never replaces it) so it can't leak outside the requester's tree.
+    if (search) {
+        const tokens = search.split(/\s+/).filter(Boolean).slice(0, 5);
+        const matched = await Employee.find({
+            $and: tokens.map((t) => {
+                const rx = new RegExp(escapeRegex(t), "i");
+                return { $or: [{ firstname: rx }, { lastname: rx }, { empCode: rx }] };
+            }),
+        }, "_id");
+        query.$and = [...(query.$and || []), { employeeID: { $in: matched.map(e => e._id) } }];
+    }
+
+    return VisitSchedule.find(query)
+        .populate("employeeID", "firstname lastname empCode department designation organizationID")
+        .populate("clientLocationID", "name address location radiusMeters visitConfig")
+        .populate("clients.clientLocationID", "name address")
+        .populate("assignedApproverID", "firstname lastname")
+        .populate("assignedBy", "firstname lastname")
+        .sort({ scheduledDate: -1, "checkIn.time": -1 });
+};
+
 export const GetVisitReports = async (req, res) => {
     try {
-        const { startDate, endDate, status } = req.query;
-        const search = (req.query.search || "").trim();
-
-        // Date filter (on the schedule date for missed visits; or fall back to checkIn.time for completed)
-        const dateFilter = {};
-        if (startDate) dateFilter.$gte = new Date(startDate);
-        if (endDate) {
-            const end = new Date(endDate);
-            end.setHours(23, 59, 59, 999);
-            dateFilter.$lte = end;
+        const visits = await fetchVisitReportsForRequest(req);
+        if (visits === null) {
+            return res.status(403).json({ success: false, message: "Not authorized." });
         }
-        // Default to last 30 days if no range provided
-        if (!startDate && !endDate) {
-            const thirtyDaysAgo = new Date();
-            thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-            dateFilter.$gte = thirtyDaysAgo;
-        }
+        res.status(200).json({ success: true, data: visits });
+    } catch (error) {
+        res.status(500).json({ success: false, message: "Internal Server Error", error: error.message });
+    }
+};
 
-        // Scope: which employees can this requester see?
-        const employeeFilter = await buildVisitScopeFilter(req);
-        if (!employeeFilter) {
+// GET /visit-schedule/export?startDate=&endDate=&status=&search=&organizationID=
+// Server-side counterpart to GetVisitReports (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — same
+// scoped/filtered visit set via fetchVisitReportsForRequest, streamed as a branded .xlsx
+// instead of JSON. Gated by ATTENDANCE_VIEW, same as GetVisitReports/the page route: no
+// dedicated export permission exists for this module, so this mirrors the permission that
+// already gates everything the export could contain (same call the Employees export made).
+export const HandleExportVisitReports = async (req, res) => {
+    try {
+        const visits = await fetchVisitReportsForRequest(req);
+        if (visits === null) {
             return res.status(403).json({ success: false, message: "Not authorized." });
         }
 
-        const query = { ...employeeFilter };
-        if (Object.keys(dateFilter).length > 0) query.scheduledDate = dateFilter;
-        if (status && status !== "All") query.verificationStatus = status;
+        // employeeID.organizationID is populated as a raw id (not a name) — same shape
+        // GetVisitReports returns to the frontend's own orgNameById lookup — so resolve
+        // names once here instead, the same "map by id" the frontend already does.
+        const orgIds = [...new Set(visits.map(v => v.employeeID?.organizationID).filter(Boolean).map(String))];
+        const orgDocs = orgIds.length ? await Organization.find({ _id: { $in: orgIds } }).select("name").lean() : [];
+        const orgNameById = {};
+        orgDocs.forEach(o => { orgNameById[String(o._id)] = o.name || ""; });
 
-        // Optional org filter (the shared OrganizationDropdown) — an org node plus its
-        // WHOLE descendant subtree, same expansion every other org-scoped list endpoint
-        // uses (see fetchDescendantOrganizationIds callers). ANDed with the scope filter
-        // above, never widens past what the requester is already allowed to see.
+        // Requested org's name wins, looked up directly (a requested org can have zero
+        // DIRECT rows — every match belongs to a descendant — which would otherwise fall
+        // through to whichever row happens to sort first). Falls back to the caller's own
+        // org (HR/Employee token, req.ORGID), then "All Organizations" (Admin, unfiltered)
+        // — same precedence the Employees export uses.
         const orgFilterID = (req.query.organizationID || "").trim();
+        let orgName = "All Organizations";
         if (orgFilterID && orgFilterID !== "all") {
-            const orgIds = [orgFilterID, ...(await fetchDescendantOrganizationIds(orgFilterID))];
-            const orgEmps = await Employee.find({ organizationID: { $in: orgIds } }, "_id");
-            query.$and = [...(query.$and || []), { employeeID: { $in: orgEmps.map(e => e._id) } }];
+            orgName = (await Organization.findById(orgFilterID).select("name").lean())?.name || "Organization";
+        } else if (req.ORGID) {
+            orgName = (await Organization.findById(req.ORGID).select("name").lean())?.name || "Organization";
         }
 
-        // Employee search — every token must hit one of name / code, so
-        // "john d" narrows instead of widening. ANDed with the scope filter
-        // above (never replaces it) so it can't leak outside the requester's tree.
-        if (search) {
-            const tokens = search.split(/\s+/).filter(Boolean).slice(0, 5);
-            const matched = await Employee.find({
-                $and: tokens.map((t) => {
-                    const rx = new RegExp(escapeRegex(t), "i");
-                    return { $or: [{ firstname: rx }, { lastname: rx }, { empCode: rx }] };
-                }),
-            }, "_id");
-            query.$and = [...(query.$and || []), { employeeID: { $in: matched.map(e => e._id) } }];
-        }
+        const { startDate, endDate } = req.query;
+        const period = startDate && endDate ? `${fmtDateDDMMYYYY(startDate)} - ${fmtDateDDMMYYYY(endDate)}` : "";
 
-        const visits = await VisitSchedule.find(query)
-            .populate("employeeID", "firstname lastname empCode department designation organizationID")
-            .populate("clientLocationID", "name address location radiusMeters visitConfig")
-            .populate("clients.clientLocationID", "name address")
-            .populate("assignedApproverID", "firstname lastname")
-            .populate("assignedBy", "firstname lastname")
-            .sort({ scheduledDate: -1, "checkIn.time": -1 });
+        const workbook = buildVisitReportsWorkbook({ visits, orgNameById, orgName, period });
+        const fileName = `Visit_Reports_${orgName.replace(/\s+/g, '_')}_${fmtDateDDMMYYYY(new Date()).replace(/\//g, '-')}.xlsx`;
 
-        res.status(200).json({ success: true, data: visits });
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        await workbook.xlsx.write(res);
+        res.end();
+
+        // A visit report carries the employee's location/selfie/remark — audit a bulk
+        // download the same way HandleExportEmployees/HandleExportSalaries do. allowNoOrg
+        // is needed here specifically: an Admin exporting with no org filter resolves NO
+        // organizationID at all (Admin tokens carry no req.ORGID) — without it, logger.js's
+        // own no-org guard would silently drop the single broadest export entirely.
+        logAction(req, "READ", "VisitSchedule", null, "VisitSchedule",
+            { organizationID: orgFilterID || null },
+            { organizationID: orgFilterID || null, exportedCount: visits.length },
+            `Exported Visit Reports — ${orgName} (${visits.length} records)`,
+            { allowNoOrg: true });
     } catch (error) {
+        // workbook.xlsx.write(res) may already have started streaming the response by the
+        // time a failure surfaces — a late throw must not try to write a second response
+        // over an already-committed one (same guard CreateVisitReport uses above).
+        if (res.headersSent) {
+            console.error("[VisitSchedule] post-response error in HandleExportVisitReports:", error.message);
+            return;
+        }
         res.status(500).json({ success: false, message: "Internal Server Error", error: error.message });
     }
 };

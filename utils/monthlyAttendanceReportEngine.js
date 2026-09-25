@@ -48,7 +48,7 @@ import { ShiftSchedule }      from "../models/ShiftSchedule.model.js"
 import { Organization }       from "../models/Organization.model.js"
 import { LeaveType }          from "../models/LeaveType.model.js"
 import { SalaryCalculation }  from "../models/SalaryCalculation.model.js"
-import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolver } from "./leaveStatus.js"
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees } from "./leaveStatus.js"
 import { resolveGraceBandConfig, classifyLateBand, resolveBandOutcome, moreSevereStatus } from "./graceBands.js"
 import { fetchAncestorOrganizationIds } from "./hierarchy.js"
 import { computeLopForMonth } from "./lopEngine.js"
@@ -406,17 +406,18 @@ export const computeEnrichedMonthlyAttendanceForEmployees = async (employees, m,
         attMap.get(eid).set(normalizeDate(rec.date).getTime(), rec);
     }
 
-    const empOrgMap = new Map(employees.map((e) => [e._id.toString(), orgIdOf(e)]));
-    // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group-company config cascades
-    // to child orgs; policy follows the employee's org, never the approver's).
-    const onLeaveStatusesFor = await buildOnLeaveStatusResolver(orgIDs);
+    // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group-company config cascades to
+    // child orgs; policy follows the employee — their own org, or their `leavePolicyOrgID` when
+    // a deputation moves it — never the approver's). Resolved at the month being reported, since
+    // deputations are effective-dated.
+    const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees, startDate);
 
     const leaveMap = new Map();  // empIdStr → Map<dateTs, {leaveType, isHalfDay, halfDaySession, isPaid}>
     for (const lv of leaves) {
         const eid = lv.employee.toString();
-        // Honour this employee's org leaveApprovalMode: in FinalApproval mode a
+        // Honour this employee's leaveApprovalMode: in FinalApproval mode a
         // "Manager Approved" leave does NOT render as L (drop it here).
-        if (!onLeaveStatusesFor(empOrgMap.get(eid)).includes(lv.status)) continue;
+        if (!onLeaveStatusesFor(eid).includes(lv.status)) continue;
         if (!leaveMap.has(eid)) leaveMap.set(eid, new Map());
         const lvEnd = normalizeDate(lv.enddate);
         let cur = normalizeDate(lv.startdate);
@@ -842,13 +843,14 @@ export const computeEnrichedMonthlyAttendanceForEmployees = async (employees, m,
                     if (windowBand) {
                         const key = windowBand.label || `${windowBand.fromMin}-${windowBand.toMin ?? '∞'}`;
                         const existing = bandCountsMap.get(key);
-                        if (existing) existing.count++;
+                        if (existing) { existing.count++; existing.dates.push(date); }
                         else bandCountsMap.set(key, {
                             label: windowBand.label || key,
                             fromMin: windowBand.fromMin,
                             toMin: windowBand.toMin,
                             color: windowBand.color || "",
                             count: 1,
+                            dates: [date],
                         });
                     }
                 }

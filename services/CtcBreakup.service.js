@@ -56,7 +56,7 @@
  */
 
 import { resolveUsableSalarySets } from '../utils/salarySetScope.js';
-import { StatutoryConfig } from '../models/StatutoryConfig.model.js';
+import { resolveStatutoryConfigForOrg } from '../utils/statutoryConfigScope.js';
 import { computeStatutory, computePFBase } from '../utils/statutoryEngine.js';
 import { getTaxConfig } from '../utils/taxConfigCache.js';
 
@@ -72,12 +72,19 @@ const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
  * -> deductions) because a component's base is the amounts already evaluated before it;
  * evaluating in a different order silently changes every derived figure.
  */
-const evaluateStructure = (sets, anchorId, anchorMonthly) => {
+const evaluateStructure = (sets, anchorId, anchorMonthly, totalSalaryBase = 0, employerStatutory = null) => {
     const amounts = new Map();
     const rows = [];
     let gross = 0;
 
     const baseValueOf = (cfg) => {
+        // '% of Total Salary' short-circuits the component walk entirely, exactly as
+        // salaryEngine.js's `getBaseValue` does: the base is the contracted total, never
+        // anything derived from the other components (and `baseComponents` is deliberately
+        // ignored — a component cannot be a percentage of the total AND of a component list).
+        // `totalSalaryBase` is the GROSS the caller is converging on, because that is what
+        // `Salary.totalSalary` holds and therefore what payroll will price these against.
+        if (cfg.baseType === 'TotalSalary') return totalSalaryBase;
         const bases = cfg.baseComponents || [];
         if (!bases.length) return gross;                    // no explicit base => on gross so far
         return bases.reduce((sum, b) => sum + (amounts.get(String(b)) || 0), 0);
@@ -107,6 +114,36 @@ const evaluateStructure = (sets, anchorId, anchorMonthly) => {
         return a;
     };
 
+    /**
+     * Price one derived (non-Flat) component — the Percentage and Formula branches kept
+     * distinct exactly as salaryEngine.js Passes 2 and 3 keep them:
+     *
+     *   Percentage → rate lives in `defaultValue`; NO limits, condition or subtractions.
+     *   Formula    → rate lives in `formulaConfig.percentage`; limits/condition/subtractions
+     *                all apply.
+     *
+     * Reading `formulaConfig.percentage` for BOTH — which this did before — priced every
+     * Percentage component at ₹0, because a Percentage component never populates that field.
+     * Any org that builds its structure out of Percentage components (Basic = % of Total,
+     * HRA = % of Basic) therefore derived an all-zero break-up and was then refused outright
+     * by the `derivable` guard in deriveCtcBreakup, while its MONTHLY PAYROLL was correct.
+     */
+    const priceDerived = (cfg) => {
+        if (cfg.calcType === 'Percentage') {
+            return (baseValueOf(cfg) * num(cfg.defaultValue)) / 100;
+        }
+        const f = cfg.formulaConfig || {};
+        let base = baseValueOf(cfg);
+        for (const sub of (f.subtractComponents || [])) base -= (amounts.get(String(sub)) || 0);
+        // Employer-side statutory the component is configured to absorb. The amounts arrive
+        // already computed by statutoryEngine (never derived here — see the ANTI-DUPLICATION
+        // REGISTER in Docs/STATUTORY_COMPLIANCE_PLAN.md §0), and are 0 on the first pass of the
+        // fixed point in evaluateConverged because ESI cannot be known until gross is.
+        if (cfg.subtractStatutory?.employerPF) base -= num(employerStatutory?.pf);
+        if (cfg.subtractStatutory?.employerESI) base -= num(employerStatutory?.esi);
+        return conditionHolds(cfg, gross) ? applyLimits(cfg, (base * num(f.percentage)) / 100) : 0;
+    };
+
     // PASS 1 — flat earnings. The anchor takes the trial value; other flats use their
     // configured defaultValue (a fixed allowance such as Conveyance).
     for (const s of sets) {
@@ -118,13 +155,18 @@ const evaluateStructure = (sets, anchorId, anchorMonthly) => {
     }
 
     // PASS 2 — derived earnings.
-    for (const s of sets) {
-        if (s.type !== 'Earning' || isAnchorCandidate(s)) continue;
-        let amount = 0;
-        const f = s.formulaConfig || {};
-        let base = baseValueOf(s);
-        for (const sub of (f.subtractComponents || [])) base -= (amounts.get(String(sub)) || 0);
-        if (conditionHolds(s, gross)) amount = applyLimits(s, (base * num(f.percentage)) / 100);
+    //
+    // Total-based components are priced FIRST, then everything that might reference them —
+    // the same split salaryEngine.js Pass 2 enforces via `isTotalBasedEarning`. Without it
+    // "HRA = 50% of Basic" can be reached before Basic is priced, read it as 0, and settle
+    // at ₹0 silently, on a structure that looks completely ordinary.
+    const derivedEarnings = sets.filter(s => s.type === 'Earning' && !isAnchorCandidate(s));
+    const pass2Order = [
+        ...derivedEarnings.filter(s => s.baseType === 'TotalSalary'),
+        ...derivedEarnings.filter(s => s.baseType !== 'TotalSalary'),
+    ];
+    for (const s of pass2Order) {
+        const amount = priceDerived(s);
         amounts.set(String(s._id), amount);
         gross += amount;
         rows.push({ id: String(s._id), label: s.name, type: 'Earning', amount });
@@ -142,10 +184,9 @@ const evaluateStructure = (sets, anchorId, anchorMonthly) => {
         if (s.calcType === 'Flat' || !s.calcType) {
             amount = num(s.defaultValue);
         } else {
-            const f = s.formulaConfig || {};
-            let base = baseValueOf(s);
-            for (const sub of (f.subtractComponents || [])) base -= (amounts.get(String(sub)) || 0);
-            amount = conditionHolds(s, gross) ? applyLimits(s, (base * num(f.percentage)) / 100) : 0;
+            // Same Percentage-vs-Formula split as Pass 2 — a Percentage deduction (an org's
+            // own 0.75%-of-gross line, say) priced at ₹0 here for the same reason.
+            amount = priceDerived(s);
         }
         amounts.set(String(s._id), amount);
         totalDeductions += amount;
@@ -163,20 +204,81 @@ const evaluateStructure = (sets, anchorId, anchorMonthly) => {
 };
 
 /**
+ * `evaluateStructure`, with '% of Total Salary' components resolved against the gross the
+ * structure itself produces.
+ *
+ * WHY A FIXED POINT. `Salary.totalSalary` holds the GROSS (`ctcMonthly` is derived on top of
+ * it — see models/Salary.model.js), so at payroll time salaryEngine prices a TotalSalary
+ * component against the gross. A CTC solve does not know that gross up front: it is the very
+ * thing the anchor is being solved for. So iterate — price the structure, feed the resulting
+ * gross back in as the total, repeat until it stops moving.
+ *
+ * This converges whenever the TotalSalary percentages sum to under 100% (the iteration is a
+ * contraction with exactly that factor: at 75% allocated, the error falls 4x per pass). A
+ * structure allocating 100% or more of its own total has no finite solution, and is reported
+ * as `unconverged` so the caller can refuse rather than print a fabricated figure.
+ *
+ * Structures with no TotalSalary component are unaffected — they evaluate exactly once, as
+ * they always did.
+ */
+const evaluateConverged = (sets, anchorId, anchorMonthly, statutoryFor = null) => {
+    const usesTotal = sets.some(s => s.baseType === 'TotalSalary');
+    // A component that absorbs employer PF/ESI is the second reason to iterate, and a harder
+    // one: employer ESI is a percentage OF GROSS, and gross includes this very component. So
+    // the amount to subtract cannot be known before the component is priced. Seeded at 0 and
+    // converged alongside the total.
+    const usesStat = sets.some(s => s.subtractStatutory?.employerPF || s.subtractStatutory?.employerESI);
+    if (!usesTotal && !usesStat) return evaluateStructure(sets, anchorId, anchorMonthly);
+
+    let totalBase = anchorMonthly;
+    let stat = { pf: 0, esi: 0 };
+    let out = evaluateStructure(sets, anchorId, anchorMonthly, totalBase, stat);
+    for (let i = 0; i < 100; i++) {
+        const nextTotal = usesTotal ? out.gross : totalBase;
+        let nextStat = stat;
+        if (usesStat && statutoryFor) {
+            const s = statutoryFor(out) || {};
+            nextStat = { pf: num(s.pfEmployer), esi: num(s.esiEmployer) };
+        }
+        const settled = Math.abs(nextTotal - totalBase) < 0.005
+            && Math.abs(nextStat.pf - stat.pf) < 0.005
+            && Math.abs(nextStat.esi - stat.esi) < 0.005;
+        if (settled) return out;
+        totalBase = nextTotal;
+        stat = nextStat;
+        out = evaluateStructure(sets, anchorId, anchorMonthly, totalBase, stat);
+    }
+    return { ...out, unconverged: true };
+};
+
+/**
  * Apply the statutory layer and totalise. Shared by BOTH the entered-amounts path and the
  * derived path so the two can never disagree about what CTC means or which deductions
  * apply — the difference between them is only where the gross components came from.
  */
-const finaliseBreakup = async ({ organizationID, rows, deductions, gross, totalDeductions, breakdown, employeeFlags = null }) => {
-    const statConfig = await StatutoryConfig.findOne({ organizationID }).lean();
+// FY runs April–March. Extracted so a caller pricing the SAME org many times in one
+// request (the hike bisection below) can resolve this once instead of on every call.
+const currentFyLabel = () => {
+    const now = new Date();
+    const fyStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    return `${fyStart}-${String((fyStart + 1) % 100).padStart(2, '0')}`;
+};
+
+const finaliseBreakup = async ({ organizationID, rows, deductions, gross, totalDeductions, breakdown, employeeFlags = null, precomputed = null }) => {
+    // Inherits from the parent when this company has no row of its own — the same
+    // resolution payroll uses. See utils/statutoryConfigScope.js for what reading only the
+    // exact org silently produced here.
+    //
+    // `precomputed` lets a caller that prices the SAME org repeatedly in one request (the
+    // hike bisection in `applyHikeToComponents`) resolve these two once instead of on
+    // every iteration — both are DB reads, and a 25-iteration search would otherwise be
+    // 25 ancestor walks for a config that cannot have changed mid-request.
+    const statConfig = precomputed ? precomputed.statConfig : await resolveStatutoryConfigForOrg(organizationID);
     // The FY is passed EXPLICITLY: `getTaxConfig()` with no argument silently returns the
     // hardcoded fallback constants rather than the Admin-editable per-FY rates, so a TDS
     // figure on the annexure could differ from the one payroll deducts, with nothing to
-    // show why. FY runs April–March.
-    const now = new Date();
-    const fyStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-    const taxCfg = await getTaxConfig(`${fyStart}-${String((fyStart + 1) % 100).padStart(2, '0')}`)
-        .catch(() => null);
+    // show why.
+    const taxCfg = precomputed ? precomputed.taxCfg : await getTaxConfig(currentFyLabel()).catch(() => null);
 
     // `month` is deliberately NOT passed: PT and LWF are month-dependent (the Maharashtra
     // February ₹300, the half-yearly LWF cycle), and an annexure states the ordinary month,
@@ -212,7 +314,10 @@ const finaliseBreakup = async ({ organizationID, rows, deductions, gross, totalD
     // Only what the org actually has switched ON appears. An org with PF disabled gets no
     // PF row rather than a zero row, because a zero row on an annexure reads as a benefit
     // that exists and happens to be nil.
-    const nonZero = (label, monthly) => (monthly > 0 ? [{ label, ...per(monthly) }] : []);
+    // `kind` is a STABLE identifier for a statutory line, so a caller that wants to omit
+    // one (a letter that must not state a TDS projection) can select it structurally
+    // instead of pattern-matching the printed label.
+    const nonZero = (label, monthly, kind = '') => (monthly > 0 ? [{ label, kind, ...per(monthly) }] : []);
 
     return {
         ok: true,
@@ -222,19 +327,19 @@ const finaliseBreakup = async ({ organizationID, rows, deductions, gross, totalD
         ctcAnnual: ctcMonthly * 12,
         rows: rows.map(r => ({ label: r.label, ...per(r.amount) })),
         employerContributions: [
-            ...nonZero('Employer PF', stat.pfEmployer),
-            ...nonZero('PF Admin Charges', stat.pfAdminCharges),
-            ...nonZero('EDLI', stat.pfEDLI),
-            ...nonZero('Employer ESI', stat.esiEmployer),
-            ...nonZero('Employer LWF', stat.lwfEmployer),
+            ...nonZero('Employer PF', stat.pfEmployer, 'pfEmployer'),
+            ...nonZero('PF Admin Charges', stat.pfAdminCharges, 'pfAdmin'),
+            ...nonZero('EDLI', stat.pfEDLI, 'edli'),
+            ...nonZero('Employer ESI', stat.esiEmployer, 'esiEmployer'),
+            ...nonZero('Employer LWF', stat.lwfEmployer, 'lwfEmployer'),
         ],
         deductions: [
             ...deductions.map(r => ({ label: r.label, ...per(r.amount) })),
-            ...nonZero('Provident Fund', stat.pfEmployee),
-            ...nonZero('ESI', stat.esiEmployee),
-            ...nonZero('Professional Tax', stat.pt),
-            ...nonZero('Labour Welfare Fund', stat.lwfEmployee),
-            ...nonZero('TDS', stat.tds),
+            ...nonZero('Provident Fund', stat.pfEmployee, 'pf'),
+            ...nonZero('ESI', stat.esiEmployee, 'esi'),
+            ...nonZero('Professional Tax', stat.pt, 'pt'),
+            ...nonZero('Labour Welfare Fund', stat.lwfEmployee, 'lwf'),
+            ...nonZero('TDS', stat.tds, 'tds'),
         ],
         netMonthly: gross - totalDeductions - stat.totalEmployeeStatutory,
         taxRegime: stat.effectiveTaxRegime,
@@ -257,7 +362,7 @@ const finaliseBreakup = async ({ organizationID, rows, deductions, gross, totalD
  * @param {Array} components — [{ salarySetId, monthly }]
  * @returns the same shape as `deriveCtcBreakup`, so one annexure renderer serves both.
  */
-export const breakupFromComponents = async ({ organizationID, components = [], employeeFlags = null }) => {
+export const breakupFromComponents = async ({ organizationID, components = [], employeeFlags = null, precomputed = null }) => {
     const supplied = (Array.isArray(components) ? components : [])
         .filter(c => c && c.salarySetId && num(c.monthly) > 0);
     if (!supplied.length) {
@@ -296,7 +401,267 @@ export const breakupFromComponents = async ({ organizationID, components = [], e
         }
     }
 
-    return finaliseBreakup({ organizationID, rows, deductions, gross, totalDeductions, breakdown, employeeFlags });
+    return finaliseBreakup({ organizationID, rows, deductions, gross, totalDeductions, breakdown, employeeFlags, precomputed });
+};
+
+/**
+ * APPLY A HIKE to an employee's current component list — the input method behind the
+ * increment letter's "revised structure" field (Docs/LETTERS_HOW_IT_WORKS.md §3c).
+ *
+ * A bare percentage is not a safe primitive: gross and CTC diverge the moment PF hits its
+ * wage ceiling (a ₹40,000-gross employee's employer PF is capped at ₹1,800, so +10% on
+ * gross prices to LESS than +10% on CTC). `base` says which one the typed value means —
+ * the CALLER is responsible for printing which one was used; see the doc's wording note.
+ *
+ * `base: 'ctc'` cannot move gross directly, so the equivalent gross is located by
+ * bisecting a single proportional scale of the CURRENT components — CTC is monotonic
+ * non-decreasing in gross (employer PF/ESI/LWF never fall as gross rises), the same
+ * assumption `deriveCtcBreakup`'s anchor search above already relies on. That scale finds
+ * only the TOTAL; the shape actually written back is whatever `distribution` says
+ * (`single` can leave every existing component untouched), and the returned numbers are
+ * re-priced for real afterwards rather than assumed from the search.
+ *
+ * `distribution: 'proportional'` scales every Earning component by the same factor and
+ * rounds each to the nearest rupee; the rupee remainder rounding leaves behind is pushed
+ * onto `balancingComponentId` (or, if none was named, the current largest Earning
+ * component) so the printed rows always sum to the printed total.
+ * `distribution: 'single'` leaves every existing Earning component exactly as it was and
+ * adds the WHOLE increase to `balancingComponentId` alone — required in this mode, since
+ * there is no sensible default for "which single component absorbs an entire raise".
+ *
+ * Deduction-type rows in `currentComponents` pass through unchanged either way: a hike
+ * raises what the company pays, not what is recovered from the employee.
+ *
+ * @returns {Promise<{ok:true, components, targetMonthlyBase, balancingComponentId, breakup}
+ *                  | {ok:false, reason}>}
+ */
+export const applyHikeToComponents = async ({
+    organizationID,
+    currentComponents = [],
+    value,
+    unit = '%',
+    base = 'gross',
+    distribution = 'proportional',
+    balancingComponentId = null,
+    // Earnings held FIXED — a company-wide hike very often must skip statutory-capped
+    // allowances (Children Education/Hostel Allowance and similar), which are benefit
+    // ceilings, not merit pay, and must never move just because everything else did.
+    // The hike TARGET is still computed against the WHOLE package (excluded amounts
+    // count toward "current" and "target" the same as any other earning) — only the
+    // SHAPE of how the raise lands skips them.
+    excludeComponentIds = [],
+}) => {
+    const hikeValue = Number(value);
+    if (!Number.isFinite(hikeValue)) return { ok: false, reason: 'A numeric hike value is required.' };
+    if (!['%', '₹'].includes(unit)) return { ok: false, reason: 'unit must be "%" or "₹".' };
+    if (!['gross', 'ctc'].includes(base)) return { ok: false, reason: 'base must be "gross" or "ctc".' };
+    if (!['proportional', 'single'].includes(distribution)) return { ok: false, reason: 'distribution must be "proportional" or "single".' };
+    if (distribution === 'single' && !balancingComponentId) {
+        return { ok: false, reason: 'Choose a component to carry the hike.' };
+    }
+    const excludeSet = new Set((Array.isArray(excludeComponentIds) ? excludeComponentIds : []).map(String));
+    if (balancingComponentId && excludeSet.has(String(balancingComponentId))) {
+        return { ok: false, reason: 'The balancing component cannot also be excluded from the hike.' };
+    }
+
+    const supplied = (Array.isArray(currentComponents) ? currentComponents : []).filter(c => c && c.salarySetId);
+    const ids = [...new Set(supplied.map(c => String(c.salarySetId)))];
+    if (balancingComponentId) ids.push(String(balancingComponentId));
+
+    // Same scope rule as breakupFromComponents — own org, any ancestor, or system default.
+    const usable = await resolveUsableSalarySets(organizationID);
+    const byId = new Map(usable.filter(s => ids.includes(String(s._id))).map(s => [String(s._id), s]));
+
+    const unknown = ids.filter(id => !byId.has(id));
+    if (unknown.length) {
+        return { ok: false, reason: 'One or more salary components are not available to this organisation.' };
+    }
+    // A balancing component must be an EARNING. Folding it into a Deduction-type row would
+    // double-count that salarySetId: it would carry the hike here AND still appear at its
+    // original amount in `deductions` below, and `breakupFromComponents` prices BOTH
+    // occurrences (it does not dedupe by id) — a silently wrong, inflated deduction on a
+    // legal document. Unreachable via the built UI (the picker only lists Earnings) but
+    // this is a directly callable API, so the boundary is validated here too.
+    if (balancingComponentId && byId.get(String(balancingComponentId))?.type === 'Deduction') {
+        return { ok: false, reason: 'The balancing component must be an earning, not a deduction.' };
+    }
+
+    const allEarnings = supplied
+        .filter(c => byId.get(String(c.salarySetId))?.type !== 'Deduction')
+        .map(c => ({ salarySetId: String(c.salarySetId), monthly: num(c.monthly) }));
+    const deductions = supplied
+        .filter(c => byId.get(String(c.salarySetId))?.type === 'Deduction')
+        .map(c => ({ salarySetId: String(c.salarySetId), monthly: num(c.monthly) }));
+
+    // PARTICIPATING vs FIXED. Everything below that computes a shape (`distributeTo`,
+    // the default balancing component) operates on `earnings` (participating) only;
+    // `fixedEarnings` is carried through unchanged, exactly like `deductions` already is —
+    // but it still counts toward gross/PF-base/CTC, which `deductions` never did, so it
+    // cannot simply be folded into that array.
+    const earnings = allEarnings.filter(c => !excludeSet.has(c.salarySetId));
+    const fixedEarnings = allEarnings.filter(c => excludeSet.has(c.salarySetId));
+    const fixedGrossMonthly = fixedEarnings.reduce((s, c) => s + c.monthly, 0);
+
+    const currentGrossMonthly = earnings.reduce((s, c) => s + c.monthly, 0);
+    if (currentGrossMonthly <= 0) {
+        return {
+            ok: false,
+            reason: excludeSet.size
+                ? 'No non-excluded earning amounts to revise — exclude fewer components, or type/load a structure first.'
+                : 'This employee has no current earning amounts to revise — type or load a structure first.',
+        };
+    }
+
+    // No component named: default to whichever PARTICIPATING component is currently
+    // largest, so an unnamed rounding remainder (or, in 'single' mode, the whole hike)
+    // lands somewhere visible rather than on an arbitrary — or excluded — row. Scaling by
+    // a positive factor preserves ordering, so "largest before" and "largest after" are
+    // the same component — safe to resolve once.
+    // Precedence: what the caller named → the org's CONFIGURED balancing component → the
+    // largest earning.
+    //
+    // The middle step matters more than it looks. Falling straight through to "largest" put
+    // the rounding remainder on Basic Pay in the ordinary Indian structure, because Basic IS
+    // the largest earning — so a structure whose whole point is "Basic is exactly 50% of CTC"
+    // drifted off that rule every time somebody was given a raise (50.2% after one 10% hike,
+    // 50.3% after 20%, compounding across revisions). The remainder belongs on the component
+    // the org nominated to absorb remainders, which is what SalarySet.isBalancingComponent
+    // says. Excluded components are skipped: absorbing a remainder would move a row the
+    // caller explicitly asked to hold still.
+    const configuredBalancer = earnings.find(c => byId.get(String(c.salarySetId))?.isBalancingComponent);
+    const usedBalancingComponentId = balancingComponentId
+        ? String(balancingComponentId)
+        : configuredBalancer
+            ? String(configuredBalancer.salarySetId)
+            : String(earnings.reduce((max, c) => (c.monthly > max.monthly ? c : max), earnings[0]).salarySetId);
+
+    /**
+     * Reach a TOTAL earnings gross of `targetGross` using the caller's chosen shape. THE
+     * SAME FUNCTION drives both the CTC-base bisection trials below and the final applied
+     * result — using a different (e.g. always-proportional) shape to LOCATE the target and
+     * then applying a DIFFERENT one (e.g. 'single') would search for a total that shape
+     * never actually produces: 'single' piles the whole delta onto one component, which
+     * moves the PF base by a different amount than scaling everything proportionally would,
+     * so the two shapes do not converge to the same CTC for the same gross target.
+     */
+    const distributeTo = (targetGross) => {
+        if (distribution === 'single') {
+            const delta = Math.round(targetGross - currentGrossMonthly);
+            const already = earnings.some(c => c.salarySetId === usedBalancingComponentId);
+            return already
+                ? earnings.map(c => (c.salarySetId === usedBalancingComponentId ? { ...c, monthly: c.monthly + delta } : c))
+                : [...earnings, { salarySetId: usedBalancingComponentId, monthly: delta }];
+        }
+        const factor = targetGross / currentGrossMonthly;
+        const rounded = earnings.map(c => ({ ...c, monthly: Math.round(c.monthly * factor) }));
+        const remainder = Math.round(targetGross) - rounded.reduce((s, c) => s + c.monthly, 0);
+        return remainder === 0
+            ? rounded
+            : rounded.some(c => c.salarySetId === usedBalancingComponentId)
+                ? rounded.map(c => (c.salarySetId === usedBalancingComponentId ? { ...c, monthly: c.monthly + remainder } : c))
+                : [...rounded, { salarySetId: usedBalancingComponentId, monthly: remainder }];
+    };
+
+    const applyValue = (currentBase) => (unit === '%' ? currentBase * (1 + hikeValue / 100) : currentBase + hikeValue);
+
+    // Resolved ONCE regardless of `base` and reused for every bisection trial AND the
+    // final pricing call below (`precomputed` param on `breakupFromComponents`) — without
+    // this a 40-iteration bisection would re-walk the org's statutory-config ancestry 40
+    // times, and the final call would walk it a 41st time, for a value that cannot change
+    // mid-call.
+    const statConfig = await resolveStatutoryConfigForOrg(organizationID);
+    const taxCfg = await getTaxConfig(currentFyLabel()).catch(() => null);
+    const precomputed = { statConfig, taxCfg };
+
+    const ctcForGrossTarget = (targetGross) => {
+        // `fixedEarnings` MUST be in this trial — they still count toward gross and the PF
+        // base, they simply never move. Omitting them here would price a smaller package
+        // than actually exists, understating both gross and employer PF.
+        const trial = [...distributeTo(targetGross), ...fixedEarnings].map((c) => {
+            const s = byId.get(c.salarySetId);
+            return { name: s.name, amount: c.monthly, type: 'Earning', includeInPFBase: s.includeInPFBase };
+        });
+        const gross = trial.reduce((sum, r) => sum + r.amount, 0);
+        const stat = computeStatutory({
+            grossSalary: gross,
+            pfBase: computePFBase(trial, statConfig?.pfApplyOnComponents),
+            config: statConfig,
+            taxCfg,
+        });
+        return gross + stat.totalEmployerStatutory;
+    };
+
+    // Both bases apply the hike % to the WHOLE current package (participating + fixed) —
+    // "20% company-wide" means 20% of everyone's actual pay, not just the part that is
+    // allowed to move.
+    let targetGrossMonthly;
+    if (base === 'gross') {
+        targetGrossMonthly = applyValue(currentGrossMonthly + fixedGrossMonthly);
+    } else {
+        const currentCtcMonthly = ctcForGrossTarget(currentGrossMonthly);
+        const targetCtcMonthly = applyValue(currentCtcMonthly);
+        if (targetCtcMonthly < 0) return { ok: false, reason: 'This hike would reduce CTC below zero.' };
+
+        // Bisecting directly on the GROSS TARGET (not a scale factor) is what lets this
+        // reuse `distributeTo` unchanged for both shapes. The bracket is provable rather
+        // than a heuristic guess: `ctcForGrossTarget(hi) >= hi` always, because statutory
+        // add-ons are never negative — so `hi = targetCtcMonthly` alone already guarantees
+        // `ctcForGrossTarget(hi) >= targetCtcMonthly`, and CTC is monotonic non-decreasing
+        // in the gross target for either distribution shape (raising one component or all
+        // of them can only raise, never lower, total gross and the capped statutory
+        // add-ons riding on it).
+        // `ctcForGrossTarget` (and `distributeTo`, which it calls) takes a PARTICIPATING
+        // target, not the full package — so the bisection searches over that, and the
+        // fixed amount is added back in once, after, to get the FULL target this branch
+        // must return (matching what the `base === 'gross'` branch above already holds).
+        let lo = 0;
+        let hi = Math.max(targetCtcMonthly, currentGrossMonthly);
+        let bisectedParticipatingGross = hi;
+        for (let i = 0; i < 40; i += 1) {
+            const mid = (lo + hi) / 2;
+            const ctc = ctcForGrossTarget(mid);
+            if (ctc > targetCtcMonthly) hi = mid; else lo = mid;
+            bisectedParticipatingGross = mid;
+            if (Math.abs(ctc - targetCtcMonthly) < 0.01) break;
+        }
+
+        // Converged onto the wrong number (a structure dominated by caps can plateau) —
+        // say so rather than silently return a hike that under- or overshoots the CTC it
+        // claims. Same guard `deriveCtcBreakup`'s own anchor search applies above.
+        if (Math.abs(ctcForGrossTarget(bisectedParticipatingGross) - targetCtcMonthly) > 1) {
+            return {
+                ok: false,
+                reason: 'This CTC target could not be matched with the current structure — try a smaller hike, "on Gross" instead, or a different balancing component.',
+            };
+        }
+        targetGrossMonthly = bisectedParticipatingGross + fixedGrossMonthly;
+    }
+
+    if (targetGrossMonthly < 0) return { ok: false, reason: 'This hike would reduce salary below zero.' };
+    const targetParticipatingGross = targetGrossMonthly - fixedGrossMonthly;
+    if (targetParticipatingGross < 0) {
+        return {
+            ok: false,
+            reason: 'This hike would need a negative amount among the non-excluded components — exclude fewer components, or use a smaller hike.',
+        };
+    }
+
+    const revisedEarnings = distributeTo(targetParticipatingGross);
+    if (revisedEarnings.some(c => c.monthly < 0)) {
+        return { ok: false, reason: 'The hike produced a negative component amount — pick a different component to carry it.' };
+    }
+
+    const components = [...revisedEarnings, ...fixedEarnings, ...deductions];
+    const breakup = await breakupFromComponents({ organizationID, components, precomputed });
+    if (!breakup.ok) return { ok: false, reason: breakup.reason };
+
+    return {
+        ok: true,
+        components,
+        targetMonthlyBase: Math.round(targetGrossMonthly),
+        balancingComponentId: usedBalancingComponentId,
+        breakup,
+    };
 };
 
 /**
@@ -334,7 +699,13 @@ export const deriveCtcBreakup = async ({ organizationID, annualCtc }) => {
             if (referenceCount.has(k)) referenceCount.set(k, referenceCount.get(k) + 1);
         }
     }
-    const anchor = [...anchors].sort((a, b) => {
+    // An explicitly configured balancing component wins outright. The reference-count
+    // heuristic below only works when other components are computed FROM a flat earning —
+    // on a '% of Total Salary' structure nothing references any of them, every candidate
+    // ties at zero, and the remainder lands in whichever allowance sorts first by name.
+    // See models/SalarySet.model.js:isBalancingComponent.
+    const declaredBalancer = anchors.find(a => a.isBalancingComponent);
+    const anchor = declaredBalancer || [...anchors].sort((a, b) => {
         const d = referenceCount.get(String(b._id)) - referenceCount.get(String(a._id));
         return d !== 0 ? d : String(a.name).localeCompare(String(b.name));
     })[0];
@@ -345,7 +716,14 @@ export const deriveCtcBreakup = async ({ organizationID, annualCtc }) => {
     // Basic and printing a one-row table dressed up as a break-up. That is the invented
     // annexure this file exists to prevent, so it is refused with an actionable reason.
     const derived = sets.filter(s => !isAnchorCandidate(s) && s.type === 'Earning');
-    const derivable = derived.some(s => num(s.formulaConfig?.percentage) > 0);
+    // A Percentage component keeps its rate in `defaultValue`, a Formula in
+    // `formulaConfig.percentage`. Testing only the latter — as this did — declared every
+    // Percentage-built structure "has no percentages configured" and refused it outright.
+    const derivable = derived.some(s => (
+        s.calcType === 'Percentage'
+            ? num(s.defaultValue) > 0
+            : num(s.formulaConfig?.percentage) > 0
+    ));
     if (!derivable) {
         return {
             ok: false,
@@ -360,7 +738,10 @@ export const deriveCtcBreakup = async ({ organizationID, annualCtc }) => {
     // `month` is deliberately NOT passed: PT and LWF are month-dependent (the Maharashtra
     // February ₹300, the half-yearly LWF cycle), and an annexure states the ordinary month,
     // not whichever month the letter happens to be issued in.
-    const statConfig = await StatutoryConfig.findOne({ organizationID }).lean();
+    // Inherits from the parent when this company has no row of its own — the same
+    // resolution payroll uses. See utils/statutoryConfigScope.js for what reading only the
+    // exact org silently produced here.
+    const statConfig = await resolveStatutoryConfigForOrg(organizationID);
     // The FY is passed EXPLICITLY: `getTaxConfig()` with no argument silently returns the
     // hardcoded fallback constants rather than the Admin-editable per-FY rates, so a TDS
     // figure on the annexure could differ from the one payroll deducts, with nothing to
@@ -387,15 +768,28 @@ export const deriveCtcBreakup = async ({ organizationID, annualCtc }) => {
     const targetMonthly = target / 12;
     let lo = 0;
     let hi = targetMonthly;
-    let best = evaluateStructure(sets, anchor._id, hi);
+    let best = evaluateConverged(sets, anchor._id, hi, statutoryFor);
 
     for (let i = 0; i < 60; i++) {
         const mid = (lo + hi) / 2;
-        const trial = evaluateStructure(sets, anchor._id, mid);
+        const trial = evaluateConverged(sets, anchor._id, mid, statutoryFor);
         const ctc = ctcFor(trial);
         if (ctc > targetMonthly) hi = mid; else lo = mid;
         best = trial;
         if (Math.abs(ctc - targetMonthly) < 0.01) break;
+    }
+
+    // A '% of Total Salary' structure that allocates 100% or more of its own total has no
+    // finite solution. Refused with its own reason rather than folded into the "cannot
+    // produce this exact CTC" message below, which would send HR to check component LIMITS
+    // when the actual problem is the percentages summing past 100.
+    if (best.unconverged) {
+        return {
+            ok: false,
+            reason: 'The "% of Total Salary" components for this organisation allocate 100% or more '
+                + 'of the total between them, so no break-up can balance. Reduce them under Salary '
+                + 'Settings so they leave room for the remaining components.',
+        };
     }
 
     const ctcMonthly = ctcFor(best);
@@ -420,5 +814,34 @@ export const deriveCtcBreakup = async ({ organizationID, annualCtc }) => {
         totalDeductions: best.totalDeductions,
         breakdown: best.breakdown,
     });
-    return { ...out, anchor: anchor.name };
+
+    // A MACHINE-READABLE view of the same rows, for callers that have to write the result back
+    // into a salary record rather than print it. `finaliseBreakup` shapes rows for an annexure
+    // (label + monthly + annual), which is deliberately lossy: it drops the component id, so a
+    // caller could only re-match by NAME — and two orgs in a group can share a component name.
+    //
+    // `inputValue` is the number HR would type into that component's box on the Salary form,
+    // which is NOT the same as its rupee amount: a Percentage component's box holds its RATE,
+    // a Flat one's holds rupees, and a Formula drives itself off its own config and takes no
+    // input at all. Deciding that here keeps one definition of it instead of every caller
+    // re-deriving the rule from calcType.
+    const byId = new Map(sets.map(s => [String(s._id), s]));
+    const components = best.rows.map(r => {
+        const cfg = byId.get(String(r.id));
+        const calcType = cfg?.calcType || 'Flat';
+        const amount = Math.round((Number(r.amount) || 0) * 100) / 100;
+        return {
+            id: String(r.id),
+            name: r.label,
+            calcType,
+            baseType: cfg?.baseType || 'Components',
+            amount,
+            inputValue: calcType === 'Percentage' ? (Number(cfg?.defaultValue) || 0)
+                : calcType === 'Formula' ? 0
+                : amount,
+            isBalancingComponent: !!cfg?.isBalancingComponent,
+        };
+    });
+
+    return { ...out, anchor: anchor.name, components };
 };

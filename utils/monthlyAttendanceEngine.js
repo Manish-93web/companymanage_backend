@@ -24,7 +24,7 @@ import { Shift }          from "../models/Shift.model.js"
 import { EmployeeShift }  from "../models/EmployeeShift.model.js"
 import { ShiftSchedule }  from "../models/ShiftSchedule.model.js"
 import { Organization }   from "../models/Organization.model.js"
-import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolver } from "./leaveStatus.js"
+import { ON_LEAVE_STATUSES, buildOnLeaveStatusResolverForEmployees } from "./leaveStatus.js"
 import { resolveGraceBandConfig, classifyLateBand, resolveBandOutcome, moreSevereStatus } from "./graceBands.js"
 import { getWeeklyOffTypeForEmployee } from "./weeklyOffs.js"
 import { isAttendanceExempt, buildExemptionPredicate, EXEMPT_DAY_STATUS } from "./attendanceExemption.js"
@@ -36,7 +36,7 @@ import { isAttendanceExempt, buildExemptionPredicate, EXEMPT_DAY_STATUS } from "
 const DEFAULT_TZ = "Asia/Kolkata";
 
 /** Wall-clock minutes-of-day of a UTC instant, in a given IANA timezone (server-tz independent). */
-const zonedMinutesOfDay = (date, tz) => {
+export const zonedMinutesOfDay = (date, tz) => {
     const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23"
     }).formatToParts(date);
@@ -272,17 +272,18 @@ export const computeMonthlyAttendanceForEmployees = async (employees, m, y) => {
         attMap.get(eid).set(normalizeDate(rec.date).getTime(), rec);
     }
 
-    const empOrgMap = new Map(employees.map((e) => [e._id.toString(), orgIdOf(e)]));
-    // Hierarchy-aware per-employee-org leaveApprovalMode resolver (group-company config cascades
-    // to child orgs; policy follows the employee's org, never the approver's).
-    const onLeaveStatusesFor = await buildOnLeaveStatusResolver(orgIDs);
+    // Hierarchy-aware per-EMPLOYEE leaveApprovalMode resolver (group-company config cascades to
+    // child orgs; policy follows the employee — their own org, or their `leavePolicyOrgID` when
+    // a deputation moves it — never the approver's). Resolved at the month being computed, since
+    // deputations are effective-dated.
+    const onLeaveStatusesFor = await buildOnLeaveStatusResolverForEmployees(employees, startDate);
 
     const leaveMap = new Map();  // empIdStr → Map<dateTs, {leaveType, isHalfDay, halfDaySession}>
     for (const lv of leaves) {
         const eid = lv.employee.toString();
-        // Honour this employee's org leaveApprovalMode: in FinalApproval mode a
+        // Honour this employee's leaveApprovalMode: in FinalApproval mode a
         // "Manager Approved" leave does NOT render as L (drop it here).
-        if (!onLeaveStatusesFor(empOrgMap.get(eid)).includes(lv.status)) continue;
+        if (!onLeaveStatusesFor(eid).includes(lv.status)) continue;
         if (!leaveMap.has(eid)) leaveMap.set(eid, new Map());
         const lvEnd = normalizeDate(lv.enddate);
         let cur = normalizeDate(lv.startdate);

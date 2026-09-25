@@ -116,7 +116,6 @@ export const HandleUpdateStatutoryConfig = async (req, res) => {
             tdsEnabled, taxRegime, tdsProjectionMethod,
             pfEstablishmentCode, pfExtensionCode, esiEmployerCode,
             ptRegistrationNumberEC, ptRegistrationNumberRC, lwfRegistrationNumber, signatory,
-            taxDeclarationWindow,
         } = req.body;
 
         const update = {};
@@ -196,16 +195,6 @@ export const HandleUpdateStatutoryConfig = async (req, res) => {
             if (signatory.name !== undefined)        update['signatory.name'] = signatory.name;
             if (signatory.designation !== undefined) update['signatory.designation'] = signatory.designation;
             if (signatory.place !== undefined)       update['signatory.place'] = signatory.place;
-        }
-        // Bug fix: this field was never destructured/applied at all, despite the web UI
-        // (StatutoryConfigPage.jsx) building and PUTting it on every save, and the model
-        // schema fully supporting it — every save of this window was a silent no-op.
-        if (taxDeclarationWindow !== undefined) {
-            if (taxDeclarationWindow.openDate !== undefined)       update['taxDeclarationWindow.openDate'] = taxDeclarationWindow.openDate;
-            if (taxDeclarationWindow.closeDate !== undefined)      update['taxDeclarationWindow.closeDate'] = taxDeclarationWindow.closeDate;
-            if (taxDeclarationWindow.proofOpenDate !== undefined)  update['taxDeclarationWindow.proofOpenDate'] = taxDeclarationWindow.proofOpenDate;
-            if (taxDeclarationWindow.proofCloseDate !== undefined) update['taxDeclarationWindow.proofCloseDate'] = taxDeclarationWindow.proofCloseDate;
-            if (taxDeclarationWindow.allowLateEdit !== undefined)  update['taxDeclarationWindow.allowLateEdit'] = !!taxDeclarationWindow.allowLateEdit;
         }
 
         if (!Object.keys(update).length) {

@@ -1,14 +1,14 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  One-time migration: standalone RecruitHub  →  SAINT recruitment module.
+//  One-time migration: standalone RecruitHub  →  DigitalBrandAI recruitment module.
 //
 //  RecruitHub is a separate app/DB. This pulls its Jobs / JobSeekers / JobApplications
-//  into a SAINT TENANT database under the new models, scoped to ONE target org.
-//  RecruitHub Users/Organizations are NOT migrated — SAINT already owns identity,
+//  into a DigitalBrandAI TENANT database under the new models, scoped to ONE target org.
+//  RecruitHub Users/Organizations are NOT migrated — DigitalBrandAI already owns identity,
 //  org tree, auth and permissions (the whole reason we consolidated).
 //
 //  REVIEW BEFORE RUNNING AGAINST REAL DATA. Dry-run is the default.
 //
-//  USAGE (target = the SAINT tenant DB; source = the old RecruitHub DB):
+//  USAGE (target = the DigitalBrandAI tenant DB; source = the old RecruitHub DB):
 //    MONGODB_URI="mongodb://.../ems_tenant_acme" \
 //    RECRUITHUB_MONGO_URI="mongodb://.../recruithub" \
 //    TARGET_ORG_ID="665f...e1" \
@@ -35,15 +35,15 @@ const mapStatus = (s) => (['draft', 'published', 'closed', 'archived'].includes(
 const mapAppStatus = (s) => (['applied', 'shortlisted', 'interview', 'offer', 'hired', 'rejected'].includes(s) ? s : 'applied');
 
 async function run() {
-    if (!process.env.MONGODB_URI) { log('ERROR: MONGODB_URI (target SAINT tenant DB) is required.'); process.exit(1); }
+    if (!process.env.MONGODB_URI) { log('ERROR: MONGODB_URI (target DigitalBrandAI tenant DB) is required.'); process.exit(1); }
     if (!process.env.RECRUITHUB_MONGO_URI) { log('ERROR: RECRUITHUB_MONGO_URI (source) is required.'); process.exit(1); }
-    if (!process.env.TARGET_ORG_ID) { log('ERROR: TARGET_ORG_ID (SAINT organization to attach jobs to) is required.'); process.exit(1); }
+    if (!process.env.TARGET_ORG_ID) { log('ERROR: TARGET_ORG_ID (DigitalBrandAI organization to attach jobs to) is required.'); process.exit(1); }
 
     const orgId = new mongoose.Types.ObjectId(process.env.TARGET_ORG_ID);
 
-    // Target = default connection (SAINT tenantModel proxies resolve here in a standalone script)
+    // Target = default connection (DigitalBrandAI tenantModel proxies resolve here in a standalone script)
     await mongoose.connect(process.env.MONGODB_URI);
-    log(`Target SAINT DB: ${mongoose.connection.name}  (DRY_RUN=${DRY_RUN})`);
+    log(`Target DigitalBrandAI DB: ${mongoose.connection.name}  (DRY_RUN=${DRY_RUN})`);
 
     // Source = a separate RecruitHub connection
     const src = await mongoose.createConnection(process.env.RECRUITHUB_MONGO_URI).asPromise();
@@ -53,8 +53,8 @@ async function run() {
     log(`Source RecruitHub DB: ${src.name}`);
 
     const stats = { jobs: 0, candidates: 0, applications: 0, skipped: 0 };
-    const jobIdMap = new Map();      // RH job _id → SAINT job _id
-    const candidateIdMap = new Map(); // RH seeker email → SAINT candidate _id
+    const jobIdMap = new Map();      // RH job _id → DigitalBrandAI job _id
+    const candidateIdMap = new Map(); // RH seeker email → DigitalBrandAI candidate _id
 
     // ── Jobs ──────────────────────────────────────────────────────────────────
     for (const j of await RHJob.find({}).lean()) {
@@ -101,15 +101,15 @@ async function run() {
 
     // ── Applications ─────────────────────────────────────────────────────────────
     for (const a of await RHApp.find({}).lean()) {
-        const saintJobId = jobIdMap.get(String(a.job));
-        if (!saintJobId) { stats.skipped++; continue; }
+        const digitalBrandAIJobId = jobIdMap.get(String(a.job));
+        if (!digitalBrandAIJobId) { stats.skipped++; continue; }
         const email = (a.candidateEmail || '').toLowerCase().trim();
         if (!DRY_RUN) {
-            const dup = await JobApplication.findOne({ job: saintJobId, candidateEmail: email });
+            const dup = await JobApplication.findOne({ job: digitalBrandAIJobId, candidateEmail: email });
             if (dup) { stats.skipped++; continue; }
         }
         const doc = {
-            job: saintJobId, organizationID: orgId, candidate: candidateIdMap.get(email) || null,
+            job: digitalBrandAIJobId, organizationID: orgId, candidate: candidateIdMap.get(email) || null,
             candidateName: a.candidateName || email, candidateEmail: email, candidatePhone: a.candidatePhone || 'NA',
             resumeUrl: a.resumeUrl, resumeFilename: a.resumeFilename, coverLetter: a.coverLetter,
             expectedCtc: a.expectedCtc, currentCtc: a.currentCtc, experience: a.experience,

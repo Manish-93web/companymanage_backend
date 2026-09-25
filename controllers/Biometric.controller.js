@@ -3,9 +3,10 @@ import { Employee } from "../models/Employee.model.js"
 import { Organization } from "../models/Organization.model.js"
 import { Attendance } from "../models/Attendance.model.js"
 import { fetchEntireTreeIds } from "../utils/hierarchy.js"
-import { guardOrgScope } from "../utils/orgScopeGuard.js"
+import { guardOrgScope, resolveListOrgIds } from "../utils/orgScopeGuard.js"
 import { enqueueUserSync, drainCommandsForPoll } from "../utils/admsCommandQueue.js"
 import { HandleBiometricPunch } from "./Attendance.controller.js"
+import { logAction } from "../utils/logger.js"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Biometric device integration — ingest layer.
@@ -380,6 +381,9 @@ export const HandleRegenerateDeviceKey = async (req, res) => {
         await org.save()
         Organization.clearCache(org._id)
 
+        // No oldData/newData — the key itself must never land in the audit trail.
+        logAction(req, "UPDATE", "Biometric", org._id, "Organization", {}, {}, `Biometric device key regenerated for ${org.name}`, { organizationID: org._id })
+
         return res.status(200).json({ success: true, deviceKey: org.biometricConfig.deviceKey })
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message || "Server error" })
@@ -391,25 +395,47 @@ export const HandleRegenerateDeviceKey = async (req, res) => {
 export const HandleGetBiometricDevices = async (req, res) => {
     try {
         const organizationID = req.query?.organizationID
-        if (!organizationID) return res.status(400).json({ success: false, message: "organizationID is required" })
-        if (!(await guardOrgScope(req, res, organizationID))) return
-
-        const org = await Organization.findById(organizationID).select("name biometricConfig").lean()
-        if (!org) return res.status(404).json({ success: false, message: "Organization not found" })
-
-        const bio = org.biometricConfig || {}
         // Online = a punch/heartbeat seen within the last 15 minutes.
         const ONLINE_MS = 15 * 60 * 1000
         const now = Date.now()
-        const devices = (bio.devices || []).map(d => ({
+        const mapDevices = (bio) => (bio.devices || []).map(d => ({
             serial: d.serial, name: d.name, location: d.location,
             lat: d.lat, lng: d.lng, lastSeenAt: d.lastSeenAt,
             online: d.lastSeenAt ? (now - new Date(d.lastSeenAt).getTime() < ONLINE_MS) : false,
         }))
+
+        if (organizationID) {
+            if (!(await guardOrgScope(req, res, organizationID))) return
+
+            const org = await Organization.findById(organizationID).select("name biometricConfig").lean()
+            if (!org) return res.status(404).json({ success: false, message: "Organization not found" })
+
+            const bio = org.biometricConfig || {}
+            return res.status(200).json({
+                success: true,
+                enabled: !!bio.enabled,
+                protocol: bio.protocol || "Webhook",
+                // Same shape as the "All Organizations" branch below (organizationID/Name on
+                // every row) so the frontend's Organization column works in both views.
+                devices: mapDevices(bio).map(d => ({ ...d, organizationID: String(org._id), organizationName: org.name })),
+            })
+        }
+
+        // No organizationID → "All Organizations": aggregate every org in the caller's
+        // scope (unrestricted cross-tenant for Admin, own tree ∪ grant for HR) that has
+        // biometric integration on, tagging each device with the org it belongs to.
+        const orgIds = await resolveListOrgIds(req, null)
+        const filter = { "biometricConfig.enabled": true, ...(orgIds ? { _id: { $in: orgIds } } : {}) }
+        const orgs = await Organization.find(filter).select("name biometricConfig").lean()
+
+        const devices = orgs.flatMap(org => mapDevices(org.biometricConfig || {})
+            .map(d => ({ ...d, organizationID: String(org._id), organizationName: org.name })))
+        const protocols = new Set(orgs.map(o => o.biometricConfig?.protocol || "Webhook"))
+
         return res.status(200).json({
             success: true,
-            enabled: !!bio.enabled,
-            protocol: bio.protocol || "Webhook",
+            enabled: orgs.length > 0,
+            protocol: protocols.size === 1 ? [...protocols][0] : "Mixed",
             devices,
         })
     } catch (error) {
@@ -437,6 +463,8 @@ export const HandleSyncUsersToDevice = async (req, res) => {
             .select("firstname lastname empCode biometricId").lean()
 
         const queued = enqueueUserSync(serial, employees)
+        logAction(req, "UPDATE", "Biometric", null, "Organization", {}, {}, `Queued ${queued} user(s) to sync to device ${serial}`, { organizationID })
+
         return res.status(200).json({
             success: true,
             message: `Queued ${queued} user(s) to sync to ${serial}. The device will pull them on its next check-in.`,
@@ -452,31 +480,49 @@ export const HandleSyncUsersToDevice = async (req, res) => {
 export const HandleGetRecentPunches = async (req, res) => {
     try {
         const organizationID = req.query?.organizationID
-        if (!organizationID) return res.status(400).json({ success: false, message: "organizationID is required" })
+        let siteIds = null // null = no restriction (Admin, "All Organizations")
 
-        // Tenant isolation: only view devices/punches within the caller's own org subtree.
-        if (!(await guardOrgScope(req, res, organizationID))) return
+        if (organizationID) {
+            // Tenant isolation: only view devices/punches within the caller's own org subtree.
+            if (!(await guardOrgScope(req, res, organizationID))) return
+            siteIds = new Set([String(organizationID)])
+        } else {
+            const orgIds = await resolveListOrgIds(req, null)
+            siteIds = orgIds ? new Set(orgIds.map(String)) : null
+        }
 
         const days = Math.min(parseInt(req.query.days, 10) || 1, 31)
         const since = new Date()
         since.setUTCHours(0, 0, 0, 0)
         since.setUTCDate(since.getUTCDate() - (days - 1))
 
-        // Punches at this org's devices (device org), which may include visiting group employees.
+        const orgFilter = organizationID
+            ? { $or: [{ organizationID }, { "logs.sourceOrganizationID": organizationID }] }
+            : siteIds
+                ? { $or: [{ organizationID: { $in: [...siteIds] } }, { "logs.sourceOrganizationID": { $in: [...siteIds] } }] }
+                : {}
+
         const docs = await Attendance.find({
             date: { $gte: since },
             "logs.checkInSource": "Biometric",
-            $or: [{ organizationID }, { "logs.sourceOrganizationID": organizationID }],
+            ...orgFilter,
         })
             .populate("employee", "firstname lastname empCode biometricId")
             .lean()
+
+        const orgNameById = organizationID ? null : await (async () => {
+            const filter = siteIds ? { _id: { $in: [...siteIds] } } : {}
+            const orgs = await Organization.find(filter).select("name").lean()
+            return Object.fromEntries(orgs.map(o => [String(o._id), o.name]))
+        })()
 
         const punches = []
         for (const doc of docs) {
             for (const log of (doc.logs || [])) {
                 if (log.checkInSource !== "Biometric") continue
                 const site = log.sourceOrganizationID?.toString() || doc.organizationID?.toString()
-                if (site !== String(organizationID)) continue
+                if (organizationID && site !== String(organizationID)) continue
+                if (!organizationID && siteIds && !siteIds.has(site)) continue
                 punches.push({
                     employee: doc.employee,
                     date: doc.date,
@@ -486,6 +532,7 @@ export const HandleGetRecentPunches = async (req, res) => {
                     locationName: log.locationName,
                     verificationStatus: log.verificationStatus,
                     crossOrg: !!log.sourceOrganizationID,
+                    ...(orgNameById ? { organizationID: site, organizationName: orgNameById[site] } : {}),
                 })
             }
         }

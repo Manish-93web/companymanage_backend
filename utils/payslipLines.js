@@ -79,10 +79,13 @@ export const buildPayslipLines = ({ salaryCalculation, employeeSalary = null, co
             const key = displayName.toUpperCase();
 
             if (isEarning || (!isEarning && !isDeduction)) { // Default to Earning if unknown
-                const existing = earningsMap.get(key) || { amount: 0, originalName: displayName };
+                const existing = earningsMap.get(key) || { amount: 0, originalName: displayName, isComponent: !!item.set };
                 earningsMap.set(key, {
                     amount: existing.amount + displayAmount,
-                    originalName: displayAmount >= existing.amount ? displayName : existing.originalName
+                    originalName: displayAmount >= existing.amount ? displayName : existing.originalName,
+                    // A row priced from a SalarySet vs one the engine appended (an arrear). Drives
+                    // the ordering below; a merged pair counts as a component if either half was.
+                    isComponent: existing.isComponent || !!item.set
                 });
                 grossSalary += displayAmount;
             } else if (isDeduction) {
@@ -95,8 +98,19 @@ export const buildPayslipLines = ({ salaryCalculation, employeeSalary = null, co
             }
         }
 
-        // Convert Maps back to arrays
-        earnings.push(...Array.from(earningsMap.values()).map(data => ({ name: data.originalName, amount: data.amount })));
+        // Convert Maps back to arrays.
+        //
+        // Earnings are ordered ALPHABETICALLY, with synthetic rows (no `set` — an arrear, and
+        // anything else the engine appends rather than prices from a component) pinned after
+        // them. The breakdown arrives in the engine's pass order — every Flat component, then
+        // every Percentage one — which prints Special Allowance above Basic Pay and reads as
+        // arbitrary. Mirrored in SalaryPayslipSheet.jsx so the PDF and the screen agree.
+        const _byName = (a, b) => String(a.originalName || '').localeCompare(String(b.originalName || ''));
+        const _earnRows = Array.from(earningsMap.values());
+        earnings.push(...[
+            ..._earnRows.filter(d => d.isComponent).sort(_byName),
+            ..._earnRows.filter(d => !d.isComponent),
+        ].map(data => ({ name: data.originalName, amount: data.amount })));
         deductions.push(...Array.from(deductionsMap.values()).map(data => ({ name: data.originalName, amount: data.amount })));
     }
     // Priority 2: Fallback to employee master record (Legacy / Pre-migration)

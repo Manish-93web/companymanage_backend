@@ -29,10 +29,14 @@ export const ISSUED_LETTER_STATUSES = [
     'pending_approval', // awaiting an approver (LetterType.policy.requiresApproval)
     'approved',         // approved, not yet issued
     'issued',           // canonical HTML + reference number exist; PDF not yet materialized
-    'materialized',     // PDF stored to disk and (if configured) filed to the vault
+    'materialized',     // PDF stored in blob storage and (if configured) filed to the vault
     'acknowledged',     // subject has e-signed / acknowledged receipt
     'cancelled',
     'failed',
+    // Withdrawn AFTER being issued — see releaseSchema comment above. Distinct from
+    // 'cancelled', which only ever happens pre-issuance (a rejected approval) and never
+    // consumed a reference number.
+    'revoked',
 ];
 
 export const ACKNOWLEDGEMENT_METHODS = ['typed', 'otp'];
@@ -116,6 +120,30 @@ const deliverySchema = new mongoose.Schema({
     vaultDocumentID:  { type: mongoose.Schema.Types.ObjectId, ref: 'EmployeeDocument', default: null },
 }, { _id: false });
 
+/**
+ * WHETHER THE SUBJECT MAY SEE THIS LETTER YET.
+ *
+ * A letter is visible to its subject the moment it is `issued` — which is right for a letter
+ * that is complete when it is generated, and wrong for one that is printed, signed by hand,
+ * scanned and only then given to the person. Without this, an increment letter appeared in
+ * 53 employees' portals unsigned, seconds after HR clicked Issue.
+ *
+ * `heldFromSubject` is SNAPSHOTTED from `LetterType.policy.holdForRelease` when the letter is
+ * raised, never re-read afterwards — the same rule as `approval.assignedApproverID`. Turning
+ * the policy on later must not retroactively pull back letters people have already been given,
+ * and turning it off must not silently publish a stack of unsigned ones.
+ *
+ * Releasing is one-way. There is no "un-release": a document the employee has already been
+ * shown cannot be un-shown, and a flag that pretended otherwise would be a lie in the audit
+ * trail. Withdrawing a letter is `revoked`, which is a different and visible act.
+ */
+const releaseSchema = new mongoose.Schema({
+    heldFromSubject: { type: Boolean, default: false },
+    releasedAt:      { type: Date, default: null },
+    releasedBy:      { type: mongoose.Schema.Types.ObjectId, default: null },
+    releasedByName:  { type: String, default: '' },
+}, { _id: false });
+
 const IssuedLetterSchema = new mongoose.Schema({
     letterTypeID:          { type: mongoose.Schema.Types.ObjectId, ref: 'LetterType', required: true, index: true },
     letterTypeKey:         { type: String, default: '' },   // snapshot — survives type rename/delete
@@ -137,7 +165,7 @@ const IssuedLetterSchema = new mongoose.Schema({
 
     // The canonical rendered output. This — not the PDF — is the letter of record.
     renderedHtml:          { type: String, default: '' },
-    // fileStore reference ("/uploads/letters/…"), category 'letters'.
+    // fileStore reference ("azure:<key>" or "/uploads/letters/…"), category 'letters'.
     // null until the PDF is materialized. NOT a signal of whether the letter was issued.
     filePath:              { type: String, default: null },
 
@@ -145,6 +173,7 @@ const IssuedLetterSchema = new mongoose.Schema({
     approval:              { type: approvalSchema, default: () => ({}) },
     acknowledgement:       { type: acknowledgementSchema, default: () => ({}) },
     delivery:              { type: deliverySchema, default: () => ({}) },
+    release:               { type: releaseSchema, default: () => ({}) },
 
     // Groups a bulk run so partial failures can be reported per subject.
     batchID:               { type: mongoose.Schema.Types.ObjectId, default: null, index: true },
@@ -167,6 +196,12 @@ const IssuedLetterSchema = new mongoose.Schema({
     issuedByRole:          { type: String, default: '' },
     cancelledReason:       { type: String, default: '' },
     errorMessage:          { type: String, default: '' },
+
+    // ── Withdrawal, post-issuance (status 'revoked') ──
+    revokedAt:             { type: Date, default: null },
+    revokedBy:             { type: mongoose.Schema.Types.ObjectId, default: null },
+    revokedByName:         { type: String, default: '' },
+    revokedReason:         { type: String, default: '' },
 }, { timestamps: true });
 
 // Reference numbers are unique per org. Partial so the many blank drafts don't collide.

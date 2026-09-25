@@ -304,9 +304,9 @@ export const HandleEmplyoeeLogin = async (req, res) => {
             const { deviceId, deviceModel, deviceName, osVersion } = device;
             if (employee.device && employee.device.deviceId) {
                 if (employee.device.deviceId !== deviceId) {
-                    const { GenerateRequest } = await import("../models/GenerateRequest.model.js");
+                    const { GenerateRequest, DEVICE_REQUEST_TITLES } = await import("../models/GenerateRequest.model.js");
                     const pendingRequest = await GenerateRequest.findOne({
-                        requesttitle: "Device Change Request",
+                        requesttitle: { $in: DEVICE_REQUEST_TITLES },
                         employee: employee._id,
                         status: "Pending"
                     });
@@ -320,10 +320,13 @@ export const HandleEmplyoeeLogin = async (req, res) => {
                     });
                 }
             } else {
-                // No device registered — auto-create approval request (existing flow)
-                const { GenerateRequest } = await import("../models/GenerateRequest.model.js");
+                // No device registered — auto-create approval request (existing flow).
+                // Checked against BOTH device-request titles so a retry can never stack a
+                // second pending row alongside one already created via the self-service
+                // "Device Change Request" flow.
+                const { GenerateRequest, DEVICE_REQUEST_TITLES } = await import("../models/GenerateRequest.model.js");
                 const existingRequest = await GenerateRequest.findOne({
-                    requesttitle: "Device Approval",
+                    requesttitle: { $in: DEVICE_REQUEST_TITLES },
                     employee: employee._id,
                     status: "Pending"
                 });
@@ -352,7 +355,7 @@ export const HandleEmplyoeeLogin = async (req, res) => {
             : employee.role
         const reportedRole = isWebRequest ? employee.role : empAuthRole
 
-        const accessToken = GenerateJwtTokenAndSetCookiesEmployee(res, employee._id, reportedRole, employee.organizationID?._id || employee.organizationID)
+        const accessToken = GenerateJwtTokenAndSetCookiesEmployee(res, employee._id, reportedRole, employee.organizationID?._id || employee.organizationID, null, employee.tokenVersion)
 
         // Resolved server-side so the client never guesses. Kept in parity with the
         // unified login payload (controllers/UnifiedAuth.controller.js) — the two axes

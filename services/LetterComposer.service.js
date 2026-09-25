@@ -255,6 +255,24 @@ const renderSalaryAnnexure = (cfg) => {
         const showAnnual = bool(cfg.showAnnual, true);
         const showEmployer = bool(cfg.showEmployer, true);
         const showDeductions = bool(cfg.showDeductions, true);
+        // TDS is a PROJECTION — it moves with investment declarations and the regime the
+        // employee later picks. On a payslip that is fine; on a signed letter stating a
+        // package it reads as a commitment, so it can be dropped while the deductions the
+        // company actually controls (PF, ESI, PT) stay. Defaults to ON: every design saved
+        // before this option existed keeps rendering exactly as it did.
+        // ⚠️ Hiding TDS also hides NET TAKE-HOME, and that is not tidiness. `ctc_net_monthly`
+        // is gross minus EVERY deduction including TDS, so with the TDS row gone the printed
+        // net no longer reconciles with the rows above it — the reader subtracts PF from
+        // gross, gets a different number, and the letter looks wrong. Better to state no net
+        // than a net nobody can arrive at.
+        const showTds = bool(cfg.showTds, true);
+        // The `showInWords` setting existed but only the salaryMaster branch read it, so a
+        // ctcDerived annexure printed the amount in words whatever the design asked for.
+        const showDerivedWords = bool(cfg.showInWords, true);
+        // A bonus row is inherently an ANNUAL figure — with no per-annum column there is no
+        // cell to put it in, so it is silently omitted rather than printed as a dash next
+        // to a dash.
+        const showBonus = bool(cfg.showBonus, false) && showAnnual;
         const cols = showAnnual ? 3 : 2;
         const amountCells = (path) => showAnnual
             ? `<td style="${cell}text-align:right;">{{${path}.monthly}}</td><td style="${cell}text-align:right;">{{${path}.annual}}</td>`
@@ -288,16 +306,20 @@ const renderSalaryAnnexure = (cfg) => {
       {{/each}}
       {{/if}}` : ''}
       <tr><td style="${cell}font-weight:bold;">Cost to Company</td>${totalCells('ctc_total_monthly', 'ctc_total_annual')}</tr>
+      ${showBonus ? `{{#if bonus_amount_raw}}
+      <tr><td style="${cell}">Annual Bonus</td><td style="${cell}text-align:right;">&mdash;</td><td style="${cell}text-align:right;">{{bonus_amount}}</td></tr>
+      <tr><td style="${cell}font-weight:bold;">Total Annual Compensation</td><td style="${cell}text-align:right;font-weight:bold;">&mdash;</td><td style="${cell}text-align:right;font-weight:bold;">{{ctc_total_with_bonus_annual}}</td></tr>
+      {{/if}}` : ''}
       ${showDeductions ? `{{#if ctc_deduction_rows.length}}
       ${sectionRow('Deductions')}
-      {{#each ctc_deduction_rows}}
+      {{#each ctc_deduction_rows}}${showTds ? '' : '{{#unless this.is_tds}}'}
       <tr><td style="${cell}">{{this.label}}</td>${amountCells('this')}</tr>
-      {{/each}}
-      <tr><td style="${cell}font-weight:bold;">Net Take-Home (indicative)</td>${totalCells('ctc_net_monthly', 'ctc_net_monthly')}</tr>
+      ${showTds ? '' : '{{/unless}}'}{{/each}}
+      ${showTds ? `<tr><td style="${cell}font-weight:bold;">Net Take-Home (indicative)</td>${totalCells('ctc_net_monthly', 'ctc_net_annual')}</tr>` : ''}
       {{/if}}` : ''}
     </tbody>
   </table>
-  {{#if offered_ctc_words}}<div style="margin-top:2mm;font-style:italic;">({{offered_ctc_words}})</div>{{/if}}
+  ${showDerivedWords ? `{{#if offered_ctc_words}}<div style="margin-top:2mm;font-style:italic;">({{offered_ctc_words}})</div>{{/if}}` : ''}
 </div>
 {{else}}
 {{#if offered_ctc}}
@@ -309,7 +331,7 @@ const renderSalaryAnnexure = (cfg) => {
       <td style="${cell}text-align:right;font-weight:bold;">{{offered_ctc}}</td>
     </tr>
   </table>
-  {{#if offered_ctc_words}}<div style="margin-top:2mm;font-style:italic;">({{offered_ctc_words}})</div>{{/if}}
+  ${showDerivedWords ? `{{#if offered_ctc_words}}<div style="margin-top:2mm;font-style:italic;">({{offered_ctc_words}})</div>{{/if}}` : ''}
 </div>
 {{/if}}
 {{/if}}`;
@@ -600,7 +622,7 @@ export const LETTER_BLOCK_CATALOG = [
         icon: 'Table',
         defaultConfig: {
             source: 'salaryMaster', title: 'Annexure — Compensation Details',
-            period: 'monthly', showDeductions: true, showTotals: true, showInWords: true,
+            period: 'monthly', showDeductions: true, showTotals: true, showInWords: true, showTds: true,
         },
         configFields: [
             { key: 'source', label: 'Figures from', type: 'select', options: ANNEXURE_SOURCES },
@@ -614,6 +636,15 @@ export const LETTER_BLOCK_CATALOG = [
             // UI and is flagged by verify:letter-compose.
             { key: 'showAnnual',   label: 'Show per-annum column', type: 'boolean' },
             { key: 'showEmployer', label: 'Show employer contributions', type: 'boolean' },
+            { key: 'showTds',      label: 'Show TDS row (a projection, not a fixed figure)', type: 'boolean' },
+            // A CONTRACTUAL/ANNUAL bonus, printed as its own annual-only row plus a
+            // combined total — never folded into the monthly components above, because
+            // that would inflate the PF/ESI base a monthly component feeds. Needs the
+            // letter type to declare a `currency` prompt field keyed exactly `bonus_amount`
+            // (see VariableResolver.service.js's `ctc_total_with_bonus_annual`). A ONE-TIME
+            // bonus belongs in the body as a sentence, not here — see
+            // Docs/LETTERS_HOW_IT_WORKS.md §3c gap 4.
+            { key: 'showBonus',    label: 'Show annual bonus row (needs a "bonus_amount" prompt field)', type: 'boolean' },
         ],
     },
     {
@@ -816,8 +847,24 @@ export const composeLetterHtml = ({ blocks = [], bodyHtml = '', subjectType = 'e
         salutationOwner: !salutation ? null : (ordered.some(b => b.key === 'body') ? 'body' : 'recipient'),
     };
 
+    // A simple identifier only — `visibleIf` names a BOOLEAN prompt field this letter type
+    // declares, not arbitrary text, and it is composed straight into the Handlebars source
+    // below. Anything else is ignored (renders unconditionally) rather than producing a
+    // broken template.
+    const isSimpleIdentifier = (s) => typeof s === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(s);
+
     const parts = ordered
-        .map(b => RENDERERS[b.key](b.config && typeof b.config === 'object' ? b.config : {}, ctx))
+        .map((b) => {
+            const rendered = RENDERERS[b.key](b.config && typeof b.config === 'object' ? b.config : {}, ctx);
+            if (!rendered || !rendered.trim()) return '';
+            // GENERIC per-block visibility gate, keyed to a boolean prompt-field answer —
+            // e.g. a full CTC component breakdown some recipients get and others don't,
+            // decided per issuance (and per person in Bulk, via OVERRIDABLE_TYPES), from
+            // ONE published design rather than a second design to keep in sync. `enabled`
+            // above is the DESIGN-TIME twin of this: permanently on/off vs decided at
+            // issue time.
+            return isSimpleIdentifier(b.visibleIf) ? `{{#if ${b.visibleIf}}}${rendered}{{/if}}` : rendered;
+        })
         .filter(part => part && part.trim());
 
     // `data-block="watermark"` lets the PDF renderer lift this OUT of the content flow and
@@ -829,15 +876,31 @@ export const composeLetterHtml = ({ blocks = [], bodyHtml = '', subjectType = 'e
     //
     // The watermark sits behind the content; it is a brand-profile setting, so it is
     // emitted unconditionally and collapses when the org has not enabled one.
+    //
+    // `watermark_full_page` switches it from a mark to STATIONERY: the artwork is the whole
+    // pre-printed sheet, so it is drawn edge to edge, upright and unshrunk, under everything.
+    // `data-full-page` is what carries that distinction into the PDF renderer, which cannot
+    // read the intent off `width:100%` alone.
     const watermark = `
 {{#if watermark_enabled}}
+{{#if watermark_full_page}}
+<div data-block="watermark" data-full-page="1" style="position:absolute;top:0;left:0;width:100%;height:100%;opacity:{{watermark_opacity}};pointer-events:none;z-index:0;">
+  <img src="{{watermark_image}}" alt="" style="width:100%;height:100%;display:block;" />
+</div>
+{{else}}
 <div data-block="watermark" style="position:absolute;top:45%;left:0;right:0;text-align:center;opacity:{{watermark_opacity}};font-size:64pt;font-weight:bold;color:#888;transform:rotate(-30deg);pointer-events:none;z-index:0;">
   {{#if watermark_image}}<img src="{{watermark_image}}" alt="" style="max-width:60%;" />{{else}}{{watermark_text}}{{/if}}
 </div>
+{{/if}}
 {{/if}}`;
 
     // class="page" is what lib/htmlToPdf.js captures — keep it.
-    return `<div class="page" style="position:relative;box-sizing:border-box;background:#ffffff;color:#111111;margin:0 auto;width:{{page_width}};max-width:100%;padding:{{page_padding}};font-family:{{page_font_family}};font-size:{{page_font_size}};line-height:{{page_line_height}};">
+    //
+    // Stationery needs the page box to hold the sheet's real proportions: this div's height
+    // is otherwise driven by the content, so a three-line letter would squash a full sheet of
+    // artwork into three lines' worth of space. `overflow:hidden` clips the other direction —
+    // artwork spilling below a short letter — so the HTML preview reads as one A4 page.
+    return `<div class="page" style="position:relative;box-sizing:border-box;background:#ffffff;color:#111111;margin:0 auto;width:{{page_width}};max-width:100%;{{#if watermark_full_page}}min-height:{{page_height}};overflow:hidden;{{/if}}padding:{{page_padding}};font-family:{{page_font_family}};font-size:{{page_font_size}};line-height:{{page_line_height}};">
 ${watermark}
 <div style="position:relative;z-index:1;">
 ${parts.join('\n')}

@@ -116,7 +116,7 @@ const DIGEST_BODY_V2 = "Hi {{1}},\n\nAttendance summary for {{2}}, as at {{3}}.\
 // The product footer, in one place. A footer is static text in an approved template —
 // changing this string means re-submitting every template that uses it for Meta approval,
 // so it must never be assembled per-caller.
-const BRAND_FOOTER = "Powered By HRMS Digital BrandAI";
+const KUEXA_FOOTER = "Powered By HRMS Kuexa";
 
 // Meta rejects a template component that BEGINS or ENDS with a variable
 // ("Variables can't be at the start or end of the template"). Every header below therefore
@@ -290,7 +290,7 @@ export const WA_TEMPLATES = {
         languageCode: env("WA_TPL_LANG", "en"),
         header: PROBATION_HEADER,
         body: "Hi {{1}},\n\nCongratulations! You have successfully completed your probation period and are now confirmed as a permanent employee, with effect from {{2}}.\n\nConfirmed by: {{3}}\n\nWe look forward to your continued contribution.",
-        footer: BRAND_FOOTER,
+        footer: KUEXA_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(PROBATION_HEADER, ctx.companyName)],
             bodyParams: [ctx.name, ctx.effectiveDate, ctx.confirmedBy],
@@ -308,7 +308,7 @@ export const WA_TEMPLATES = {
         // The closing line is not filler: without it the body would END on {{5}} and Meta
         // rejects the template at submission ("Variables can't be at the start or end").
         body: "Hi {{1}},\n\n{{2}} ({{3}}) has completed their probation period and has been confirmed as a permanent employee.\n\nConfirmed by: {{4}}\nConfirmed on: {{5}}\n\nNo action is required from your side.",
-        footer: BRAND_FOOTER,
+        footer: KUEXA_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(PROBATION_HEADER, ctx.companyName)],
             bodyParams: [ctx.recipientName || "Team", ctx.empName, ctx.empCode || "-", ctx.confirmedBy, ctx.confirmedOn],
@@ -323,7 +323,7 @@ export const WA_TEMPLATES = {
         languageCode: env("WA_TPL_LANG", "en"),
         header: ATTENDANCE_HEADER,
         body: "Hi {{1}},\n\nOur records show {{2}} attendance day(s) that still need to be regularized — these are days marked absent, or where a check-in or check-out is missing.\n\nDates: {{3}}\n\nPlease raise an attendance regularization request from the HRMS app so your attendance is corrected before payroll is processed.",
-        footer: BRAND_FOOTER,
+        footer: KUEXA_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(ATTENDANCE_HEADER, ctx.companyName)],
             // Reuse the same list formatter the digest uses: it strips newlines, caps the
@@ -354,7 +354,7 @@ export const WA_TEMPLATES = {
         // Closing sentence is load-bearing: Meta rejects a template whose body ends on a
         // variable ("Variables can't be at the start or end of the template").
         body: "Hi {{1}},\n\nA new {{2}} notice has been published for you:\n\n*{{3}}*\n\nPublished on: {{4}}\n\nPlease open the HRMS app to read it in full.",
-        footer: BRAND_FOOTER,
+        footer: KUEXA_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(NOTICE_HEADER, ctx.companyName)],
             bodyParams: [

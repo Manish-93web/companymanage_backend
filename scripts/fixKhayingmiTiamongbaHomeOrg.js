@@ -48,7 +48,7 @@
  * second empCode generation sees the first one's new code already persisted (avoids a
  * same-code collision between the two).
  *
- * Usage (from Saint.Hrms.Backend/):
+ * Usage (from DigitalBrandAI.Hrms.Backend/):
  *   node scripts/fixKhayingmiTiamongbaHomeOrg.js            # dry run
  *   node scripts/fixKhayingmiTiamongbaHomeOrg.js --apply    # writes
  */

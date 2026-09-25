@@ -79,6 +79,74 @@ const AppraisalSchema = new Schema({
         hrAdjustedScore:{ type: Number, default: null }     // optional HR override per KPI
     }],
 
+    // ─── Goal Scores ────────────────────────────────────────────────────────
+    /**
+     * Snapshot of the employee's own goals (Goal model) at self-assessment time.
+     *
+     * NOT snapshotted at cycle activation like kpiScores: goals are commonly written
+     * after the cycle opens, so freezing them at activation would capture an empty list.
+     * Field shape deliberately mirrors kpiScores so computeWeightedScore() works on it
+     * unchanged.
+     *
+     * Empty on every appraisal whose template has goalWeightage 0 — i.e. all pre-Phase-B
+     * data and every template that hasn't opted in.
+     */
+    goalScores: [{
+        goalID:         { type: mongoose.Schema.Types.ObjectId, ref: 'Goal', default: null },
+        criteriaName:   { type: String, required: true },   // goal title at snapshot time
+        description:    { type: String, default: "" },
+        weightage:      { type: Number, required: true },
+        maxScore:       { type: Number, required: true },
+        progress:       { type: Number, default: 0 },       // goal progress % at snapshot time
+        selfScore:      { type: Number, default: null },
+        selfRemark:     { type: String, default: "" },
+        managerScore:   { type: Number, default: null },
+        managerRemark:  { type: String, default: "" },
+        hrAdjustedScore:{ type: Number, default: null }
+    }],
+    /**
+     * Snapshot of AppraisalTemplate.goalWeightage at cycle activation, so a template
+     * edited mid-cycle can never retroactively change how an in-flight appraisal scores.
+     */
+    goalWeightage: { type: Number, default: 0, min: 0, max: 100 },
+
+    // ─── Peer / 360° Scores ─────────────────────────────────────────────────
+    /**
+     * AGGREGATE of every Submitted PeerReview row for this appraisal, recomputed by
+     * recomputePeerAggregate() whenever one is submitted, declined or deleted.
+     *
+     * Field shape mirrors kpiScores so computeWeightedScore() works on it unchanged —
+     * `peerScore` is the mean of the submitted reviewers' scores for that criterion, NOT
+     * any one reviewer's. Individual reviewer rows live in the PeerReview collection;
+     * this array exists so the appraisal screens need one read, and so the score survives
+     * as a frozen record of what the blend was computed from.
+     *
+     * Empty on every appraisal whose template has peerReview.enabled false — i.e. all
+     * pre-§5c data and every template that hasn't opted in.
+     */
+    peerScores: [{
+        criteriaName:    { type: String, required: true },
+        description:     { type: String, default: "" },
+        weightage:       { type: Number, required: true },
+        maxScore:        { type: Number, required: true },
+        peerScore:       { type: Number, default: null },   // mean across submitted reviewers
+        reviewCount:     { type: Number, default: 0 },      // how many reviewers scored this row
+        hrAdjustedScore: { type: Number, default: null }
+    }],
+    /** Weighted 0–100 across peerScores — the "peer half" of the final blend. */
+    peerRatingScore: { type: Number, default: null },
+    /**
+     * Snapshot of AppraisalTemplate.peerReview at cycle activation, so a template edited
+     * mid-cycle can never retroactively change how an in-flight appraisal scores or who
+     * can see reviewer names on it. Named *Config to keep it clearly distinct from the
+     * managerReview / hrReview blocks below, which hold review CONTENT.
+     */
+    peerReviewConfig: {
+        enabled:   { type: Boolean, default: false },
+        anonymous: { type: Boolean, default: true },
+        weightage: { type: Number, default: 0, min: 0, max: 100 }
+    },
+
     // ─── Self Assessment ─────────────────────────────────────────────────────
     selfAssessment: {
         overallRemark:  { type: String, default: "" },
@@ -95,9 +163,23 @@ const AppraisalSchema = new Schema({
         overallRemark:  { type: String, default: "" },
         strengths:      { type: String, default: "" },
         improvements:   { type: String, default: "" },
+        /**
+         * The manager's recommendation.
+         *
+         * The first four are what the review dialog has always actually sent; the enum
+         * listed only the last three, so every real submission has been storing an
+         * out-of-enum value since the screen was built. It never surfaced because
+         * HandleSubmitManagerReview uses a plain findByIdAndUpdate, and Mongoose skips
+         * validators on update unless asked — the first `runValidators: true` or `.save()`
+         * anywhere near this path would have started rejecting every manager review.
+         *
+         * Widened rather than swapped: the old values are kept so any legacy row that does
+         * hold one stays valid. "PIP" is the trigger the Performance Improvement Plan
+         * module keys off (§5e).
+         */
         recommendation: {
             type: String,
-            enum: ["Approve", "Reject", "Hold", ""],
+            enum: ["Increment", "No Increment", "Promotion", "PIP", "Approve", "Reject", "Hold", ""],
             default: ""
         },
         reviewedAt:     { type: Date, default: null }
@@ -117,6 +199,26 @@ const AppraisalSchema = new Schema({
     managerRatingScore: { type: Number, default: null },     // weighted avg of managerScores
     finalRatingScore:   { type: Number, default: null },     // HR-confirmed final score (0–100)
     finalGrade:         { type: String, default: "" },       // "A+", "A", "B", "C", "D"
+
+    // ─── Potential Rating — the 9-box grid's second axis ─────────────────────
+    /**
+     * Deliberately a FIXED 1–5 scale, unlike the template-configurable KPI ratingScale.
+     * The 9-box grid needs exactly three potential bands (1–2 Low, 3 Medium, 4–5 High);
+     * a per-template scale would make the grid mean something different in every org and
+     * make cross-org portfolio views meaningless.
+     *
+     * Potential never touches finalRatingScore — performance and potential are orthogonal
+     * axes by definition, and blending them collapses the grid back into one dimension.
+     *
+     * `hrPotentialRating` is HR's calibration override, mirroring how originalGrade /
+     * finalGrade already work for the performance axis. Effective potential is
+     * `hrPotentialRating ?? potentialRating`.
+     */
+    potentialRating:        { type: Number, default: null, min: 1, max: 5 },   // set by the manager
+    potentialRemark:        { type: String, default: "" },
+    hrPotentialRating:      { type: Number, default: null, min: 1, max: 5 },   // HR calibration override
+    /** Snapshot of AppraisalTemplate.potentialRatingEnabled at cycle activation. */
+    potentialRatingEnabled: { type: Boolean, default: false },
 
     // ─── Increment Details ────────────────────────────────────────────────────
     incrementType:   {
@@ -227,6 +329,7 @@ AppraisalSchema.index({ organizationID: 1, finalRatingScore: -1 })
 AppraisalSchema.index({ 'employeeSnapshot.departmentID': 1, appraisalCycleID: 1 })
 AppraisalSchema.index({ 'employeeSnapshot.reportingManagerID': 1, appraisalCycleID: 1 })
 AppraisalSchema.index({ appraisalCycleID: 1, status: 1 })
+AppraisalSchema.index({ appraisalCycleID: 1, potentialRating: 1 })  // 9-box grid report
 AppraisalSchema.index({ employeeID: 1, appraisalCycleID: 1 }, { unique: true })  // one per employee per cycle
 
 export const Appraisal = tenantModel('Appraisal', AppraisalSchema)

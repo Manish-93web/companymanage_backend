@@ -162,7 +162,7 @@ const verifyOneDatabase = async () => {
     else bad(`${unlinked.length} deputation(s) have no movementID`);
 
     // ── 6. The live-UI shim round-trips (§11) ────────────────────────────────
-    // `Saint.Hrms.Frontend` is the LIVE copy and still reads `toOrganizationID` /
+    // `DigitalBrandAI.Hrms.Frontend` is the LIVE copy and still reads `toOrganizationID` /
     // `salaryOrganizationID`. Phase 1 stores the ownership matrix instead and translates
     // at the controller boundary, so the shim has to reproduce what the embedded array
     // showed — exactly. A drift here is silently wrong data on a screen HR acts on.

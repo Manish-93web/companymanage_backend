@@ -25,6 +25,8 @@
     "verify:holiday-calendars": "node scripts/verifyHolidayCalendars.js",
     "verify:org-scope-pass3": "node scripts/verifyOrgScopePass3.js",
     "backfill:tenant-doc-masters": "node scripts/backfillTenantDocumentMasters.js",
+    "backfill:pii-encryption": "node scripts/backfillPiiEncryption.js",
+    "seed:manager-masked-fields": "node scripts/seedManagerMaskedFields.js",
     "dev": "nodemon index.js",
     "start": "node index.js",
     "seed:attendance": "node seed/seedAttendance.js",
@@ -41,9 +43,10 @@
   "engines": {
     "node": "20.x"
   },
-  "author": "SAINT",
+  "author": "DigitalBrandAI",
   "license": "MIT",
   "dependencies": {
+    "@azure/storage-blob": "^12.33.0",
     "adm-zip": "^0.5.18",
     "archiver": "^7.0.1",
     "axios": "^1.13.5",
@@ -53,6 +56,7 @@
     "cors": "^2.8.5",
     "dayjs": "^1.11.13",
     "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
     "express": "^4.21.1",
     "express-mongo-sanitize": "^2.2.0",
     "express-rate-limit": "^8.3.0",
@@ -80,8 +84,5 @@
     "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.1",
     "xlsx": "^0.18.5"
-  },
-  "allowScripts": {
-    "bcrypt@5.1.1": true
   }
 }

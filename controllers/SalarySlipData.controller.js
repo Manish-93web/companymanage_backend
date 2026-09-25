@@ -6,6 +6,8 @@ import { resolveInheritedOrgString } from '../utils/hierarchy.js';
 import { resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
 import { DEFAULT_SYSTEM_NOTE } from '../services/VariableResolver.service.js';
 import { buildPayslipLines } from '../utils/payslipLines.js';
+import { logAction } from '../utils/logger.js';
+import { fillDeputedHostFields } from '../utils/deputationVisibility.js';
 
 /**
  * Get salary slip data as JSON for frontend rendering
@@ -81,6 +83,7 @@ export const HandleGetSalarySlipData = async (req, res) => {
                 message: "Employee not found"
             });
         }
+        await fillDeputedHostFields([employee]);
 
         // Fetch employee's salary configuration
         const employeeSalary = await Salary.findOne({ employee: employeeId })
@@ -233,6 +236,16 @@ export const HandleGetSalarySlipData = async (req, res) => {
                 loanDetails:    on(cfg.show?.loanDetails),
             },
         };
+
+        // PII_SECURITY_HARDENING_PLAN.md — DigitalBrandAI gap accounting: log only the "someone else
+        // viewed this employee's salary/PAN/bank details" case, not every employee's routine
+        // self-view of their own payslip (that would be noise, same reasoning the reveal
+        // endpoint's Phase 3 note already applied — log the READ that actually matters).
+        if (requestingUser._id.toString() !== employeeId) {
+            logAction(req, "READ", "Salary", employeeId, "Employee",
+                { organizationID: employee.organizationID?._id }, { organizationID: employee.organizationID?._id },
+                `Viewed payslip data for ${employee.firstname || ""} ${employee.lastname || ""}`.trim())
+        }
 
         // console.log('Returning salary slip data:', JSON.stringify(slipData, null, 2));
 
@@ -388,10 +401,26 @@ export const HandleGetSalarySlipTemplates = async (req, res) => {
             // must be able to see that company's templates. Purely additive — an HR with no
             // grant resolves to just their own org, exactly as before.
             const grantedOrgIDs = (req.scopeOrganizationIDs || []).map(String);
+            const scopeOrgIds = [String(req.ORGID), ...grantedOrgIDs];
+            // A system-default row is further gated by `assignedOrganizationIDs` — same rule
+            // as templateReadDenial/buildLetterScopeFilter (utils/letterScope.js): empty (or
+            // absent) means unrestricted, non-empty means "published to specific companies
+            // only." Without this, an Admin restricting a template via TemplateEditorPage's
+            // "Assign to Organizations" picker had zero effect HERE — the org's own payslip
+            // dropdown (this endpoint) would keep showing it to every tenant regardless,
+            // even though the Template Library catalog page correctly hid it.
             query.$or = [
-                { organizationID: { $in: [String(req.ORGID), ...grantedOrgIDs] } },
-                { organizationID: null },
-                { isSystemDefault: true },
+                { organizationID: { $in: scopeOrgIds } },
+                {
+                    $and: [
+                        { $or: [{ isSystemDefault: true }, { organizationID: null }] },
+                        { $or: [
+                            { assignedOrganizationIDs: { $exists: false } },
+                            { assignedOrganizationIDs: { $size: 0 } },
+                            { assignedOrganizationIDs: { $in: scopeOrgIds } },
+                        ] },
+                    ],
+                },
             ];
         }
         const templates = await Template.find(query)

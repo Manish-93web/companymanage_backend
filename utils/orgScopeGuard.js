@@ -86,7 +86,7 @@ export const resolveListOrgIds = async (req, requestedOrgId) => {
  * guessing/enumerating its ObjectId (cross-tenant IDOR). Mirrors the descendant-scope
  * pattern already used in Resignation/Loan controllers.
  *
- *  - Admin (req.AdminId set, no req.ORGID)  → always allowed (Digital BrandAI super-admin, cross-tenant by design)
+ *  - Admin (req.AdminId set, no req.ORGID)  → always allowed (DigitalBrandAI super-admin, cross-tenant by design)
  *  - HR / org-scoped caller                 → allowed when docOrgId is within their own org
  *                                             subtree OR within any explicit scope grant's subtree
  *

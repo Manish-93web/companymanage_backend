@@ -101,7 +101,7 @@ const TAXC = {
 }
 
 // "Default Layout (Editable)" — mirrors the built-in React "Default Layout" view
-// (Saint.Hrms.Frontend/src/pages/Employees/SalarySlipPreview.jsx) so an org can keep
+// (DigitalBrandAI.Hrms.Frontend/src/pages/Employees/SalarySlipPreview.jsx) so an org can keep
 // exactly that look while gaining the ability to edit it (e.g. rename "Total Salary").
 //
 // The built-in view is Tailwind; these are its computed values, so the two layouts are

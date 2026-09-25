@@ -20,6 +20,7 @@ import { Employee }   from "../models/Employee.model.js"
 import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js"
 import { getDepartmentDescendantIds } from "../utils/hierarchyHelpers.js"
+import { fillDeputedHostFields } from "../utils/deputationVisibility.js"
 import { logAction } from "../utils/logger.js"
 import { computeEnrichedMonthlyAttendanceForEmployees, MONTHS } from "../utils/monthlyAttendanceReportEngine.js"
 
@@ -117,6 +118,7 @@ export const HandleGetMonthlyAttendanceReport = async (req, res) => {
             // month's LOP is computed live rather than read from payroll, false LOP).
             .select("firstname lastname empCode department designation organizationID weeklyOffs weeklyOffVersions joiningDate lastWorkingDay separationStatus leaveBalance compOffBalance attendanceTracking attendanceTrackingVersions weeklyOffEligibility")
             .lean();
+        await fillDeputedHostFields(employees);
 
         // ── Engine does the heavy lifting ────────────────────────────────────────
         const { results, holidaysMeta, totalDaysInMonth } =

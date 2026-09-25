@@ -28,6 +28,7 @@ const DEFAULT_ROLES = [
             'LEAVE_APPROVE',
             'ATTENDANCE_VIEW',
             'ATTENDANCE_REGULARIZE',
+            'SHIFT_MANAGE',
             'SHIFT_SWAP_APPROVE',
             'REIMBURSEMENT_APPROVE',
             'LOAN_APPROVE',
@@ -35,6 +36,10 @@ const DEFAULT_ROLES = [
             'APPRAISAL_VIEW',
             'APPRAISAL_MANAGE',
             'REPORTS_VIEW',
+            // Tier C module 1 (Docs/GRIEVANCE_MODULE_PLAN.md §5). GRIEVANCE_CONFIDENTIAL is
+            // deliberately NOT here — that one is granted per person (ICC membership), never
+            // bundled into a default role.
+            'GRIEVANCE_VIEW',
         ]
     },
     {
@@ -73,6 +78,10 @@ const DEFAULT_ROLES = [
             'DEPUTATION_VIEW',
             'DEPUTATION_MANAGE',
             'MOVEMENT_VIEW',
+            // GRIEVANCE_CONFIDENTIAL deliberately NOT here — per-person only, see the
+            // 'Team Manager' role's comment above.
+            'GRIEVANCE_VIEW',
+            'GRIEVANCE_MANAGE',
         ]
     },
     {
@@ -125,6 +134,10 @@ const DEFAULT_ROLES = [
             'DEPUTATION_MANAGE',
             'DEPUTATION_APPROVE',
             'MOVEMENT_VIEW',
+            // GRIEVANCE_CONFIDENTIAL deliberately NOT here — per-person only, see the
+            // 'Team Manager' role's comment above.
+            'GRIEVANCE_VIEW',
+            'GRIEVANCE_MANAGE',
         ]
     },
     {
@@ -141,6 +154,7 @@ const DEFAULT_ROLES = [
             'AUDIT_LOG_VIEW',
             'DEPUTATION_VIEW',
             'MOVEMENT_VIEW',
+            'GRIEVANCE_VIEW',
         ]
     }
 ];

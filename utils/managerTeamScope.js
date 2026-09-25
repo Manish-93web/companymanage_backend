@@ -1,6 +1,24 @@
 import { Employee } from "../models/Employee.model.js"
 import { Team } from "../models/Team.model.js"
+import { ApprovalDelegation } from "../models/ApprovalDelegation.model.js"
 import { hostManagedEmployeeIDs, resolveAssignment } from "./assignmentResolver.js"
+
+// Active delegators who have handed `delegateeID` approval authority for `type`
+// ('LEAVE'|'ATTENDANCE'|'WFH'|'EXPENSE') right now — an 'ALL' delegation always
+// matches too. Used by the legacy per-module approve/reject handlers (Leave,
+// Reimbursement, RegularizationRequest), which each hand-roll their own "is this
+// employee mine" check instead of calling resolveManagedEmployeeIDs above, so each
+// needs this unioned into its own team-membership query/check individually — see
+// Docs/APPROVAL_WORKFLOW_HOW_IT_WORKS.md for the full delegation wiring.
+export const getActiveDelegatorIDs = async (delegateeID, type) => {
+    if (!delegateeID) return []
+    const now = new Date()
+    const rows = await ApprovalDelegation.find({
+        delegateeID, isActive: true, startDate: { $lte: now }, endDate: { $gte: now },
+        delegationTypes: { $in: [type, 'ALL'] },
+    }).select('delegatorID').lean()
+    return rows.map(r => r.delegatorID)
+}
 
 // Resolve the full set of employees visible to a Manager.
 // Sources unioned:

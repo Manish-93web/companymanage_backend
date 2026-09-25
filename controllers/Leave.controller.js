@@ -1,6 +1,7 @@
 import { Employee } from "../models/Employee.model.js"
 import { HumanResources } from "../models/HR.model.js"
 import { Admin } from "../models/Admin.model.js"
+import { Organization } from "../models/Organization.model.js"
 import { Leave } from "../models/Leave.model.js"
 import { LeaveType } from "../models/LeaveType.model.js"
 import { getHolidaysAndWeeklyOffs } from "../utils/leaveDayContext.js"
@@ -20,6 +21,7 @@ import { checkAndCreateArrear, getLeaveMonths } from "../utils/arrearTrigger.js"
 import { resolveAssignment, resolveAssignmentsBulk, deputedInEmployeeIDs } from "../utils/assignmentResolver.js"
 import { annotateDeputationBadges } from "../utils/deputationVisibility.js"
 import { getEmployeeLeaveBalanceList } from "../utils/leaveBalanceList.js"
+import { sumAdjustments } from "../utils/leaveAdjustmentEngine.js"
 
 
 // ---------------------------------------------------------------------------
@@ -350,6 +352,11 @@ export const HandleCreateLeave = async (req, res) => {
             const ltOverride = planCtx.overrides.get(leaveTypeDoc._id?.toString()) || null
             const ltForCalc = applyPlanOverrideToLeaveType(leaveTypeDoc, ltOverride)
             const allocated = getEffectiveGrant(ltForCalc, balanceEntry, employee, { planOverride: ltOverride })
+            // F3 manual HR adjustments — must be included here too, since the employee-facing
+            // balance display (leaveBalanceList.js) already adds these in. Without this, an
+            // employee whose "remaining" shown on the Apply Leave screen relies on a manual
+            // adjustment gets a false "insufficient balance" rejection at submission.
+            const adjustmentDays = await sumAdjustments(targetEmployeeId, leaveType, leaveDate)
 
             const approvedLeaves = await Leave.find({
                 employee: targetEmployeeId,
@@ -363,7 +370,7 @@ export const HandleCreateLeave = async (req, res) => {
                 sum + Math.max(0, calculateLeaveDays(l.startdate, l.enddate, l.isHalfDay) - (l.lopDays || 0)), 0
             )
 
-            const currentBalance = Math.max(0, openingBalance + allocated - manualTaken - systemTaken - encashedDays)
+            const currentBalance = Math.max(0, openingBalance + allocated + adjustmentDays - manualTaken - systemTaken - encashedDays)
 
             if (currentBalance < daysRequested) {
                 // Check if this leave type has a setoff (fallback) type configured
@@ -380,6 +387,7 @@ export const HandleCreateLeave = async (req, res) => {
                     const setoffOverride2 = planCtx.overrides.get(setoffType._id?.toString()) || null
                     const setoffForCalc2 = applyPlanOverrideToLeaveType(setoffType, setoffOverride2)
                     const setoffAllocated = getEffectiveGrant(setoffForCalc2, setoffEntry, employee, { planOverride: setoffOverride2 })
+                    const setoffAdjustmentDays = await sumAdjustments(targetEmployeeId, setoffType._id, leaveDate)
 
                     const setoffApproved = await Leave.find({
                         employee: targetEmployeeId,
@@ -390,7 +398,7 @@ export const HandleCreateLeave = async (req, res) => {
                     const setoffSystemTaken = setoffApproved.reduce((sum, l) =>
                         sum + Math.max(0, calculateLeaveDays(l.startdate, l.enddate, l.isHalfDay) - (l.lopDays || 0)), 0
                     )
-                    const setoffBalance = Math.max(0, setoffOpening + setoffAllocated - setoffManual - setoffSystemTaken - setoffEncashed)
+                    const setoffBalance = Math.max(0, setoffOpening + setoffAllocated + setoffAdjustmentDays - setoffManual - setoffSystemTaken - setoffEncashed)
 
                     if (setoffBalance >= daysRequested) {
                         setoffCovers = true
@@ -577,6 +585,10 @@ export const HandleAllLeaves = async (req, res) => {
         // union and badge-annotation pass after this if/else read the NARROWED set, not the
         // caller's whole base scope.
         let orgFilterIDs = allowedOrgIDs;
+        // Populated only for Manager (see below) — the distinct set of orgs across the
+        // manager's own team, for the frontend's org-filter dropdown. Empty for HR/Admin,
+        // who already source their org picker from a separate full-hierarchy endpoint.
+        let teamOrganizations = [];
         if (req.Role === "Manager") {
             // Phase 2: routed through `resolveManagedEmployeeIDs` rather than an inline
             // reportingManagerIDs/matrixManagerIDs query, so a HOST manager's deputed-in
@@ -585,8 +597,31 @@ export const HandleAllLeaves = async (req, res) => {
             const { resolveManagedEmployeeIDs } = await import("../utils/managerTeamScope.js");
             const { allIDs, primarySet } = await resolveManagedEmployeeIDs(managerId);
             activeEmployees = await Employee.find({ _id: { $in: allIDs }, status: 'Active' })
-                .select("_id reportingManagerIDs matrixManagerIDs");
+                .select("_id reportingManagerIDs matrixManagerIDs organizationID");
             managedPrimarySet = primarySet;
+
+            // Distinct orgs across the FULL managed set, computed BEFORE the organizationID
+            // narrowing below — so the dropdown's own option list never shrinks to just
+            // whichever org is currently selected.
+            const distinctOrgIds = [...new Set(activeEmployees.map(e => e.organizationID?.toString()).filter(Boolean))];
+            if (distinctOrgIds.length > 0) {
+                teamOrganizations = await Organization.find({ _id: { $in: distinctOrgIds } }).select("name parentOrganization").lean();
+            }
+
+            // Explicit organizationID narrowing — mirrors the HR/Admin branch's own handling
+            // below so a cross-org manager (subordinates spanning multiple companies) can
+            // filter down. Narrowing only ever shrinks `activeEmployees`, which already came
+            // from resolveManagedEmployeeIDs — picking an org this manager has no subordinate
+            // in just yields zero rows, never wider visibility.
+            const qOrgID = req.query.organizationID;
+            if (qOrgID && qOrgID !== "all") {
+                const [descendantIds, ancestorIds] = await Promise.all([
+                    fetchDescendantOrganizationIds(qOrgID),
+                    fetchAncestorOrganizationIds(qOrgID),
+                ]);
+                const allowedOrgSet = new Set([qOrgID, ...descendantIds, ...ancestorIds].map(id => id.toString()));
+                activeEmployees = activeEmployees.filter(e => allowedOrgSet.has(e.organizationID?.toString()));
+            }
         } else {
             // HR/Admin: scoped to own org + descendants. Admin has neither req.ORGID nor
             // scopeOrganizationIDs, so resolveScopedOrgIds() returns an EMPTY Set for them —
@@ -796,7 +831,7 @@ export const HandleAllLeaves = async (req, res) => {
             }))
             : leavesDocs;
 
-        return res.status(200).json({ success: true, message: "All leave records retrieved successfully", data: leaves, approvalHistoryIncluded: true, pagination })
+        return res.status(200).json({ success: true, message: "All leave records retrieved successfully", data: leaves, approvalHistoryIncluded: true, pagination, teamOrganizations })
     } catch (error) {
         console.error("Error in HandleAllLeaves:", error);
         return res.status(500).json({ success: false, message: "Internal server error", error: error.message })
@@ -924,8 +959,13 @@ export const HandleUpdateLeavebyHR = async (req, res) => {
         } else if (req.Role === "Manager") {
             // Manager can approve ONLY primary subordinates — matrix reports are read-only.
             // Subordinate match authorises access regardless of org (cross-org policy).
+            // Also includes any manager who has an active LEAVE/ALL Approval Delegation
+            // naming this manager as delegatee — same reportingManagerIDs-only scope as the
+            // caller's own, just applied to the delegator instead (see getActiveDelegatorIDs).
             const managerId = req.EMid || req.userId;
-            const primarySubs = await Employee.find({ reportingManagerIDs: managerId }).select("_id");
+            const { getActiveDelegatorIDs } = await import("../utils/managerTeamScope.js");
+            const delegatorIDs = await getActiveDelegatorIDs(managerId, 'LEAVE');
+            const primarySubs = await Employee.find({ reportingManagerIDs: { $in: [managerId, ...delegatorIDs] } }).select("_id");
             const primarySubIds = primarySubs.map(m => m._id);
             if (primarySubIds.length === 0) {
                 return res.status(403).json({ success: false, message: "You have no primary subordinates to approve leaves for." });
@@ -1007,7 +1047,17 @@ export const HandleUpdateLeavebyHR = async (req, res) => {
 
         const oldLogData = leave.toObject();
 
-        if (req.Role !== "Admin" && req.Role !== "Manager") {
+        // Gated on the TOKEN, not on req.Role (= the structural Employee.role field). This
+        // used to read `req.Role !== "Admin" && req.Role !== "Manager"`, so an Employee-token
+        // caller whose role was anything but the literal "Manager" had their EMPLOYEE _id
+        // looked up in the HumanResources collection — which of course misses, returning a
+        // misleading 404 "HR not found". A genuine reporting manager whose Employee.role is
+        // "Employee"/"Admin" (a display-only value, see empAuthRole in UnifiedAuth) was
+        // therefore hard-blocked from approving their own team's leave, as was any employee
+        // legitimately granted LEAVE_APPROVE via RBAC — even though this route's own
+        // authorize("LEAVE_APPROVE") had already admitted them. Only an HR token needs its
+        // HumanResources record verified.
+        if (req.HRid) {
             const HR = await HumanResources.findById(finalHRID)
             if (!HR) {
                 return res.status(404).json({ success: false, message: "HR not found" })
@@ -1060,6 +1110,48 @@ export const HandleUpdateLeavebyHR = async (req, res) => {
         // is WorkingHours.leaveApprovalMode (see utils/leaveStatus.js).
         const managerApprovalIsFinal = (await WorkingHours.getActiveConfig(orgID))?.leaveApprovalMode === "ManagerApproval"
 
+        // Which approval TIER is the caller acting at? `req.Role` here is the Employee token's
+        // EMrole, i.e. the structural `Employee.role` field — which is NOT the source of truth
+        // for who can approve (that's RBAC / reportingManagerIDs). A real reporting manager
+        // whose Employee.role happens to be "Employee" therefore used to fall through to the
+        // HR branch below and finalize the leave outright, skipping the "Manager Approved"
+        // tier the org configured — and got stamped approvedByType:"HumanResources" with an
+        // Employee _id, which breaks the refPath populate. Purely additive: role "Manager"
+        // still counts, we just also recognise an actual primary-manager relationship.
+        // (An HR/Admin token can never reach this — those set req.Role to "HR-*"/"Admin".)
+        let actingAsManager = req.Role === "Manager"
+        if (!actingAsManager && req.EMid && !req.HRid && !req.AdminId) {
+            const { resolveManagedEmployeeIDs } = await import("../utils/managerTeamScope.js");
+            const { primarySet } = await resolveManagedEmployeeIDs(req.EMid);
+            actingAsManager = primarySet.has(leave.employee.toString());
+        }
+
+        // Acting on a leave that is ALREADY "Manager Approved" is by definition a tier-2
+        // action, so the manager conversion below must not apply — it would recompute the
+        // same "Manager Approved" value, leaving the request unchanged while the UI reports
+        // "Approved", and the row would return to the inbox forever with no way to clear it.
+        //
+        // Who may take that tier-2 action is the org-level LEAVE_APPROVE permission, NOT the
+        // reporting line: plenty of real managers hold both hats (checked against live data —
+        // e.g. a Manager who also carries LEAVE_APPROVE across their org), and blocking them
+        // outright would just move the un-clearable queue rather than fix it. A manager who
+        // holds no such permission still cannot self-finalize what they signed off, so the
+        // two-tier intent of leaveApprovalMode:"FinalApproval" is preserved.
+        // Rejecting stays allowed for everyone (ALLOWED_TRANSITIONS permits it).
+        if (actingAsManager && previousStatus === "Manager Approved" && finalStatus !== "Rejected" && !managerApprovalIsFinal) {
+            const { PermissionAssignment } = await import("../models/PermissionAssignment.model.js");
+            const assignment = await PermissionAssignment
+                .findOne({ user: req.EMid || req.userId, userModel: "Employee", isActive: true })
+                .select("flattenedPermissions").lean();
+            if (!(assignment?.flattenedPermissions || []).includes("LEAVE_APPROVE")) {
+                return res.status(400).json({
+                    success: false,
+                    message: "You have already approved this leave. It is now awaiting final HR/Admin approval."
+                })
+            }
+            actingAsManager = false   // finalize this call at the HR tier
+        }
+
         // ── Multi-level approval: determine effective new status ───────────────
         // Manager Approves  → "Approved" if org's leaveApprovalMode is ManagerApproval (final),
         //                      else "Manager Approved" (awaits HR confirmation)
@@ -1067,7 +1159,7 @@ export const HandleUpdateLeavebyHR = async (req, res) => {
         // Admin always → "Approved" regardless of prior stage
         // Any role rejects → "Rejected"
         let effectiveStatus = finalStatus
-        if (req.Role === "Manager" && (finalStatus === "Approved" || finalStatus === "Manager Approved")) {
+        if (actingAsManager && (finalStatus === "Approved" || finalStatus === "Manager Approved")) {
             effectiveStatus = managerApprovalIsFinal ? "Approved" : "Manager Approved"
         } else if (finalStatus === "Approved") {
             // HR / Admin — always finalizes
@@ -1088,8 +1180,17 @@ export const HandleUpdateLeavebyHR = async (req, res) => {
         }
 
         // Determine approver role type for schema
-        const approverRoleType = req.Role === "Admin" ? "Admin" : req.Role === "Manager" ? "Manager" : "HumanResources"
-        const approverStage    = req.Role === "Admin" ? "Admin" : req.Role === "Manager" ? "Manager" : "HR"
+        // Which COLLECTION finalHRID actually lives in — driven by the token, not by the
+        // structural Employee.role. An Employee-token approver is always an Employee document
+        // whether or not their role field says "Manager" ("Manager" is this schema's label for
+        // the Employee collection — see the lookup below and approvalHistory's own enum).
+        // Previously this read req.Role, so a real manager whose role was "Employee"/"Admin"
+        // got stamped "HumanResources" with an Employee _id, which breaks the refPath populate.
+        const approverRoleType = req.AdminId ? "Admin" : req.HRid ? "HumanResources" : "Manager"
+        // Which TIER the action was recorded at — deliberately separate from the collection
+        // above, because a manager who also holds LEAVE_APPROVE acts at the HR tier on the
+        // second pass (see the tier-2 branch above, which clears actingAsManager).
+        const approverStage    = req.AdminId ? "Admin" : actingAsManager ? "Manager" : "HR"
 
         // Resolve approver display name — the bulk path and the workflow path
         // both store this on the leave; the single-approval path was skipping
@@ -1239,6 +1340,12 @@ export const HandleEditApprovedLeave = async (req, res) => {
             return res.status(400).json({ success: false, message: "leaveID is required" });
         }
 
+        // Employee self-service: reached only via /employee-edit-approved-leave
+        // (VerifyEmployeeToken, no LEAVE_APPROVE gate). Manager is also authenticated via an
+        // Employee token but is caught by the "Manager" branch below first, so this only ever
+        // matches a plain employee acting on their own leave.
+        const isEmployeeSelfEdit = req.userType === "Employee" && req.Role !== "Manager" && req.Role !== "Admin";
+
         let query;
         if (req.Role === "Admin") {
             query = { _id: leaveID };
@@ -1251,6 +1358,8 @@ export const HandleEditApprovedLeave = async (req, res) => {
                 return res.status(403).json({ success: false, message: "You have no primary subordinates." });
             }
             query = { _id: leaveID, employee: { $in: teamMemberIds } };
+        } else if (isEmployeeSelfEdit) {
+            query = { _id: leaveID, employee: req.userId };
         } else {
             // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
             const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
@@ -1272,16 +1381,49 @@ export const HandleEditApprovedLeave = async (req, res) => {
             return res.status(404).json({ success: false, message: "Employee not found" });
         }
 
-        const finalDurationType = durationType || leave.durationType;
-        const finalIsHalfDay = finalDurationType === "Half Day";
-        const finalHalfDaySession = finalIsHalfDay ? (halfDaySession || leave.halfDaySession || "First Half") : undefined;
+        let finalDurationType = durationType || leave.durationType;
+        let finalIsHalfDay = finalDurationType === "Half Day";
+        let finalHalfDaySession = finalIsHalfDay ? (halfDaySession || leave.halfDaySession || "First Half") : undefined;
+        let finalStartdate = startdate ? new Date(startdate) : leave.startdate;
+        let finalEnddate = enddate ? new Date(enddate) : leave.enddate;
+
+        if (isEmployeeSelfEdit) {
+            // Self-service is locked to ONE operation: shortening the end date of your own
+            // ongoing/upcoming multi-day leave (the "returned early" case). Everything else
+            // (start date, duration type, lengthening) still requires HR/Manager.
+            // Fall back to inferring "Multiple Days" for records that predate the durationType
+            // field (same inference EmployeeUpdateLeaveDialogBox uses on the frontend), so this
+            // never rejects a leave the UI already decided to show the Shorten action for.
+            const isMultiDayLeave = leave.durationType
+                ? leave.durationType === "Multiple Days"
+                : (!leave.isHalfDay && new Date(leave.startdate).getTime() !== new Date(leave.enddate).getTime());
+            if (!isMultiDayLeave) {
+                return res.status(400).json({ success: false, message: "Only multi-day leaves can be shortened this way. Contact HR or your Manager for other changes." });
+            }
+            if (!enddate) {
+                return res.status(400).json({ success: false, message: "enddate is required" });
+            }
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            if (new Date(leave.enddate) < today) {
+                return res.status(400).json({ success: false, message: "This leave has already been completed. Contact HR for corrections." });
+            }
+            finalDurationType = leave.durationType;
+            finalIsHalfDay = false;
+            finalHalfDaySession = undefined;
+            finalStartdate = leave.startdate;
+            finalEnddate = new Date(enddate);
+            if (finalEnddate >= new Date(leave.enddate)) {
+                return res.status(400).json({ success: false, message: "New end date must be earlier than the current end date." });
+            }
+            if (finalEnddate < new Date(leave.startdate)) {
+                return res.status(400).json({ success: false, message: "New end date cannot be before the leave's start date." });
+            }
+        }
 
         if (finalIsHalfDay && !finalHalfDaySession) {
             return res.status(400).json({ success: false, message: "Session (First/Second Half) is required for Half Day leave" });
         }
-
-        const finalStartdate = startdate ? new Date(startdate) : leave.startdate;
-        const finalEnddate = enddate ? new Date(enddate) : leave.enddate;
 
         const orgID = leave.organizationID || employee.organizationID;
         const leaveTypeDoc = leave.leaveType;
@@ -1362,7 +1504,7 @@ export const HandleEditApprovedLeave = async (req, res) => {
         }
 
         logAction(req, "UPDATE", "Leave", leave._id, "Leave", oldLeaveSnapshot, leave.toObject(),
-            `Approved leave edited (duration/dates) by ${req.Role}`);
+            `Approved leave edited (duration/dates) by ${req.Role || req.userType}`);
 
         return res.status(200).json({ success: true, message: "Leave updated successfully", data: leave });
     } catch (error) {
@@ -1517,6 +1659,18 @@ export const HandleDeleteLeave = async (req, res) => {
         let query;
         if (req.Role === "Admin") {
             query = { _id: leaveID };
+        } else if (req.Role === "Manager") {
+            // Same primary-subordinate scoping HandleEditApprovedLeave/HandleUpdateLeavebyHR
+            // already use. Without this branch a Manager fell through to the generic org-scope
+            // query below, then got 403'd anyway by the ownership check further down (which
+            // treats every Employee-type caller as self-only) — so a Manager deleting a
+            // subordinate's leave was simply broken, not overly permissive.
+            const teamMembers = await Employee.find({ reportingManagerIDs: req.EMid || req.userId }).select("_id");
+            const teamMemberIds = teamMembers.map(m => m._id);
+            if (teamMemberIds.length === 0) {
+                return res.status(403).json({ success: false, message: "You have no primary subordinates." });
+            }
+            query = { _id: leaveID, employee: { $in: teamMemberIds } };
         } else {
             // Own tree ∪ explicit multi-org grant — see resolveScopedOrgIds.
             const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];
@@ -1528,23 +1682,31 @@ export const HandleDeleteLeave = async (req, res) => {
             return res.status(404).json({ success: false, message: "Leave record not found" });
         }
 
-        if (req.userType === "Employee" && leave.employee.toString() !== req.userId.toString()) {
+        // Manager is authenticated via an Employee token too, but is already scoped to primary
+        // subordinates by the query above — this self-only check is only meant for a genuine
+        // employee acting on their own leave.
+        if (req.userType === "Employee" && req.Role !== "Manager" && leave.employee.toString() !== req.userId.toString()) {
             return res.status(403).json({ success: false, message: "You are not authorized to delete this leave request" });
         }
 
-        // Employees cannot delete an approved leave that has already been taken
+        // Nobody — Employee, Manager, HR or Admin — may fully delete an Approved leave that has
+        // already started. A full delete restores its ENTIRE day count, which would wrongly
+        // re-credit days already taken for an ongoing/completed leave. The safe operation for an
+        // in-progress leave is shortening it (see HandleEditApprovedLeave / the employee
+        // self-service "shorten" endpoint), not deleting it outright.
         const today = new Date();
         today.setHours(0, 0, 0, 0);
-        const leaveAlreadyTaken = leave.status === "Approved" && new Date(leave.enddate) < today;
+        const leaveAlreadyStarted = leave.status === "Approved" && new Date(leave.startdate) <= today;
 
-        if (req.userType === "Employee" && leaveAlreadyTaken) {
-            return res.status(403).json({ success: false, message: "You cannot delete a leave that has already been taken" });
+        if (leaveAlreadyStarted) {
+            return res.status(400).json({ success: false, message: "This leave has already started and cannot be deleted outright, since that would incorrectly restore days already taken. Use 'Edit Approved Leave' to shorten the remaining days instead." });
         }
 
         const employee = await Employee.findById(leave.employee);
 
-        // Only restore balance if the leave hasn't already been taken (future/ongoing approved leave)
-        if (leave.status === "Approved" && employee && !leaveAlreadyTaken) {
+        // The guard above guarantees any remaining Approved leave here hasn't started yet, so
+        // the full day count is still unconsumed — a full balance restore is always safe.
+        if (leave.status === "Approved" && employee) {
             const leaveTypeDoc = await LeaveType.findById(leave.leaveType).lean();
             const orgID = leave.organizationID || employee.organizationID;
             const { holidays, employeeSource, orgSource, sandwichRuleEnabled } = await getHolidaysAndWeeklyOffs(orgID, leave.startdate, leave.enddate, employee);
@@ -1624,7 +1786,7 @@ export const HandleGetEmployeeLeaves = async (req, res) => {
         const totalCount = await Leave.countDocuments(finalFilter)
 
         const leaves = await Leave.find(finalFilter)
-            .select("title reason startdate enddate status createdAt updatedAt approvedby approvedByName remark leaveType isHalfDay originalLeaveTypeID lopDays")
+            .select("title reason startdate enddate status createdAt updatedAt approvedby approvedByName remark leaveType isHalfDay durationType originalLeaveTypeID lopDays")
             .populate("leaveType", "name description maxDays isHalfDay")
             .populate("originalLeaveTypeID", "name")
             .sort(sortOptions)
@@ -2120,6 +2282,23 @@ export const HandleBulkUpdateLeaves = async (req, res) => {
 
         const approverId = req.HRid || req.AdminId || req.EMid || req.userId;
 
+        // Legacy (non-workflow) two-tier approval — same Manager→HR/Admin distinction
+        // HandleUpdateLeavebyHR makes. Without this, a Manager bulk-approving here (including
+        // the single-row "quick approve" button, which calls this same endpoint with a
+        // one-item array) always finalized straight to "Approved", silently bypassing the
+        // org's configured leaveApprovalMode:'FinalApproval' second sign-off requirement —
+        // the exact same request approved via the Approval Inbox correctly stopped at
+        // "Manager Approved". Resolved once here (not per-leave) since it only depends on
+        // the caller, not the leave being acted on.
+        const isManagerCaller = req.Role === "Manager";
+        let managerHoldsLeaveApprove = false;
+        if (isManagerCaller) {
+            const assignment = await PermissionAssignment
+                .findOne({ user: req.EMid || req.userId, userModel: "Employee", isActive: true })
+                .select("flattenedPermissions").lean();
+            managerHoldsLeaveApprove = (assignment?.flattenedPermissions || []).includes("LEAVE_APPROVE");
+        }
+
         // Resolve approver display name once for all leaves in batch
         let approverDisplayName = "";
         try {
@@ -2240,19 +2419,39 @@ export const HandleBulkUpdateLeaves = async (req, res) => {
                     results.push({ leaveID, success: false, message: `Cannot ${status.toLowerCase()} a "${previousStatus}" leave` }); continue;
                 }
 
-                // Apply the balance effect (deduct on Approved / restore on reject-of-approved) — shared core.
-                const balanceResult = await applyLeaveBalanceTransition(leave, leaveTypeDoc, employee, orgID, daysRequested, status, previousStatus);
+                // Same tier-2 gate as HandleUpdateLeavebyHR: a plain Manager (no org-wide
+                // LEAVE_APPROVE) acting on a leave already at "Manager Approved" is trying to
+                // finalize a decision that isn't theirs to make — that belongs to whoever holds
+                // LEAVE_APPROVE for the org.
+                const managerApprovalIsFinal = (await WorkingHours.getActiveConfig(orgID))?.leaveApprovalMode === "ManagerApproval";
+                if (isManagerCaller && previousStatus === "Manager Approved" && status !== "Rejected" && !managerApprovalIsFinal && !managerHoldsLeaveApprove) {
+                    results.push({ leaveID, success: false, message: "You have already approved this leave. It is now awaiting final HR/Admin approval." });
+                    continue;
+                }
+                // A Manager who also holds LEAVE_APPROVE finalizing a "Manager Approved" leave
+                // acts at the HR tier for THIS call, same as the single-approval path.
+                const actingAsManager = isManagerCaller && !(previousStatus === "Manager Approved" && managerHoldsLeaveApprove);
+
+                let effectiveStatus = status;
+                if (actingAsManager && status === "Approved") {
+                    effectiveStatus = managerApprovalIsFinal ? "Approved" : "Manager Approved";
+                }
+
+                // Apply the balance effect (deduct on final Approved / restore on reject-of-approved) —
+                // shared core. Must use effectiveStatus: a Manager-tier "Manager Approved" outcome
+                // has no balance effect yet, same as the single-approval path.
+                const balanceResult = await applyLeaveBalanceTransition(leave, leaveTypeDoc, employee, orgID, daysRequested, effectiveStatus, previousStatus);
                 if (!balanceResult.ok) { results.push({ leaveID, success: false, message: balanceResult.message }); continue; }
 
-                leave.status = status;
+                leave.status = effectiveStatus;
                 leave.approvedby = approverId;
                 leave.approvedByType = req.Role === "Admin" ? "Admin" : req.Role === "Manager" ? "Manager" : "HumanResources";
                 leave.approvedByName = approverDisplayName;
-                leave.remark = status === "Rejected" ? remark.trim() : "";
+                leave.remark = effectiveStatus === "Rejected" ? remark.trim() : (leave.remark || "");
                 await leave.save();
 
                 // ── Arrear Trigger: if leave affects a locked salary month, flag arrear ──
-                if (status === "Approved" || (status === "Rejected" && previousStatus === "Approved")) {
+                if (effectiveStatus === "Approved" || (effectiveStatus === "Rejected" && previousStatus === "Approved")) {
                     try {
                         const leaveMonths = getLeaveMonths(leave.startdate, leave.enddate);
                         const createdByModelType = req.AdminId ? 'Admin' : req.HRid ? 'HumanResources' : 'Employee';
@@ -2275,7 +2474,7 @@ export const HandleBulkUpdateLeaves = async (req, res) => {
                 try {
                     const ltName = leaveTypeDoc?.name || "Leave";
                     const dateRange = `${new Date(leave.startdate).toLocaleDateString('en-IN')} - ${new Date(leave.enddate).toLocaleDateString('en-IN')}`;
-                    if (status === "Approved") {
+                    if (effectiveStatus === "Approved") {
                         await NotificationService.emit({
                             type: "leaveApproved", orgID,
                             title: "Leave Approved",
@@ -2284,7 +2483,7 @@ export const HandleBulkUpdateLeaves = async (req, res) => {
                             link: "/leaves", relatedModel: "Leave", relatedId: leave._id,
                             whatsapp: { event: "leaveApproved", ctx: { name: employee.firstname, leaveType: ltName, dateRange, approver: approverLabel } },
                         });
-                    } else if (status === "Rejected") {
+                    } else if (effectiveStatus === "Rejected") {
                         await NotificationService.emit({
                             type: "leaveRejected", orgID,
                             title: "Leave Rejected",
@@ -2293,10 +2492,22 @@ export const HandleBulkUpdateLeaves = async (req, res) => {
                             link: "/leaves", relatedModel: "Leave", relatedId: leave._id,
                             whatsapp: { event: "leaveRejected", ctx: { name: employee.firstname, leaveType: ltName, dateRange, approver: approverLabel, reason: remark?.trim() || "Not specified" } },
                         });
+                    } else if (effectiveStatus === "Manager Approved") {
+                        // First-level sign-off only — mirrors HandleUpdateLeavebyHR's own
+                        // "Manager Approved" notification, so the employee isn't wrongly told
+                        // "approved" when a second, final HR/Admin sign-off is still required.
+                        await NotificationService.emit({
+                            type: "leaveApproved", orgID,
+                            title: "Leave: Manager Approved",
+                            body: `Your ${ltName} has been approved by manager. Awaiting HR final approval.`,
+                            recipients: [{ user: leave.employee._id || leave.employee }],
+                            link: "/leaves", relatedModel: "Leave", relatedId: leave._id,
+                            whatsapp: { event: "leaveManagerApproved", ctx: { name: employee.firstname, leaveType: ltName, dateRange, manager: approverLabel } },
+                        });
                     }
                 } catch (_) { /* non-fatal */ }
 
-                results.push({ leaveID, success: true, status });
+                results.push({ leaveID, success: true, status: effectiveStatus });
             } catch (err) {
                 results.push({ leaveID, success: false, message: err.message });
             }

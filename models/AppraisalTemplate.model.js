@@ -44,6 +44,65 @@ const AppraisalTemplateSchema = new Schema({
         maxScore: { type: Number, required: true }                         // max score for this KPI
     }],
     /**
+     * How much of the final rating score comes from the employee's own GOALS
+     * (Goal model) rather than the template criteria above.
+     *
+     * 0 (the default) means goals never touch the score — every existing template and
+     * every in-flight cycle behaves exactly as it did before Phase B, with no migration.
+     * Above 0:  final = criteria × (100 − goalWeightage)%  +  goals × goalWeightage%.
+     * See Docs/APPRAISAL_MODULE_ROADMAP.md §5b.
+     */
+    goalWeightage: {
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 100
+    },
+    /**
+     * 360° / peer review configuration (roadmap gap #3, §5c).
+     *
+     * `enabled` and `weightage` are deliberately SEPARATE switches: collecting peer input
+     * purely qualitatively — visible on the review, not folded into the number — is a
+     * common and legitimate way to run 360°, and the most common way to start. Turning
+     * `enabled` on with `weightage` 0 does exactly that.
+     *
+     * `anonymous` hides the reviewer's identity from the SUBJECT and their MANAGER.
+     * HR/Admin always see it: they need identity to spot collusion or abuse, and they are
+     * the process owner. Contrast ContinuousFeedback's `Private`, which hides from HR too —
+     * that protects the author's own notes, this protects the reviewer from the reviewee.
+     */
+    peerReview: {
+        enabled:   { type: Boolean, default: false },
+        anonymous: { type: Boolean, default: true },
+        weightage: { type: Number, default: 0, min: 0, max: 100 }
+    },
+    /**
+     * Optional separate question set for peer reviewers. Empty (the default) means peers
+     * rate the same `criteria` above.
+     *
+     * Worth setting in practice: a peer usually cannot judge "Revenue target achieved" but
+     * can judge "Collaboration" — asking them the manager's questions produces noise.
+     * Same shape as `criteria`, and snapshotted per reviewer at nomination time.
+     */
+    peerCriteria: [{
+        name: { type: String, required: true, trim: true },
+        description: { type: String, default: "" },
+        weightage: { type: Number, required: true, min: 1, max: 100 },
+        maxScore: { type: Number, required: true }
+    }],
+    /**
+     * Enables the manager's "potential" rating (1–5) on their review, which is the second
+     * axis of the 9-box grid (roadmap gap #5, §5d). Off by default so orgs that don't run
+     * 9-box never see an unexplained extra field in the review dialog.
+     *
+     * Potential does NOT affect the rating score — it is a separate axis by definition;
+     * folding it into performance would collapse the grid back to one dimension.
+     */
+    potentialRatingEnabled: {
+        type: Boolean,
+        default: false
+    },
+    /**
      * Increment rules — maps final weighted score (0–100) to grade + increment.
      * Evaluated after HR approves.
      */

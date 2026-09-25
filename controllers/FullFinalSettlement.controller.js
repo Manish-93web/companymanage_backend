@@ -1,6 +1,7 @@
 import { FullFinalSettlement } from '../models/FullFinalSettlement.model.js';
 import { Employee } from '../models/Employee.model.js';
 import { Resignation } from '../models/Resignation.model.js';
+import { AssetAssignment } from '../models/AssetAssignment.model.js';
 import { guardOrgScope, resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
 import { logAction } from '../utils/logger.js';
 import { calculateAndSaveFFS } from '../utils/ffsEngine.js';
@@ -71,7 +72,33 @@ export const HandleGetFFSByResignation = async (req, res) => {
         if (!ffs) return res.status(404).json({ success: false, message: 'F&F Settlement not found' });
         if (!(await guardOrgScope(req, res, ffs.organizationID))) return;
 
-        return res.status(200).json({ success: true, data: ffs });
+        // GRIEVANCE_MODULE_PLAN.md §8 — an ADVISORY only, same non-blocking pattern this
+        // file's own `employeeAcknowledgedAt` uses: a count HR should know before Mark Paid,
+        // never a gate on it (that gate already lives one step earlier, at Relieve, per the
+        // exit-checklist's own hard block — this is deliberately NOT a second one). Counts
+        // BOTH directions: cases the leaver raised (still their own open concern) and cases
+        // naming them as the subject (`againstEmployee`, still under investigation) — either
+        // is worth a human glance before the final payout.
+        let openGrievanceCount = 0
+        try {
+            const { Grievance } = await import('../models/Grievance.model.js')
+            const grievanceMatch = {
+                organizationID: ffs.organizationID,
+                status: { $nin: ['resolved', 'closed', 'withdrawn'] },
+                $or: [{ raisedForEmployee: ffs.employee?._id || ffs.employee }, { againstEmployee: ffs.employee?._id || ffs.employee }],
+            }
+            // Same entitlement rule /list applies to its own confidentialHidden count (§4.3) —
+            // this is only a NUMBER (never names/details), but a POSH-class case's mere
+            // existence is still not this viewer's to see unless they hold the key or are Admin.
+            const entitled = !!req.AdminId || (req.userPermissions || []).includes('GRIEVANCE_CONFIDENTIAL')
+            if (!entitled) grievanceMatch.isConfidential = { $ne: true }
+            openGrievanceCount = await Grievance.countDocuments(grievanceMatch)
+        } catch { /* advisory only — never fail the F&F fetch over it */ }
+
+        const payload = ffs.toObject()
+        payload.openGrievanceCount = openGrievanceCount
+
+        return res.status(200).json({ success: true, data: payload });
     } catch (error) {
         return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
     }
@@ -180,6 +207,19 @@ export const HandleApproveFFS = async (req, res) => {
 
         logAction(req, 'UPDATE', 'FullFinalSettlement', ffs._id, 'FullFinalSettlement',
             { status: 'Pending-Approval' }, { status: 'Approved' }, 'F&F approved');
+
+        // Approval IS the PAYROLL_*-permissioned acceptance §A4.3 requires — consume exactly
+        // the pending recoveries THIS settlement's deductions were built from (not every
+        // currently-pending recovery for the employee, which could include ones opened after
+        // this draft was calculated). Non-fatal: an asset-side failure must not un-approve F&F.
+        if (ffs.assetRecoveryAssignmentIDs?.length) {
+            try {
+                await AssetAssignment.updateMany(
+                    { _id: { $in: ffs.assetRecoveryAssignmentIDs }, recoveryStatus: 'pending' },
+                    { $set: { recoveryStatus: 'recovered_ffs', recoveryRef: String(ffs._id) } }
+                );
+            } catch (_) { /* non-fatal — F&F approval must still succeed */ }
+        }
 
         return res.status(200).json({ success: true, message: 'F&F approved', data: ffs });
     } catch (error) {

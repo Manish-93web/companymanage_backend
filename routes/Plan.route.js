@@ -7,7 +7,7 @@ import { VerifyAdminToken } from '../middlewares/Auth.middleware.js';
 
 const router = express.Router();
 
-// Digital BrandAI super-admin only — the subscription plan catalog (features, quotas, tiers).
+// DigitalBrandAI super-admin only — the subscription plan catalog (features, quotas, tiers).
 router.use(VerifyAdminToken);
 
 router.get('/registry', HandleGetPlanRegistry);

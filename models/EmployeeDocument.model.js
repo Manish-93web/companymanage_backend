@@ -5,9 +5,9 @@ import { tenantModel } from '../utils/modelRegistry.js';
  * EmployeeDocument — an employee's KYC / statutory / education / experience document.
  *
  * The file itself is stored through the unified secure-upload stack (utils/fileStore.js —
- * local disk storage), under category "employee-docs" namespaced per employee. `fileUrl`
- * holds the stored REFERENCE ("/uploads/employee-docs/…"), which is served ONLY through
- * the authenticated GET /api/v1/secure-file route (never public).
+ * Azure Blob in prod, disk fallback in dev), under category "employee-docs" namespaced per
+ * employee. `fileUrl` holds the stored REFERENCE ("azure:<key>" or "/uploads/employee-docs/…"),
+ * which is served ONLY through the authenticated GET /api/v1/secure-file route (never public).
  *
  * Powers the Employee Master Report's per-employee Documents panel: upload → verify → expiry
  * alerts. HR/Admin manage any employee in their org tree; an employee may upload/view their OWN

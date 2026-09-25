@@ -84,6 +84,21 @@ const LogSchema = new Schema({
             "SalaryRevision", "BulkSalaryOnboard", "SalaryCalculation",
             "ShiftSwapGroup", "ShiftSwapRequest", "TaxConfig", "Team", "Tenant",
             "IncentiveType",
+            // Performance module Phase B (Docs/APPRAISAL_MODULE_ROADMAP.md §5b) —
+            // per-employee goals + continuous feedback / 1:1s.
+            "Goal", "ContinuousFeedback",
+            // Performance module §5c/§5d/§5e — 360° peer review and improvement plans.
+            "PeerReview", "PIP",
+            // Engagement layer §5f/§5g — peer recognition and pulse surveys.
+            "Kudos", "PulseSurvey",
+            // Tier C module 1 — Grievance / Case Management (Docs/GRIEVANCE_MODULE_PLAN.md).
+            "Grievance",
+            // Tier C module 2 — Asset Management + Helpdesk (Docs/ASSETS_HELPDESK_MODULE_PLAN.md).
+            "Asset", "Helpdesk",
+            // Biometric device admin actions (Biometric.controller.js) — the config itself
+            // (enable/protocol/devices) logs under "Organization" via HandleUpdateOrganization;
+            // this covers the dedicated admin endpoints (regenerate key, sync users).
+            "Biometric",
         ],
         required: true,
         index: true

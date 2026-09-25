@@ -61,26 +61,44 @@ const sendForm16Ready = async ({ to, name, fy, loginUrl }) => {
 };
 
 // ── Salary slip notification ──────────────────────────────────────────────────
-const sendSalarySlipReady = async ({ to, name, month, year, loginUrl }) => {
+// `periods` (optional) is a list of {month, year} — used by the Bulk Send date-range flow
+// (SalaryCalculation.controller.js's HandleBulkSendPayslip) to tell one employee about every
+// month locked for them in one email instead of one email per month. Every pre-existing
+// single-period call site keeps passing `month`/`year` and gets byte-identical output.
+const sendSalarySlipReady = async ({ to, name, month, year, periods, loginUrl }) => {
     const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-    const label = `${months[(parseInt(month) - 1) % 12]} ${year}`;
-    const subject = `Salary Slip for ${label} is Available`;
+    const periodLabel = ({ month: m, year: y }) => `${months[(parseInt(m) - 1) % 12]} ${y}`;
+    const effectivePeriods = Array.isArray(periods) && periods.length ? periods : [{ month, year }];
+
+    const isMulti = effectivePeriods.length > 1;
+    const shown = effectivePeriods.slice(0, 6).map(periodLabel);
+    const extra = effectivePeriods.length - shown.length;
+    const label = shown.join(', ') + (extra > 0 ? `, and ${extra} more` : '');
+
+    const subject = isMulti
+        ? `${effectivePeriods.length} Salary Slips Available`
+        : `Salary Slip for ${label} is Available`;
+    const bodyLine = isMulti
+        ? `Your salary slips for <strong>${label}</strong> have been processed and are available in the HRMS portal.`
+        : `Your salary slip for <strong>${label}</strong> has been processed and is available in the HRMS portal.`;
     const html = `
 <div style="font-family:Arial,sans-serif;font-size:14px;color:#333;max-width:600px">
-  <h2 style="color:#1a56db">Salary Slip — ${label}</h2>
+  <h2 style="color:#1a56db">${isMulti ? `${effectivePeriods.length} Salary Slips` : `Salary Slip — ${label}`}</h2>
   <p>Dear ${name},</p>
-  <p>Your salary slip for <strong>${label}</strong> has been processed and is available in the HRMS portal.</p>
+  <p>${bodyLine}</p>
   <p>
     <a href="${loginUrl || '#'}"
        style="display:inline-block;padding:10px 20px;background:#1a56db;color:#fff;text-decoration:none;border-radius:4px">
-      View Salary Slip
+      View Salary Slip${isMulti ? 's' : ''}
     </a>
   </p>
   <p style="font-size:12px;color:#888;margin-top:20px">
     This is a system-generated email. Please do not reply to this message.
   </p>
 </div>`;
-    const text = `Dear ${name}, your salary slip for ${label} is ready. Please log in to view it.`;
+    const text = isMulti
+        ? `Dear ${name}, your salary slips for ${label} are ready. Please log in to view them.`
+        : `Dear ${name}, your salary slip for ${label} is ready. Please log in to view it.`;
     return send({ to, subject, html, text });
 };
 

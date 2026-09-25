@@ -138,16 +138,12 @@ export const HandleAllDepartments = async (req, res) => {
             }
         }
 
+        // NOTE: this used to also populate `employees` (with 3 further nested populates
+        // per employee) — a full, unpaginated employee dump riding along on every "list
+        // departments" call, at O(org headcount) cost nothing here actually reads. Grepped
+        // every frontend consumer (DepartmentPage, OrgChartView, AttendanceReportsPage,
+        // GrievanceReportsPage) — none reads `department.employees`. Dropped.
         const departments = await Department.find(query).populate([
-            {
-                path: "employees",
-                populate: [
-                    { path: "designation", select: "name" },
-                    { path: "organizationID", select: "name" },
-                    { path: "reportingManagerIDs", select: "firstname lastname empCode" },
-                    { path: "currentShiftID" }
-                ]
-            },
             { path: "notice", select: "title audience createdby" },
             { path: "HumanResources", select: "firstname lastname email contactnumber" },
             { path: "organizationID", select: "name organizationType parentOrganization" },

@@ -1,5 +1,5 @@
 import express from "express"
-import { HandleAllEmployees, HandleEmployeeUpdate, HandleEmployeeByHR, HandleEmployeeByEmployee, HandleAllEmployeesIDS, HandleResetEmployeePassword, HandleBulkResetEmployeePassword, HandleGetEmployeeLeaveBalances, HandleGetAllEmployeesLeaveBalances, HandleBulkUpdateWeeklyOffs, HandleBulkUpdateEmployeeFields, HandleDeleteLeaveBalance, HandleUpdateEmployeeLeaveBalance, HandleUpdateEmployeePhoto, HandleGetEmploymentHistory, HandleGetOrgChartNode } from "../controllers/Employee.controller.js"
+import { HandleAllEmployees, HandleEmployeeUpdate, HandleEmployeeByHR, HandleEmployeeByEmployee, HandleAllEmployeesIDS, HandleResetEmployeePassword, HandleBulkResetEmployeePassword, HandleGetEmployeeLeaveBalances, HandleGetAllEmployeesLeaveBalances, HandleBulkUpdateWeeklyOffs, HandleBulkUpdateEmployeeFields, HandleDeleteLeaveBalance, HandleUpdateEmployeeLeaveBalance, HandleUpdateEmployeePhoto, HandleGetEmploymentHistory, HandleGetOrgChartNode, HandleRevealPii, HandleExportEmployees } from "../controllers/Employee.controller.js"
 import { VerifyHRToken, VerifyHRorAdminToken, VerifyEmployeeToken, VerifyAnyAuthenticatedUser } from "../middlewares/Auth.middleware.js"
 import { authorizeOrRole, authorize } from "../middlewares/authorizePermission.js"
 import { imageUpload } from "../middlewares/upload.middleware.js"
@@ -11,6 +11,12 @@ const router = express.Router()
 // Core employee list. Keeps every prior role (incl. Manager) AND adds employees who hold
 // EMPLOYEE_VIEW (e.g. an Accounts Executive) so elevated payroll pages can load the picker.
 router.get("/all", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleAllEmployees)
+
+// Server-side Employees export (Docs/EXCEL_EXPORT_HOW_IT_WORKS.md) — a brand-new route, so
+// plain `authorize()` (no hardcoded role list): the frontend Export button carries no
+// PermissionGate of its own, so this mirrors EMPLOYEE_VIEW, the permission that already gates
+// the whole Employees page route (DashboardRoutes.jsx).
+router.get("/export", VerifyHRorAdminToken, authorize("EMPLOYEE_VIEW"), HandleExportEmployees)
 
 // Picker list for elevated payroll pages too — an Employee-type user holding
 // EMPLOYEE_VIEW (e.g. HR staff logged in via the Employee portal, or an Accounts
@@ -28,6 +34,17 @@ router.patch("/bulk-weekly-off", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE
 router.post("/bulk-update-fields", VerifyHRorAdminToken, authorize("EMPLOYEE_EDIT"), HandleBulkUpdateEmployeeFields)
 
 router.get("/by-HR/:employeeId", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleEmployeeByHR)
+
+// Reveal a single masked PII field for one employee, re-authenticated with the caller's own
+// password (Docs/PII_SECURITY_HARDENING_PLAN.md, sequencing step 4). VerifyHRorAdminToken, NOT
+// VerifyAnyAuthenticatedUser — the first pass used VerifyAnyAuthenticatedUser reasoning that it
+// covers Admin/HR/Employee alike, but that middleware never calls attachScope() (only
+// VerifyEmployeeToken/VerifyHRToken/VerifyHRorAdminToken do), so req.scopeOrganizationIDs was
+// never populated and isOrgInScope() silently ignored a caller's explicit multi-org grant —
+// confirmed via a real re-audit (a granted HR got a false-negative 404). VerifyHRorAdminToken
+// still accepts an Employee/Manager token (its EMid branch also calls attachScope), so no
+// caller population is lost — it just also fixes the scope-attachment gap.
+router.post("/:employeeId/reveal-pii", VerifyHRorAdminToken, HandleRevealPii)
 
 // Rejoin lifecycle — prior-spell chain for the employee profile's Employment History card
 router.get("/:employeeId/employment-history", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleGetEmploymentHistory)

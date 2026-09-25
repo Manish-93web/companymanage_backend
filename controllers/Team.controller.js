@@ -7,6 +7,8 @@ import { fetchDescendantOrganizationIds, fetchAncestorOrganizationIds } from '..
 import { resolveScopedOrgIds, guardOrgScope } from '../utils/orgScopeGuard.js';
 import { logAction } from '../utils/logger.js';
 import { activeProbationRowsForEmployees } from '../utils/probationResolver.js';
+import { resolveMaskingContext, resolveMaskedFieldsForEmployee, maskResponseData } from '../utils/authUtils.js';
+import { fillDeputedHostFields } from '../utils/deputationVisibility.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -183,7 +185,7 @@ export const HandleGetMyTeams = async (req, res) => {
                 // derived from joining date + org policy, or held on the Probation
                 // document. Selecting it here matched nothing; it is attached below
                 // from the same merged rows the probation module uses.
-                select: 'firstname lastname email empCode department designation contactnumber joiningDate resignationDate gender maritalStatus role status bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber weeklyOffs organizationID lastlogin currentShiftID reportingManagerIDs matrixManagerIDs separationInitiated probationStatus probationManagerReview',
+                select: 'firstname lastname email empCode department designation contactnumber joiningDate resignationDate gender maritalStatus role status bankAccountNumber bankName panNumber uanNumber epfNumber esiNumber aadharNumber weeklyOffs organizationID costCenter lastlogin currentShiftID reportingManagerIDs matrixManagerIDs separationInitiated probationStatus probationManagerReview',
                 populate: [
                     { path: 'department', select: 'name' },
                     { path: 'designation', select: 'name' },
@@ -195,6 +197,7 @@ export const HandleGetMyTeams = async (req, res) => {
             })
             .sort({ name: 1 })
             .lean();
+        await fillDeputedHostFields(teams.flatMap(t => t.members || []));
 
         // Tag each member with relationship to the current manager so the UI
         // can still show approval actions only for primaries (matches the
@@ -224,7 +227,20 @@ export const HandleGetMyTeams = async (req, res) => {
             });
             return { ...t, members, memberCount: members.length };
         });
-        return res.status(200).json({ success: true, data: withCounts });
+
+        // PII_SECURITY_HARDENING_PLAN.md Workstream A Phase 2 — every member here is someone
+        // else (primary/matrix report, never "self"), so no per-row self-exemption is needed,
+        // unlike Manager.controller.js's HandleGetMyTeam. ABAC (department/cost-center) still
+        // masks PER MEMBER, not with one flat list for the whole response, since members of
+        // different teams/departments can have different grants apply.
+        const maskingContext = await resolveMaskingContext(req);
+        const data = withCounts.map(t => ({
+            ...t,
+            members: (t.members || []).map(m =>
+                maskResponseData(m, resolveMaskedFieldsForEmployee(maskingContext, m))
+            ),
+        }));
+        return res.status(200).json({ success: true, data });
     } catch (error) {
         return res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
     }
@@ -865,7 +881,7 @@ export const HandleImportTeamsFromExcel = async (req, res) => {
         }
 
         // ─── Phase 2: commit with manual rollback on failure ────────────────
-        // Digital BrandAI Mongo connection is not guaranteed to be a replica set, so we
+        // DigitalBrandAI Mongo connection is not guaranteed to be a replica set, so we
         // can't use a transaction. Instead we track every mutation and undo
         // them if anything throws — preserving All-or-None semantics.
         const actor = getActorRef(req);
