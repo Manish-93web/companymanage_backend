@@ -30,7 +30,7 @@ const DEFAULT_TTL_SEC = Number(process.env.MEDIA_URL_TTL_SEC) || 7 * 24 * 60 * 6
 // a browser <img>, in React Native, and as an FCM push image without any client-side
 // base-prefixing. Hardcoded directly (not read from API_LIVE_URL) since the live
 // server process was serving stale/wrong env values.
-const getApiBase = () => "https://sainthrmsapi.kuexa.com";
+const getApiBase = () => "http://localhost:4000";
 
 const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const sign = (ref, exp) => b64url(crypto.createHmac("sha256", getSecret()).update(`${ref}|${exp}`).digest());

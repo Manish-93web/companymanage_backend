@@ -380,7 +380,7 @@ console.log('\n── 7. Static: frontend agrees with the API ──────
         assert(page && page.includes('showSelection'), 'Revisions page uses SmartTable showSelection for bulk approve')
 
         // Excel round-trip, mirroring Bulk Salary Onboard's template conventions.
-        // The SHEET itself is verified by executing it — `cd Saint.Hrms.Frontend && npm run
+        // The SHEET itself is verified by executing it — `cd DigitalBrandAI.Hrms.Frontend && npm run
         // verify:sheet` builds the workbook, reads it back, and inspects the raw XML. These
         // checks only guard the wiring around it.
         const sheet = readFE('src/components/common/Dashboard/salaryRevisionSheet.js')

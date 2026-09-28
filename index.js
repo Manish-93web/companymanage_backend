@@ -141,17 +141,10 @@ app.use(mongoSanitize({ allowDots: true }))
 app.use('/uploads', blockSensitiveUploads, express.static('public/uploads'))
 
 const PORT = process.env.PORT || 4000;
-// const allowedOrigins = [
-//   process.env.CLIENT_LOCAL_URL,
-//   process.env.CLIENT_LIVE_URL,
-//   process.env.API_LIVE_URL,
-// ];
 const allowedOrigins = [
   process.env.CLIENT_LOCAL_URL,
   process.env.CLIENT_LIVE_URL,
   process.env.API_LIVE_URL,
-  "https://hrms.kuexa.com",
-  "https://sainthrmsapi.kuexa.com"
 ].filter(Boolean).map(url => url.trim().replace(/\/$/, ""));
 
 app.use(

@@ -2,7 +2,7 @@
 //  Tenant Directory  —  control-plane login-identifier → dedicated-tenant index
 // ─────────────────────────────────────────────────────────────────────────────
 //  Implements the "home-realm discovery / tenant catalog" pattern so a SINGLE
-//  public domain (hrms.kuexa.com) can route a login to the correct dedicated
+//  public domain (e.g. a DigitalBrandAI-hosted domain) can route a login to the correct dedicated
 //  database WITHOUT a per-tenant subdomain.
 //
 //  Resolution order at login (see Tenant.controller HandleResolveTenantByIdentifier):

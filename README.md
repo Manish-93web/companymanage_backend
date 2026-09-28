@@ -62,8 +62,8 @@ JWT_TOKEN_EXPIRATION=7d
 
 # CORS — allowed frontends
 CLIENT_LOCAL_URL=http://localhost:5173
-CLIENT_LIVE_URL=https://hrms.kuexa.com
-API_LIVE_URL=https://sainthrmsapi.kuexa.com
+CLIENT_LIVE_URL=http://localhost:5173
+API_LIVE_URL=http://localhost:4000
 
 # Email (Brevo)
 BREVO_HOST=smtp-relay.brevo.com
@@ -71,8 +71,8 @@ BREVO_PORT=587
 BREVO_USER=
 BREVO_PASS=
 BREVO_API_KEY=
-SENDER_EMAIL=no-reply@sainttechnologies.com
-SENDER_NAME=SAINT TECHNOLOGIES
+SENDER_EMAIL=no-reply@digitalbrandai.com
+SENDER_NAME=DigitalBrandAI
 
 # Email (Mailtrap fallback, dev)
 MAILTRAP_TOKEN=
@@ -116,9 +116,7 @@ npm run migrate:legacy-transfers    # migrate pre-refactor transfer records
 
 ## Deployment
 
-- `azure-pipelines.yml` defines the Azure DevOps build.
 - `ecosystem.config.js` is the PM2 process file for the production host.
-- Production runs behind `https://sainthrmsapi.kuexa.com`.
 
 ## Contributing
 
