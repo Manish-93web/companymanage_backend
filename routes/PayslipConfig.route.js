@@ -16,14 +16,14 @@ const router = express.Router();
 // Get payslip config for an org (own org by default; a child org within scope if passed)
 router.get('/',
     VerifyHRorAdminToken,
-    authorize('PAYSLIP_CONFIG'),
+    authorize('PAYSLIP_CONFIG', { allowHRLegacyFallback: false }),
     HandleGetPayslipConfig
 );
 
 // Update payslip config (dot-notation, whitelisted fields)
 router.put('/',
     VerifyHRorAdminToken,
-    authorize('PAYSLIP_CONFIG'),
+    authorize('PAYSLIP_CONFIG', { allowHRLegacyFallback: false }),
     HandleUpdatePayslipConfig
 );
 

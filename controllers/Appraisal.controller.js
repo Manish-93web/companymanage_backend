@@ -48,6 +48,21 @@ const resolveApproverName = async (req) => {
     return ''
 }
 
+// SECURITY — approve/bulk-approve never compared the acting HR's own identity to the
+// appraisal's employeeID. Since this platform supports linking an HR login to its own
+// Employee record (HRAccountEndPoints.LINK_EMPLOYEE), an HR-HR/HR-Admin/HR-Manager user who
+// is also enrolled in a live appraisal cycle could approve their OWN appraisal once their
+// manager pushes it to HR-Pending, immediately materializing their own salary increment as
+// an already-Approved SalaryRevision — no second sign-off anywhere in the chain. The
+// Manager-review stage can't be self-targeted (its own query filters on reportingManagerID),
+// but nothing blocked the HR stage until now.
+const isSelfApproval = async (req, appraisalEmployeeID) => {
+    if (!req.HRid || !appraisalEmployeeID) return false
+    const { HumanResources } = await import('../models/HR.model.js')
+    const hr = await HumanResources.findById(req.HRid).select('linkedEmployeeID').lean()
+    return !!hr?.linkedEmployeeID && hr.linkedEmployeeID.toString() === appraisalEmployeeID.toString()
+}
+
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 /**
@@ -777,6 +792,9 @@ export const HandleApproveAppraisal = async (req, res) => {
         const orgFilter = visibleOrgIds ? { organizationID: { $in: visibleOrgIds } } : {}
         const appraisal = await Appraisal.findOne({ _id: appraisalId, ...orgFilter, status: "HR-Pending" })
         if (!appraisal) return res.status(404).json({ success: false, message: "Appraisal not found or not in HR-Pending status" })
+        if (await isSelfApproval(req, appraisal.employeeID)) {
+            return res.status(403).json({ success: false, message: "You cannot approve your own appraisal. Have another HR/Admin user approve it." })
+        }
 
         const template = await AppraisalTemplate.findById(appraisal.templateID)
         if (!template) return res.status(404).json({ success: false, message: "Template not found" })
@@ -1042,6 +1060,10 @@ export const HandleBulkApproveAppraisals = async (req, res) => {
         let errors = []
         for (const appraisal of pendingAppraisals) {
             try {
+                if (await isSelfApproval(req, appraisal.employeeID)) {
+                    errors.push(`${appraisal.employeeID}: cannot approve your own appraisal — skipped`)
+                    continue
+                }
                 // Use the approve handler logic inline
                 const template = await AppraisalTemplate.findById(appraisal.templateID)
                 if (!template) { errors.push(`${appraisal.employeeID}: template missing`); continue }

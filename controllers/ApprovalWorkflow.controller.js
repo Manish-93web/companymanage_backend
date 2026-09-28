@@ -237,16 +237,27 @@ export const HandleUndoWorkflowAction = async (req, res) => {
 /**
  * Get a single workflow by ID
  */
+// SECURITY — this endpoint had no org-scope check at all: any authenticated user of any
+// role could read any other tenant's workflow DEFINITION (stage reviewers, fallback chains)
+// by guessing an id. Workflow definitions are an HR/Admin config concept, not a per-employee
+// one, so a plain Employee/Manager caller (no req.ORGID, only req.EMid) is denied outright
+// rather than relying on guardOrgScope's documented "no org-scoping signal → bypass" default
+// (correct for genuine self-service reads, wrong here — there's no legitimate employee use
+// case for reading a raw workflow definition).
 export const HandleGetWorkflowById = async (req, res) => {
     try {
+        if (req.EMid && !req.ORGID) {
+            return res.status(403).json({ success: false, message: "Not authorized to view workflow definitions." });
+        }
         const workflow = await ApprovalWorkflow.findById(req.params.id)
             .populate("organizationID", "name")
             .populate("stages.roleID", "name")
             .populate("stages.userID", "firstname lastname")
             .populate("stages.fallbackRoleID", "name")
             .populate("stages.fallbackUserID", "firstname lastname");
-            
+
         if (!workflow) return res.status(404).json({ success: false, message: "Not found" });
+        if (!(await guardOrgScope(req, res, workflow.organizationID?._id || workflow.organizationID))) return;
         return res.status(200).json({ success: true, data: workflow });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -260,11 +271,17 @@ export const HandleGetAllWorkflows = async (req, res) => {
     try {
         const { organizationID } = req.query;
         let query = {};
-        
+
         if (req.Role === "Admin" && !organizationID) {
-            query = {}; 
+            query = {};
+        } else if (req.Role === "Admin") {
+            query = { organizationID };
         } else {
-            query = { organizationID: organizationID || req.ORGID };
+            // A non-Admin caller previously could pass ANY ?organizationID and see that
+            // org's workflow definitions with no check it was actually in their scope.
+            const targetOrgID = organizationID || req.ORGID;
+            if (!(await guardOrgScope(req, res, targetOrgID))) return;
+            query = { organizationID: targetOrgID };
         }
 
         const workflows = await ApprovalWorkflow.find(query)
@@ -364,14 +381,36 @@ export const HandleDeleteWorkflow = async (req, res) => {
 /**
  * Get a specific workflow instance by ID (for Timeline)
  */
+// Shared by HandleGetWorkflowInstanceById/ByTarget below. SECURITY — neither endpoint had
+// any check at all: any authenticated user of any role could read any org's approval
+// history/target details by guessing an id, or by guessing a targetID+targetModel pair.
+// HR/Admin are scoped by guardOrgScope; an Employee-model caller (no req.ORGID, so
+// guardOrgScope's own "no signal → bypass" default would otherwise let them through) is
+// instead restricted to instances where they're the requester or an authorized reviewer —
+// authorizedReviewerIDs is the same indexed field HandleGetMyPendingTasks already uses.
+const canViewWorkflowInstance = async (req, res, instance) => {
+    if (req.EMid && !req.ORGID) {
+        const uid = req.EMid.toString();
+        const isRequester = instance.requesterID?._id?.toString() === uid || instance.requesterID?.toString() === uid;
+        const isReviewer = (instance.authorizedReviewerIDs || []).some((r) => r.toString() === uid);
+        if (!isRequester && !isReviewer) {
+            res.status(403).json({ success: false, message: "Not authorized to view this workflow instance." });
+            return false;
+        }
+        return true;
+    }
+    return guardOrgScope(req, res, instance.organizationID);
+};
+
 export const HandleGetWorkflowInstanceById = async (req, res) => {
     try {
         const { id } = req.params;
         const instance = await WorkflowInstance.findById(id)
             .populate('workflowID')
             .populate('requesterID', 'firstname lastname empCode');
-            
+
         if (!instance) return res.status(404).json({ success: false, message: "Instance not found" });
+        if (!(await canViewWorkflowInstance(req, res, instance))) return;
         return res.status(200).json({ success: true, data: instance });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });
@@ -392,8 +431,9 @@ export const HandleGetWorkflowInstanceByTarget = async (req, res) => {
             .populate('workflowID')
             .populate('requesterID', 'firstname lastname empCode')
             .sort({ createdAt: -1 }); // Get latest if multiple exist (unlikely but safe)
-            
+
         if (!instance) return res.status(404).json({ success: false, message: "No workflow instance found for this target" });
+        if (!(await canViewWorkflowInstance(req, res, instance))) return;
         return res.status(200).json({ success: true, data: instance });
     } catch (error) {
         return res.status(500).json({ success: false, message: error.message });

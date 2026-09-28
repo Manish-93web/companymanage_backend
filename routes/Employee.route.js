@@ -16,7 +16,7 @@ router.get("/all", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-HR
 // plain `authorize()` (no hardcoded role list): the frontend Export button carries no
 // PermissionGate of its own, so this mirrors EMPLOYEE_VIEW, the permission that already gates
 // the whole Employees page route (DashboardRoutes.jsx).
-router.get("/export", VerifyHRorAdminToken, authorize("EMPLOYEE_VIEW"), HandleExportEmployees)
+router.get("/export", VerifyHRorAdminToken, authorize("EMPLOYEE_VIEW", { allowHRLegacyFallback: false }), HandleExportEmployees)
 
 // Picker list for elevated payroll pages too — an Employee-type user holding
 // EMPLOYEE_VIEW (e.g. HR staff logged in via the Employee portal, or an Accounts
@@ -31,7 +31,7 @@ router.patch("/bulk-weekly-off", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE
 
 // Pure permission-based (no hardcoded role-name fallback) — EMPLOYEE_EDIT decides access
 // for any role, custom roles included, not just the legacy HR-*/Admin set above.
-router.post("/bulk-update-fields", VerifyHRorAdminToken, authorize("EMPLOYEE_EDIT"), HandleBulkUpdateEmployeeFields)
+router.post("/bulk-update-fields", VerifyHRorAdminToken, authorize("EMPLOYEE_EDIT", { allowHRLegacyFallback: false }), HandleBulkUpdateEmployeeFields)
 
 router.get("/by-HR/:employeeId", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin"), HandleEmployeeByHR)
 
@@ -74,7 +74,7 @@ router.post("/reset-password", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_E
 // /bulk-update-fields — EMPLOYEE_EDIT decides access for any role, custom roles included.
 // Serves the PREVIEW too: the same handler with `dryRun: true` computes and validates every
 // row and writes nothing, so what the admin approves is what gets written.
-router.post("/bulk-reset-password", VerifyHRorAdminToken, authorize("EMPLOYEE_EDIT"), HandleBulkResetEmployeePassword)
+router.post("/bulk-reset-password", VerifyHRorAdminToken, authorize("EMPLOYEE_EDIT", { allowHRLegacyFallback: false }), HandleBulkResetEmployeePassword)
 
 // Delete (reset) leave balances — org-wide, or scoped to a specific org or employee
 router.delete("/leave-balances/reset", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW", "HR-Admin", "Admin"), HandleDeleteLeaveBalance)

@@ -372,14 +372,14 @@ console.log('\n── 9. Migration script — dry-run by default, every write ga
 // ─────────────────────────────────────────────────────────────────────────────
 console.log('\n── 10. Frontend — the pre-existing dropped-field bug, and the new leak fix ──')
 
-const FRONTEND_ROOT = path.resolve(ROOT, '..', 'Saint.Hrms.Frontend')
+const FRONTEND_ROOT = path.resolve(ROOT, '..', 'companymanage_frontend')
 const readFrontend = (rel) => fs.readFileSync(path.join(FRONTEND_ROOT, rel), 'utf8')
 const readFrontendCode = (rel) => readFrontend(rel)
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/(^|[^:])\/\/.*$/gm, '$1')
 
 if (!fs.existsSync(FRONTEND_ROOT)) {
-    console.log('  SKIP frontend checks — Saint.Hrms.Frontend not found next to this repo')
+    console.log('  SKIP frontend checks — companymanage_frontend not found next to this repo')
 } else {
     const thunk = readFrontendCode('src/redux/Thunks/HolidayThunk.js')
 

@@ -184,9 +184,17 @@ export const GetTeamRegularizationRequests = async (req, res) => {
         const { Employee } = await import('../models/Employee.model.js');
         const teamMembers = await Employee.find(
             { $or: [{ reportingManagerIDs: managerID }, { matrixManagerIDs: managerID }] },
-            '_id'
+            '_id reportingManagerIDs'
         ).lean();
         const teamIDs = teamMembers.map(e => e._id);
+
+        // Primary subordinates = reportingManagerIDs contains this manager; everyone else
+        // in teamIDs is matrix-only (read-only). Same primarySet diff pattern as
+        // GenerateRequest.controller.js's team-fetch handler.
+        const mgrStr = managerID?.toString();
+        const primarySet = new Set(teamMembers
+            .filter(e => (e.reportingManagerIDs || []).some(id => id?.toString() === mgrStr))
+            .map(e => e._id.toString()));
 
         const filter = { employeeID: { $in: teamIDs } };
         if (status && status !== 'All') filter.status = status;
@@ -198,7 +206,12 @@ export const GetTeamRegularizationRequests = async (req, res) => {
             .sort({ createdAt: -1 })
             .lean();
 
-        res.status(200).json({ success: true, data: requests });
+        const data = requests.map(r => ({
+            ...r,
+            isMatrixOnly: !primarySet.has(r.employeeID?._id?.toString()),
+        }));
+
+        res.status(200).json({ success: true, data });
     } catch (error) {
         res.status(500).json({ success: false, message: 'Internal Server Error', error: error.message });
     }

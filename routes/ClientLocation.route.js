@@ -33,7 +33,10 @@ const ManagementAuth = [VerifyHRorAdminToken, authorizeOrRole("GEO_ZONE_MANAGE",
 // New routes, brand new — plain authorize(), no hardcoded legacy role list (see
 // feedback_authorize_vs_authorizeorrole memory: authorizeOrRole is only for
 // preserving a route's PRE-EXISTING role list during an RBAC migration).
-const SuggestedZonesAuth = [VerifyHRorAdminToken, authorize("GEO_ZONE_MANAGE")];
+// allowHRLegacyFallback:false — matches AdminHRAuth/ManagementAuth above, which already gate
+// the identical GEO_ZONE_MANAGE key via authorizeOrRole (safe by construction); this block
+// was the one outlier still using authorize()'s permissive default.
+const SuggestedZonesAuth = [VerifyHRorAdminToken, authorize("GEO_ZONE_MANAGE", { allowHRLegacyFallback: false })];
 
 // Location CRUD (Admin/HR only)
 router.post("/create", ...AdminHRAuth, CreateClientLocation);

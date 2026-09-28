@@ -9,7 +9,7 @@ const router = express.Router();
 // PF/ESI/TDS/Gratuity domain and never writes anything.
 router.post('/estimate',
     VerifyHRorAdminToken,
-    authorize('STATUTORY_CONFIG'),
+    authorize('STATUTORY_CONFIG', { allowHRLegacyFallback: false }),
     HandleEstimate
 );
 

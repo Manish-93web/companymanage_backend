@@ -6,9 +6,47 @@
  */
 
 import { GeneratedDocument } from '../models/GeneratedDocument.model.js';
+import { Employee } from '../models/Employee.model.js';
 import { generateDocument, previewDocument } from '../services/DocumentGenerator.service.js';
 import { resolveVariables } from '../services/VariableResolver.service.js';
 import { logAction } from '../utils/logger.js';
+import { resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
+
+// SECURITY — this file used to take employeeID/orgID straight from the request body/params
+// with no cross-check, unlike Template.controller.js's HandlePreviewBlocks and
+// EmployeeDocument.controller.js's resolveEmployee/canAccessOrg, which guard the exact same
+// "render another person's salary/bank/PAN" risk. Any HR could preview/generate a real-data
+// document for an employee in a different org, and a plain employee could read back another
+// employee's rendered document history/content. Mirrors EmployeeDocument.controller.js's
+// pattern exactly: an Employee caller is always pinned to their own record regardless of any
+// id supplied; an HR/Admin caller's target must fall within their own org scope.
+const canAccessOrg = async (req, empOrgId) => {
+    if (!req.ORGID) return true; // Admin — no org scope
+    const allowed = await resolveScopedOrgIds(req);
+    return allowed.has(empOrgId?.toString());
+};
+
+// Resolve + authorize the target employee for generate/preview/resolve-variables.
+// Returns { employee, orgID } or throws { status, message }.
+const resolveTargetEmployee = async (req, suppliedEmployeeID) => {
+    if (req.EMid) {
+        // Self-service — ignore any supplied id, always act on self.
+        const emp = await Employee.findById(req.EMid).select('organizationID').lean();
+        if (!emp) throw { status: 404, message: 'Employee not found' };
+        return { employee: emp, orgID: emp.organizationID?.toString() };
+    }
+    if (!suppliedEmployeeID) return { employee: null, orgID: req.ORGID || null }; // mock/no-employee preview
+    const emp = await Employee.findById(suppliedEmployeeID).select('organizationID').lean();
+    if (!emp) throw { status: 404, message: 'Employee not found' };
+    const orgId = emp.organizationID?.toString();
+    if (!await canAccessOrg(req, orgId)) throw { status: 403, message: 'Not authorized for this employee' };
+    return { employee: emp, orgID: orgId };
+};
+
+const sendGenerateErr = (res, error) => {
+    if (error && error.status) return res.status(error.status).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: error.message || 'Internal server error' });
+};
 
 // ─── PREVIEW ─────────────────────────────────────────────────────────────────
 
@@ -29,11 +67,13 @@ export const HandlePreviewDocument = async (req, res) => {
 
         if (!templateID) return res.status(400).json({ success: false, message: 'templateID is required' });
 
-        const resolvedOrgID = orgID || req.ORGID || null;
+        const { employee, orgID: scopedOrgID } = await resolveTargetEmployee(req, employeeID);
+        const resolvedOrgID = scopedOrgID || orgID || req.ORGID || null;
+        const resolvedEmployeeID = employee ? employee._id.toString() : employeeID;
 
         const { html, errors, subject } = await previewDocument({
             templateID,
-            employeeID,
+            employeeID:  resolvedEmployeeID,
             orgID:       resolvedOrgID,
             hrID:        req.HRid || null,
             useMock,
@@ -49,7 +89,7 @@ export const HandlePreviewDocument = async (req, res) => {
             type: 'PreviewDocument',
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Preview failed' });
+        return sendGenerateErr(res, error);
     }
 };
 
@@ -73,11 +113,13 @@ export const HandleGenerateDocument = async (req, res) => {
         if (!templateID)  return res.status(400).json({ success: false, message: 'templateID is required' });
         if (!employeeID)  return res.status(400).json({ success: false, message: 'employeeID is required' });
 
-        const resolvedOrgID = orgID || req.ORGID || null;
+        const { employee, orgID: scopedOrgID } = await resolveTargetEmployee(req, employeeID);
+        const resolvedOrgID = scopedOrgID || orgID || req.ORGID || null;
+        const resolvedEmployeeID = employee._id.toString();
 
         const { document, html, subject } = await generateDocument({
             templateID,
-            employeeID,
+            employeeID:  resolvedEmployeeID,
             orgID:       resolvedOrgID,
             hrID:        req.HRid || null,
             outputFormat,
@@ -88,7 +130,7 @@ export const HandleGenerateDocument = async (req, res) => {
         });
 
         logAction(req, 'CREATE', 'Template', document._id, 'GeneratedDocument', null, document.toObject(),
-            `Document generated from template ${templateID} for employee ${employeeID}`);
+            `Document generated from template ${templateID} for employee ${resolvedEmployeeID}`);
 
         return res.status(200).json({
             success: true,
@@ -97,7 +139,7 @@ export const HandleGenerateDocument = async (req, res) => {
             type: 'GenerateDocument',
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: error.message || 'Generation failed' });
+        return sendGenerateErr(res, error);
     }
 };
 
@@ -108,10 +150,11 @@ export const HandleGenerateDocument = async (req, res) => {
  */
 export const HandleGetEmployeeDocuments = async (req, res) => {
     try {
-        const { employeeID } = req.params;
+        const { employee } = await resolveTargetEmployee(req, req.params.employeeID);
+        if (!employee) return res.status(400).json({ success: false, message: 'employeeID is required' });
         const { templateID, limit = 20, page = 1 } = req.query;
 
-        const query = { 'generatedFor.employeeID': employeeID };
+        const query = { 'generatedFor.employeeID': employee._id };
         if (templateID) query.templateID = templateID;
 
         const skip = (Number(page) - 1) * Number(limit);
@@ -134,7 +177,7 @@ export const HandleGetEmployeeDocuments = async (req, res) => {
             type: 'EmployeeDocuments',
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+        return sendGenerateErr(res, error);
     }
 };
 
@@ -152,6 +195,16 @@ export const HandleGetGeneratedDocument = async (req, res) => {
 
         if (!document) return res.status(404).json({ success: false, message: 'Document not found' });
 
+        // Same scoping rule as every read above: an Employee caller may only read a document
+        // generated for themselves; HR/Admin must have the document's org within their scope.
+        if (req.EMid) {
+            if (String(document.generatedFor?.employeeID) !== String(req.EMid)) {
+                return res.status(403).json({ success: false, message: 'Not authorized for this document' });
+            }
+        } else if (!await canAccessOrg(req, document.organizationID)) {
+            return res.status(403).json({ success: false, message: 'Not authorized for this document' });
+        }
+
         return res.status(200).json({
             success: true,
             message: 'Document fetched',
@@ -159,7 +212,7 @@ export const HandleGetGeneratedDocument = async (req, res) => {
             type: 'GetGeneratedDocument',
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+        return sendGenerateErr(res, error);
     }
 };
 
@@ -174,9 +227,10 @@ export const HandleResolveVariables = async (req, res) => {
         const { employeeID, orgID, salaryCalcID = null } = req.body;
         if (!employeeID) return res.status(400).json({ success: false, message: 'employeeID is required' });
 
-        const resolvedOrgID = orgID || req.ORGID;
+        const { employee, orgID: scopedOrgID } = await resolveTargetEmployee(req, employeeID);
+        const resolvedOrgID = scopedOrgID || orgID || req.ORGID;
         const context = await resolveVariables({
-            employeeID,
+            employeeID: employee._id.toString(),
             orgID: resolvedOrgID,
             hrID:  req.HRid || null,
             salaryCalcID,
@@ -194,6 +248,6 @@ export const HandleResolveVariables = async (req, res) => {
             type: 'ResolveVariables',
         });
     } catch (error) {
-        return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+        return sendGenerateErr(res, error);
     }
 };

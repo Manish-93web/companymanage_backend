@@ -12,8 +12,8 @@ const router = express.Router();
 
 router.use(VerifyHRorAdminToken, requirePlanFeature('recruitmentEnabled'));
 
-router.get('/',    authorize('RECRUIT_VIEW'),             HandleListCandidates);
-router.get('/:id', authorize('RECRUIT_VIEW'),              HandleGetCandidate);
-router.patch('/:id', authorize('RECRUIT_PIPELINE_MANAGE'), HandleUpdateCandidate);
+router.get('/',    authorize('RECRUIT_VIEW', { allowHRLegacyFallback: false }),             HandleListCandidates);
+router.get('/:id', authorize('RECRUIT_VIEW', { allowHRLegacyFallback: false }),              HandleGetCandidate);
+router.patch('/:id', authorize('RECRUIT_PIPELINE_MANAGE', { allowHRLegacyFallback: false }), HandleUpdateCandidate);
 
 export default router;

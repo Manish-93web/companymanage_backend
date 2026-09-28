@@ -282,6 +282,19 @@ export const HandleCreateTemplate = async (req, res) => {
         } else {
             if (!category) return res.status(400).json({ success: false, message: 'Category is required' });
             if (!content) return res.status(400).json({ success: false, message: 'Template content cannot be empty' });
+
+            // A raw-authored (non-block-builder) template can still be bound to a LetterType —
+            // this is how a plain content textarea associates a category-'Letter' template
+            // with its letter type. Previously `letterTypeID` was destructured from the body
+            // but only ever consumed inside the block-mode branch above, so a raw-mode create
+            // silently dropped it. Validate it the same way the block-mode path does rather
+            // than trusting an unchecked client-supplied id.
+            if (letterTypeID) {
+                const letterType = await resolveScopedLetterType(req, letterTypeID);
+                if (!letterType) {
+                    return res.status(404).json({ success: false, message: 'Letter type not found, or not available to this organisation' });
+                }
+            }
         }
 
         // Validate Handlebars syntax before saving
@@ -306,6 +319,7 @@ export const HandleCreateTemplate = async (req, res) => {
             tags,
             content,
             subject,
+            letterTypeID: letterTypeID || undefined,
             ...(blockFields || {}),
             brandProfileID: brandProfileID || null,
             outputFormats,

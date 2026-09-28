@@ -5,6 +5,7 @@ import { AuthAuditLog } from "../models/AuthAuditLog.model.js";
 import { AssignmentRule } from "../models/AssignmentRule.model.js";
 import { Employee } from "../models/Employee.model.js";
 import { getModel } from "./modelRegistry.js";
+import { fetchDescendantOrganizationIds } from "./hierarchy.js";
 import mongoose from 'mongoose';
 
 /**
@@ -360,7 +361,27 @@ export const applyAssignmentRulesToUser = async (userId, userModel = 'Employee')
         const rules = await AssignmentRule.find({ isActive: true }).sort({ priority: -1 });
         let matchedRoleIds = [];
 
+        // SECURITY — matching used to be purely by department/designation document-ID
+        // equality, with no check that the rule's own org actually covers this user's org.
+        // A rule built against a SHARED, system-default department/designation (the same
+        // doc reused across every org) would match employees in every org using that doc,
+        // silently granting one org's rule-defined role to another org's employee. A rule
+        // is only eligible if its own org is the user's org or an ancestor of it (the same
+        // "Group parent-org rule cascades to descendants" convention used elsewhere).
+        const userOrgId = user.organizationID?.toString();
+        const ruleOrgDescendantsCache = new Map();
+        const ruleCoversUserOrg = async (rule) => {
+            const ruleOrgId = rule.organizationID?.toString();
+            if (!ruleOrgId || !userOrgId) return false;
+            if (ruleOrgId === userOrgId) return true;
+            if (!ruleOrgDescendantsCache.has(ruleOrgId)) {
+                ruleOrgDescendantsCache.set(ruleOrgId, await fetchDescendantOrganizationIds(ruleOrgId));
+            }
+            return ruleOrgDescendantsCache.get(ruleOrgId).includes(userOrgId);
+        };
+
         for (const rule of rules) {
+            if (!(await ruleCoversUserOrg(rule))) continue;
             const { criteria } = rule;
             let isMatch = true;
 

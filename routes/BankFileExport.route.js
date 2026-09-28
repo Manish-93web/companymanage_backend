@@ -7,7 +7,7 @@ const router = express.Router();
 
 // RBAC-gated on PAYROLL_EXPORT (was HR-tier RoleAuthorization) so a permitted Employee can
 // export bank files; Admin/HR keep access via authorize() legacy fallback.
-router.post("/preview", VerifyHRorAdminToken, authorize("PAYROLL_EXPORT"), HandlePreviewBankFile);
-router.post("/generate", VerifyHRorAdminToken, authorize("PAYROLL_EXPORT"), HandleGenerateBankFile);
+router.post("/preview", VerifyHRorAdminToken, authorize("PAYROLL_EXPORT", { allowHRLegacyFallback: false }), HandlePreviewBankFile);
+router.post("/generate", VerifyHRorAdminToken, authorize("PAYROLL_EXPORT", { allowHRLegacyFallback: false }), HandleGenerateBankFile);
 
 export default router;

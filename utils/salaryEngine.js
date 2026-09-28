@@ -1530,7 +1530,14 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
         // Defaults to zero, which is what every existing caller passes implicitly: a component
         // with no `subtractStatutory` flags never reads this, so orgs that have not opted in
         // are bit-for-bit unaffected.
-        employerStatutory = null
+        employerStatutory = null,
+        // Revision preview only (SalaryRevisionCore.service.js's priceStructure). A deactivated
+        // component must stop being paid on every LIVE payroll path (create/update/calc) — that
+        // is what the `isActive !== false` filter below is for — but a revision preview needs
+        // the opposite: it must still price a deactivated component that is on the employee's
+        // record (paired with the INACTIVE warning priceStructure raises), so HR sees what they
+        // are about to change instead of the row silently vanishing from the preview.
+        includeInactive = false
     } = options;
     const totalSalaryBase = Number(totalSalary) || 0;
     const empStatPF = Number(employerStatutory?.pf) || 0;
@@ -1566,7 +1573,7 @@ export const calculateSalaryStructure = (inputSets, configDocs, options = {}) =>
     // `!== false` rather than `=== true`: the field defaults to true and older documents may
     // not carry it at all, so only an explicit deactivation excludes a component.
     // (utils/salarySetScope.js already filters the same way when resolving what an org may use.)
-    const activeConfigs = configDocs.filter(c => inputSetIds.has(String(c._id)) && c.isActive !== false);
+    const activeConfigs = configDocs.filter(c => inputSetIds.has(String(c._id)) && (includeInactive || c.isActive !== false));
 
     const idToInputVal = new Map();
     if (Array.isArray(inputSets)) {

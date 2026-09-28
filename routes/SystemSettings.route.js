@@ -36,19 +36,25 @@ router.delete('/permissions/delete/:id', VerifyAdminToken, HandleDeletePermissio
 
 // Role Management — gated by ROLE_MANAGE so only the Owner (not every HR) can manage roles.
 // Handlers self-scope to the caller's org tree (Admin = unrestricted).
-router.post('/roles/create', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleCreateRole);
-router.patch('/roles/update/:id', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleUpdateRole);
-router.delete('/roles/delete/:id', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleDeleteRole);
-router.get('/roles/all', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleGetRolesByOrg);
+// allowHRLegacyFallback:false on every ROLE_MANAGE route below — this is the RBAC
+// self-escalation gap: without it, a zero-PermissionAssignment HR account (the default
+// state for every freshly-created HR login) is waved through with no check at all, and
+// could create a Role carrying ROLE_MANAGE (or any other key) and assign it to themselves
+// via /assign-permissions — full self-escalation. Same fix pattern already applied to
+// Admin.route.js's Owner-management cluster and Team.route.js.
+router.post('/roles/create', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleCreateRole);
+router.patch('/roles/update/:id', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleUpdateRole);
+router.delete('/roles/delete/:id', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleDeleteRole);
+router.get('/roles/all', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleGetRolesByOrg);
 
 // Assignment
-router.post('/assign-permissions', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleAssignPermissions);
+router.post('/assign-permissions', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleAssignPermissions);
 
 // Dynamic UI Discovery & Audit (used by Frontend)
 router.get('/my-sidebar', VerifyHRorAdminToken, HandleGetMyDynamicSidebar);
 router.get('/my-permissions', VerifyHRorAdminToken, HandleGetMyPermissions);
 router.get('/user-permissions/:userId', VerifyAdminToken, HandleGetUserPermissions);
-router.get('/assignments/:userId', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), HandleGetUserAssignment);
+router.get('/assignments/:userId', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), HandleGetUserAssignment);
 router.post('/apply-auto-rules/:userId/:userModel?', VerifyAdminToken, HandleApplyAutoRules);
 
 // Rule Management (Automation)
@@ -82,7 +88,7 @@ router.delete('/rules/:id', VerifyAdminToken, async (req, res) => {
 router.get('/auth-logs', VerifyAdminToken, HandleGetAuthAuditLogs);
 
 // Get all users (Employee + HR) assigned to a specific role
-router.get('/assignments/by-role/:roleId', VerifyHRorAdminToken, authorize('ROLE_MANAGE'), async (req, res) => {
+router.get('/assignments/by-role/:roleId', VerifyHRorAdminToken, authorize('ROLE_MANAGE', { allowHRLegacyFallback: false }), async (req, res) => {
     try {
         const { PermissionAssignment } = await import('../models/PermissionAssignment.model.js');
         const { HumanResources } = await import('../models/HR.model.js');

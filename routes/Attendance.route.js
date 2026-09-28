@@ -1,6 +1,4 @@
 import express from 'express'
-// This tool call is just for planning, I will first check the auth middleware.
-// But I will optimistically check auth first.
 import {
     HandleCheckIn,
     HandleCheckOut,
@@ -40,9 +38,10 @@ router.get("/my-attendance", VerifyEmployeeToken, HandleGetAttendanceByEmployee)
 // HR/Admin routes - Get all attendance with filters (must come before /:attendanceID)
 router.get("/all", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleGetAllAttendance)
 
-// Server-side paginated day classification (Present/Absent/Weekly-Off "Today" dashboards) — new
-// route, so plain authorize() rather than authorizeOrRole (see feedback_authorize_vs_authorizeorrole).
-router.get("/day-status", VerifyHRorAdminToken, authorize("ATTENDANCE_VIEW"), HandleGetDayAttendanceStatus)
+// Server-side paginated day classification (Present/Absent/Weekly-Off "Today" dashboards) —
+// plain authorize() rather than authorizeOrRole, with the HR-legacy-fallback explicitly
+// disabled so a zero-PermissionAssignment HR account isn't waved through.
+router.get("/day-status", VerifyHRorAdminToken, authorize("ATTENDANCE_VIEW", { allowHRLegacyFallback: false }), HandleGetDayAttendanceStatus)
 
 // HR/Admin routes - Get attendance by employee (must come before /:attendanceID)
 router.get("/employee/:employeeID/attendance", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleGetAttendanceByEmployee)

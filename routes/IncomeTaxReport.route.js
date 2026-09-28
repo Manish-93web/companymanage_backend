@@ -39,9 +39,12 @@ const router = express.Router();
 // RBAC-gated (was HR-tier RoleAuthorization) so a permitted Employee (e.g. Accounts Executive)
 // can run income-tax reports / manage Form 16; Admin/HR keep access via authorize() fallback.
 // Reports read → REPORTS_VIEW; Form 16 reads → FORM16_VIEW; Form 16 writes → FORM16_GENERATE.
-const allowedRoles = authorize("REPORTS_VIEW");
-const form16View = authorize("FORM16_VIEW");
-const form16Generate = authorize("FORM16_GENERATE");
+const allowedRoles = authorize("REPORTS_VIEW", { allowHRLegacyFallback: false });
+const form16View = authorize("FORM16_VIEW", { allowHRLegacyFallback: false });
+// allowHRLegacyFallback:false — finalizing a Form 16 is explicitly irreversible (no
+// unfinalize route exists) and emails the employee an official tax certificate; unlike the
+// two reads above, a zero-PermissionAssignment HR account must not be waved through onto it.
+const form16Generate = authorize("FORM16_GENERATE", { allowHRLegacyFallback: false });
 
 // ── Existing reports ──────────────────────────────────────────────────────────
 router.get("/bulk-summary",                       VerifyHRorAdminToken, allowedRoles, HandleITRBulkSummary);

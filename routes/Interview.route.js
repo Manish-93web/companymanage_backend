@@ -14,10 +14,10 @@ const router = express.Router();
 
 router.use(VerifyHRorAdminToken, requirePlanFeature('recruitmentEnabled'));
 
-router.get('/',                          authorize('RECRUIT_VIEW'),            HandleListInterviews);
-router.get('/application/:applicationId', authorize('RECRUIT_VIEW'),           HandleGetInterviewsForApplication);
-router.post('/',                         authorize('RECRUIT_PIPELINE_MANAGE'), HandleScheduleInterview);
-router.patch('/:id',                     authorize('RECRUIT_PIPELINE_MANAGE'), HandleUpdateInterview);
-router.post('/:id/feedback',             authorize('RECRUIT_PIPELINE_MANAGE'), HandleSubmitFeedback);
+router.get('/',                          authorize('RECRUIT_VIEW', { allowHRLegacyFallback: false }),            HandleListInterviews);
+router.get('/application/:applicationId', authorize('RECRUIT_VIEW', { allowHRLegacyFallback: false }),           HandleGetInterviewsForApplication);
+router.post('/',                         authorize('RECRUIT_PIPELINE_MANAGE', { allowHRLegacyFallback: false }), HandleScheduleInterview);
+router.patch('/:id',                     authorize('RECRUIT_PIPELINE_MANAGE', { allowHRLegacyFallback: false }), HandleUpdateInterview);
+router.post('/:id/feedback',             authorize('RECRUIT_PIPELINE_MANAGE', { allowHRLegacyFallback: false }), HandleSubmitFeedback);
 
 export default router;

@@ -50,12 +50,16 @@ router.patch("/manager-update-leave", VerifyEmployeeToken, RoleAuthorization("Ma
 // live: 13/27 managers had no assignment at all, so they were backfilled with a direct
 // LEAVE_APPROVE customPermission (2026-08-21, see project_leave_approval_endpoint_unification
 // memory) before switching this guard — otherwise this swap would have 403'd them.
-router.patch("/update-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleUpdateLeavebyHR)
+// allowHRLegacyFallback:false added below — that fallback branch is gated strictly on
+// req.HRid (confirmed in authorizePermission.js), so it has zero effect on Manager callers
+// either way; it only ever waved through a zero-PermissionAssignment HR/Admin account, the
+// same self-escalation-class gap fixed elsewhere in this codebase.
+router.patch("/update-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE", { allowHRLegacyFallback: false }), HandleUpdateLeavebyHR)
 // "/edit-approved-leave" is already role-neutrally named (unlike the update-leave pair
 // above), so unifying it just means widening its guard to accept Manager too — same
 // handler, already branches on req.Role === "Manager" internally. The "/manager-*" twin
 // stays mounted for any existing caller (mobile) hitting it directly (Docs/API_ARCHITECTURE.md §10).
-router.patch("/edit-approved-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleEditApprovedLeave)
+router.patch("/edit-approved-leave", VerifyHRorAdminToken, authorize("LEAVE_APPROVE", { allowHRLegacyFallback: false }), HandleEditApprovedLeave)
 router.patch("/manager-edit-approved-leave", VerifyEmployeeToken, RoleAuthorization("Manager"), HandleEditApprovedLeave)
 // Employee self-service "returned early" case: shorten the end date of your OWN approved,
 // multi-day leave. No LEAVE_APPROVE gate — HandleEditApprovedLeave locks this caller down to
@@ -63,14 +67,14 @@ router.patch("/manager-edit-approved-leave", VerifyEmployeeToken, RoleAuthorizat
 router.patch("/employee-edit-approved-leave", VerifyEmployeeToken, HandleEditApprovedLeave)
 
 // Same as above — "/change-leave-type" widened to also accept Manager.
-router.patch("/change-leave-type", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleChangeLeaveType)
+router.patch("/change-leave-type", VerifyHRorAdminToken, authorize("LEAVE_APPROVE", { allowHRLegacyFallback: false }), HandleChangeLeaveType)
 router.patch("/manager-change-leave-type", VerifyEmployeeToken, RoleAuthorization("Manager"), HandleChangeLeaveType)
 
 router.delete("/delete-leave/:leaveID", VerifyAnyAuthenticatedUser, HandleDeleteLeave)
 
 // HR/Admin/Manager: bulk approve or reject multiple leaves.
 // "/bulk-update" widened to also accept Manager (same unification as above); "/manager-bulk-update" stays mounted for mobile.
-router.patch("/bulk-update", VerifyHRorAdminToken, authorize("LEAVE_APPROVE"), HandleBulkUpdateLeaves)
+router.patch("/bulk-update", VerifyHRorAdminToken, authorize("LEAVE_APPROVE", { allowHRLegacyFallback: false }), HandleBulkUpdateLeaves)
 router.patch("/manager-bulk-update", VerifyEmployeeToken, RoleAuthorization("Manager"), HandleBulkUpdateLeaves)
 
 export default router

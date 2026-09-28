@@ -28,8 +28,8 @@ const router = express.Router()
 
 // A brand-new module — go straight to authorize('<KEY>'), no authorizeOrRole role-list bridge
 // (same reasoning as Grievance.route.js — no existing roles to preserve on a new route).
-const assetView = authorize('ASSET_VIEW')
-const assetManage = authorize('ASSET_MANAGE')
+const assetView = authorize('ASSET_VIEW', { allowHRLegacyFallback: false })
+const assetManage = authorize('ASSET_MANAGE', { allowHRLegacyFallback: false })
 
 // ─── Employee (self-service) ───────────────────────────────────────────────────
 router.get('/my', VerifyEmployeeToken, HandleMyAssets)

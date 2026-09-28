@@ -633,7 +633,13 @@ export const HandleLinkVisitsToClientLocation = async (req, res) => {
             return res.status(400).json({ success: false, message: "name is required." });
         }
 
-        const zone = await ClientLocation.findById(id);
+        // Org-scoped lookup — without this, a caller could link their own org's visit
+        // history to a zone belonging to a DIFFERENT org by passing an out-of-scope id
+        // directly (the real UI only ever offers ids from the caller's own scoped list).
+        const zone = await ClientLocation.findOne({
+            _id: id,
+            ...(req.AdminId ? {} : { organizationID: { $in: [...(await resolveScopedOrgIds(req))] } }),
+        });
         if (!zone) return res.status(404).json({ success: false, message: "Client Location not found." });
 
         const { employeeFilter } = await resolveVisitScopeFilter(req);

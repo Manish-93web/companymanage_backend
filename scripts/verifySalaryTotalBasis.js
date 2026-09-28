@@ -484,7 +484,7 @@ console.log('\n── 13. The preview endpoint ──')
 
 console.log('\n── 14. The dialog stops doing payroll arithmetic in the browser ──')
 {
-    const FE = path.resolve(ROOT, '..', 'Saint.Hrms.Frontend', 'src')
+    const FE = path.resolve(ROOT, '..', 'companymanage_frontend', 'src')
     const dialog = fs.readFileSync(path.join(FE, 'components/common/Dashboard/dialogs/salary.jsx'), 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
     assert(!/percentageToAmount\(formdata\.totalSalary/.test(dialog),

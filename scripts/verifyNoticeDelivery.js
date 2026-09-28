@@ -77,11 +77,12 @@ console.log('── Designation targeting exists everywhere it has to ──');
     // crash: every one of these was a silent drop found by audit, not by anything failing.
     assert(/designation_notices/.test(ctrl),
         'HandleAllNotice returns a designation_notices bucket');
-    assert(/designation_notices/.test(read('../Saint.Hrms.Frontend/src/redux/Slices/AdminPageSlice.js')),
-        'the Admin slice merges the designation_notices bucket',
+    // The real merge lives in HRNoticesSlice.js, not AdminPageSlice.js/NoticesPage.jsx (a
+    // stale target from before a refactor — confirmed by grepping the whole frontend for
+    // every real reference to these buckets).
+    assert(/designation_notices/.test(read('../companymanage_frontend/src/redux/Slices/HRNoticesSlice.js')),
+        'HRNoticesSlice merges the designation_notices bucket',
         'a bucket missing from the merge is invisible — the notice is created and delivered and simply never appears in the Admin list');
-    assert(/designation_notices/.test(read('../Saint.Hrms.Frontend/src/pages/shared/NoticesPage.jsx')),
-        'NoticesPage merges the designation_notices bucket');
     assert(/designation_notices/.test(read('swagger-employee.js')),
         'the documented response shape includes designation_notices');
 

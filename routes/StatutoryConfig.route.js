@@ -21,28 +21,28 @@ const router = express.Router();
 // Get statutory config for an org (own org by default; a child org within scope if passed)
 router.get('/',
     VerifyHRorAdminToken,
-    authorize('STATUTORY_CONFIG'),
+    authorize('STATUTORY_CONFIG', { allowHRLegacyFallback: false }),
     HandleGetStatutoryConfig
 );
 
 // Upsert statutory config
 router.put('/',
     VerifyHRorAdminToken,
-    authorize('STATUTORY_CONFIG'),
+    authorize('STATUTORY_CONFIG', { allowHRLegacyFallback: false }),
     HandleUpdateStatutoryConfig
 );
 
 // Get built-in PT slabs for a state
 router.get('/pt-slabs/:state',
     VerifyHRorAdminToken,
-    authorize('STATUTORY_CONFIG'),
+    authorize('STATUTORY_CONFIG', { allowHRLegacyFallback: false }),
     HandleGetDefaultPTSlabs
 );
 
 // Get built-in LWF amounts/frequency for a state
 router.get('/lwf/:state',
     VerifyHRorAdminToken,
-    authorize('STATUTORY_CONFIG'),
+    authorize('STATUTORY_CONFIG', { allowHRLegacyFallback: false }),
     HandleGetDefaultLWF
 );
 

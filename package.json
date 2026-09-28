@@ -46,7 +46,6 @@
   "author": "DigitalBrandAI",
   "license": "MIT",
   "dependencies": {
-    "@azure/storage-blob": "^12.33.0",
     "adm-zip": "^0.5.18",
     "archiver": "^7.0.1",
     "axios": "^1.13.5",

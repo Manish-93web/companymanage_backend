@@ -34,7 +34,7 @@ const router = express.Router();
 
 // RBAC-gated on REPORTS_VIEW (was HR-tier RoleAuthorization) so a permitted Employee (e.g.
 // Accounts Executive) can view statutory reports; Admin/HR keep access via authorize() fallback.
-const allowedRoles = authorize("REPORTS_VIEW");
+const allowedRoles = authorize("REPORTS_VIEW", { allowHRLegacyFallback: false });
 
 // ── PF / EPF ────────────────────────────────────────────────────────────────
 router.get("/pf/ecr",      VerifyHRorAdminToken, allowedRoles, HandlePFECR);

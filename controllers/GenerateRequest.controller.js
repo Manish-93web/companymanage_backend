@@ -236,11 +236,19 @@ export const HandleGenerateRequest = async (req, res) => {
 export const HandleUpdateRequestByEmployee = async (req, res) => {
     try {
         const { requestID, requesttitle, requestconent } = req.body
-        // An Employee caller may only edit their OWN request — this route previously had no
-        // ownership check at all (any authenticated employee could edit any request by ID).
-        // HR calling the same shared dialog (RequestsPage.jsx) is unaffected/unscoped, matching
-        // existing behavior there.
-        const query = req.EMid ? { _id: requestID, employee: req.EMid } : { _id: requestID }
+        // An Employee caller may only edit their OWN request. An HR caller (RequestsPage.jsx's
+        // shared dialog) is scoped to their own org tree the same way HandleUpdateRequestByHR's
+        // else-branch already does — this route previously had NO check at all for HR/Admin
+        // (any HR account could edit any org's request by guessing/enumerating requestID).
+        let query;
+        if (req.EMid) {
+            query = { _id: requestID, employee: req.EMid };
+        } else if (req.AdminId) {
+            query = { _id: requestID };
+        } else {
+            const allowedOrgIDs = [...(await resolveScopedOrgIds(req))];  // own tree ∪ grant — docs/ORG_SCOPE.md
+            query = { _id: requestID, organizationID: { $in: allowedOrgIDs } };
+        }
         const request = await GenerateRequest.findOneAndUpdate(query, { requesttitle, requestconent }, { new: true })
 
         if (!request) {

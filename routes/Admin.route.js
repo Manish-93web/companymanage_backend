@@ -130,27 +130,30 @@ router.get("/employee/all", VerifyHRorAdminToken, authorizeOrRole("EMPLOYEE_VIEW
 router.post("/organization/reverse-geocode", VerifyHRorAdminToken, authorizeOrRole("ORG_EDIT", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleReverseGeocode)
 // Org edit/delete: permission-gated (ORG_EDIT / ORG_DELETE) and hierarchy-scoped.
 // HR may only mutate their own org + descendants; controller enforces scope, Admin is unrestricted.
-router.patch("/organization/update/:organizationID", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleUpdateOrganization)
-router.delete("/organization/delete/:id", VerifyHRorAdminToken, authorize('ORG_DELETE'), HandleDeleteOrganization)
+// allowHRLegacyFallback:false — a zero-PermissionAssignment HR account (the default state for
+// every freshly-created HR login) must NOT be waved through onto organization mutation or the
+// entire Owner-management surface below, including password reset/sync — see round-7 audit finding.
+router.patch("/organization/update/:organizationID", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleUpdateOrganization)
+router.delete("/organization/delete/:id", VerifyHRorAdminToken, authorize('ORG_DELETE', { allowHRLegacyFallback: false }), HandleDeleteOrganization)
 // Owners panel on the org edit screen. Registered ABOVE the admin-only wall with the same
 // gate as org-edit: a bare VerifyAdminToken would 401 the Owner/HR who edit their own org
 // from this very page. authorize('ORG_EDIT') auto-scopes on the :organizationID param.
-router.get("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetOrgOwners)
+router.get("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleGetOrgOwners)
 // "All Organizations" aggregate view on the Owners screen — one request across every org the
 // caller may see (see HandleGetAllOwners), instead of the frontend firing the route above
 // once per org. No :organizationID param, so authorize('ORG_EDIT')'s hierarchy check is a
 // no-op here (nothing to scope to) — the controller does its own scoping via resolveListOrgIds.
-router.get("/organizations/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetAllOwners)
-router.post("/organization/:organizationID/owners/reset-password", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleResetOwnerPassword)
-router.patch("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleUpdateOrgOwner)
-router.get("/organization/:organizationID/owner-candidates", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleGetOwnerCandidates)
-router.post("/organization/:organizationID/owners/add-existing", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleAddExistingOwner)
-router.post("/organization/:organizationID/owners/link-employee", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleLinkOwnerEmployee)
-router.post("/organization/:organizationID/owners/sync-passwords", VerifyHRorAdminToken, authorize('ORG_EDIT'), HandleSyncOwnerPasswords)
+router.get("/organizations/owners", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleGetAllOwners)
+router.post("/organization/:organizationID/owners/reset-password", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleResetOwnerPassword)
+router.patch("/organization/:organizationID/owners", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleUpdateOrgOwner)
+router.get("/organization/:organizationID/owner-candidates", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleGetOwnerCandidates)
+router.post("/organization/:organizationID/owners/add-existing", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleAddExistingOwner)
+router.post("/organization/:organizationID/owners/link-employee", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleLinkOwnerEmployee)
+router.post("/organization/:organizationID/owners/sync-passwords", VerifyHRorAdminToken, authorize('ORG_EDIT', { allowHRLegacyFallback: false }), HandleSyncOwnerPasswords)
 // Employee Code Configuration + Code Health — HR/Owner-reachable (own org tree only).
 // authorize() checks EMPCODE_MANAGE or ORG_EDIT AND auto-scopes on the :organizationID param
 // (target must be within the user's hierarchy scope); platform Admin is unrestricted.
-const empCodeGuard = [VerifyHRorAdminToken, authorize(['EMPCODE_MANAGE', 'ORG_EDIT'])]
+const empCodeGuard = [VerifyHRorAdminToken, authorize(['EMPCODE_MANAGE', 'ORG_EDIT'], { allowHRLegacyFallback: false })]
 router.get("/emp-code-config/:organizationID", ...empCodeGuard, HandleGetEmpCodeConfig)
 router.put("/emp-code-config/:organizationID", ...empCodeGuard, HandleUpdateEmpCodeConfig)
 router.get("/emp-code-config/:organizationID/preview", ...empCodeGuard, HandlePreviewEmpCode)

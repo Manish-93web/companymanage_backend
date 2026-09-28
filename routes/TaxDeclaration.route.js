@@ -28,7 +28,7 @@ router.delete("/prev-employer", VerifyAnyAuthenticatedUser, HandleRemovePrevious
 // ── HR/Admin routes ──────────────────────────────────────────────────────────
 // RBAC-gated on TAX_DECLARATION_REVIEW (was HR-tier RoleAuthorization) so a permitted Employee
 // (e.g. Accounts Executive) can review declarations; Admin/HR keep access via authorize() fallback.
-const hrAdminAuth = [VerifyHRorAdminToken, authorize("TAX_DECLARATION_REVIEW")];
+const hrAdminAuth = [VerifyHRorAdminToken, authorize("TAX_DECLARATION_REVIEW", { allowHRLegacyFallback: false })];
 router.get("/all", ...hrAdminAuth, HandleGetAllDeclarations);
 router.patch("/review", ...hrAdminAuth, HandleReviewDeclaration);
 router.patch("/verify-proofs", ...hrAdminAuth, HandleVerifyProofs);

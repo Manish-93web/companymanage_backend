@@ -282,7 +282,14 @@ export const HandleAssignShift = async (req, res) => {
 // Get employee's shift assignment history
 export const HandleGetEmployeeShiftHistory = async (req, res) => {
     try {
-        const { employeeID } = req.params;
+        // SECURITY — the org-scope check below only ever ran for Admin/HR/Manager callers
+        // (the exact same role disjunction is mirrored here, inverted). A plain Employee —
+        // the fall-through case matching none of those — hit no check at all, so any
+        // employee token could read ANY other employee's full cross-org shift history by
+        // passing an arbitrary id in the URL. Self-pin that caller to their own record
+        // first, before the org-scope branch below even runs.
+        const isPrivilegedCaller = req.userType === "Admin" || req.userType === "HumanResources" || req.userType === "Manager" || req.Role === "Manager";
+        const employeeID = (!isPrivilegedCaller && req.EMid) ? req.EMid : req.params.employeeID;
         const orgID = req.ORGID;
 
         if (!employeeID) {
@@ -304,7 +311,7 @@ export const HandleGetEmployeeShiftHistory = async (req, res) => {
         // Verify organization ownership (Hierarchy aware)
         if ((req.userType === "Admin" || req.userType === "HumanResources" || req.userType === "Manager" || req.Role === "Manager") && orgID) {
             const allowedOrgIds = [...(await resolveScopedOrgIds(req))];  // own tree ∪ grant — docs/ORG_SCOPE.md
-            
+
             if (!allowedOrgIds.includes(employee.organizationID.toString())) {
                 return res.status(403).json({
                     success: false,

@@ -356,7 +356,7 @@ console.log('\n── 6. Static: the files that must agree ───────
 
 console.log('\n── 7. Static: frontend agrees with the API ───────────────────────')
 {
-    const FE = path.resolve(ROOT, '..', 'Saint.Hrms.Frontend')
+    const FE = path.resolve(ROOT, '..', 'companymanage_frontend')
     const readFE = (rel) => {
         try { return fs.readFileSync(path.join(FE, rel), 'utf8') } catch { return null }
     }

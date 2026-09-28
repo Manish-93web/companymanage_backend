@@ -28,8 +28,10 @@ router.post("/bulk", VerifyHRorAdminToken, authorizeOrRole("REIMBURSEMENT_APPROV
 router.patch("/bulk-action", VerifyHRorAdminToken, authorizeOrRole("REIMBURSEMENT_APPROVE", "Manager", "HR-Manager", "HR-HR", "HR-Admin", "Admin"), HandleBulkApproveReject);
 
 // HR/Admin routes — RBAC-gated on REIMBURSEMENT_APPROVE so a permitted Employee (e.g. Accounts
-// Executive) can approve/list; Admin/HR keep access via authorize() legacy fallback.
-router.patch("/hr-action/:id", VerifyHRorAdminToken, authorize("REIMBURSEMENT_APPROVE"), HandleHRApproveReject);
-router.get("/all", VerifyHRorAdminToken, authorize("REIMBURSEMENT_APPROVE"), HandleGetAllReimbursements);
+// Executive) can approve/list. allowHRLegacyFallback:false — matches the sibling routes above
+// (create-for-employee, /bulk, /bulk-action) which already disable the fallback; a zero-
+// PermissionAssignment HR account must not be waved through onto approving any claim org-wide.
+router.patch("/hr-action/:id", VerifyHRorAdminToken, authorize("REIMBURSEMENT_APPROVE", { allowHRLegacyFallback: false }), HandleHRApproveReject);
+router.get("/all", VerifyHRorAdminToken, authorize("REIMBURSEMENT_APPROVE", { allowHRLegacyFallback: false }), HandleGetAllReimbursements);
 
 export default router;

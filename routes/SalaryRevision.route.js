@@ -27,21 +27,21 @@ const router = express.Router()
 // doing a thing to 60 employees is the same authority as doing it to one, 60 times. Gating
 // bulk higher would only push HR back to the slow path they already have.
 
-router.get("/",                 VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleListSalaryRevisions)
+router.get("/",                 VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleListSalaryRevisions)
 
 // Literal path segments are declared first — an employee roster must not be reachable
 // as though it were a revision id.
-router.get("/eligible",         VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleListRevisableEmployees)
+router.get("/eligible",         VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleListRevisableEmployees)
 
-router.post("/request",         VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleRequestSalaryRevision)
+router.post("/request",         VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleRequestSalaryRevision)
 // Same endpoint serves the dialog's live preview (`dryRun: true`, writes nothing) and the
 // submit, so the grid HR approves is priced by the very code that creates the rows.
-router.post("/bulk-request",    VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleBulkRequestSalaryRevision)
+router.post("/bulk-request",    VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleBulkRequestSalaryRevision)
 
-router.patch("/bulk-approve",   VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE"), HandleBulkApproveSalaryRevisions)
-router.patch("/approve/:id",    VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE"), HandleApproveSalaryRevision)
-router.patch("/reject/:id",     VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE"), HandleRejectSalaryRevision)
-router.patch("/:id",            VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleUpdateSalaryRevision)
-router.delete("/:id",           VerifyHRorAdminToken, authorize("PAYROLL_REVISE"),         HandleDeleteSalaryRevision)
+router.patch("/bulk-approve",   VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE", { allowHRLegacyFallback: false }), HandleBulkApproveSalaryRevisions)
+router.patch("/approve/:id",    VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE", { allowHRLegacyFallback: false }), HandleApproveSalaryRevision)
+router.patch("/reject/:id",     VerifyHRorAdminToken, authorize("PAYROLL_REVISE_APPROVE", { allowHRLegacyFallback: false }), HandleRejectSalaryRevision)
+router.patch("/:id",            VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleUpdateSalaryRevision)
+router.delete("/:id",           VerifyHRorAdminToken, authorize("PAYROLL_REVISE", { allowHRLegacyFallback: false }),         HandleDeleteSalaryRevision)
 
 export default router

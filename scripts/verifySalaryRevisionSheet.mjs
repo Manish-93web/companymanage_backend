@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'url'
 import ExcelJS from 'exceljs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const SHEET_MODULE = path.resolve(ROOT, '..', 'Saint.Hrms.Frontend', 'src', 'components', 'common', 'Dashboard', 'salaryRevisionSheet.js')
+const SHEET_MODULE = path.resolve(ROOT, '..', 'companymanage_frontend', 'src', 'components', 'common', 'Dashboard', 'salaryRevisionSheet.js')
 
 let failures = 0
 let checks = 0

@@ -58,7 +58,8 @@ import { IssuedLetter } from '../models/IssuedLetter.model.js';
 import { Template } from '../models/Template.model.js';
 import { Organization } from '../models/Organization.model.js';
 import { EMPLOYEE_DOCUMENT_TYPES } from '../models/EmployeeDocument.model.js';
-import { LETTER_TRIGGER_CATALOG } from '../config/letterTriggerCatalog.js';
+import { LETTER_TRIGGER_CATALOG, triggerSupplies } from '../config/letterTriggerCatalog.js';
+import { unsatisfiablePrompts } from '../utils/letterPrompts.js';
 import { guardOrgScope, resolveScopedOrgIds } from '../utils/orgScopeGuard.js';
 import { resolveAutoSourceValues, AUTO_SOURCES, AUTO_SOURCE_TOKENS } from '../utils/letterServiceConditions.js';
 import {
@@ -384,6 +385,32 @@ const approverScopeError = async (policyValue, orgId) => {
     return '';
 };
 
+/**
+ * SECURITY/CORRECTNESS — `sanitizePolicy` only checked `autoTriggerEvent` against the enum
+ * of known event names. `LetterAutomation.controller.js`'s dedicated `HandleUpdateBinding`
+ * was purpose-built to ALSO check the event's subjectType matches this letter type's own
+ * subjectType (hard-refused otherwise — an employee event can never issue a candidate
+ * letter, every merge field would resolve blank) and to warn (not block) when a required
+ * prompt field can't be supplied by the event. Neither check existed on this ordinary
+ * PATCH /letter-type/update/:id path — the one the web UI's own LetterPolicyDialog.jsx
+ * actually uses to save `autoTriggerEvent` day to day — so it could silently arm a letter
+ * type to auto-send with a binding guaranteed to fail, with zero warning. Mirrors
+ * HandleUpdateBinding's exact rule for consistency between the two write paths.
+ */
+const autoTriggerEventIssue = (event, subjectType, promptFields) => {
+    if (!event) return {};
+    const entry = LETTER_TRIGGER_CATALOG.find((e) => e.event === event);
+    if (!entry) return { error: 'That is not an event a letter can be bound to.' };
+    if (entry.subjectType !== subjectType) {
+        return { error: `This letter is addressed to a ${subjectType}, but "${entry.label}" is about a ${entry.subjectType}. It could never be issued, so it has not been bound.` };
+    }
+    const missing = unsatisfiablePrompts(promptFields, triggerSupplies(event));
+    if (missing.length) {
+        return { warning: `Bound, but it will not produce a letter yet: "${entry.label}" cannot supply ${missing.map((m) => `"${m.label}"`).join(', ')}, which this letter requires. Make those fields optional, or issue this letter by hand.` };
+    }
+    return {};
+};
+
 /** Strip the internal marker before anything is persisted. */
 const stripInternal = (policyValue) => {
     const { __validateApprover, ...clean } = policyValue || {};
@@ -630,6 +657,12 @@ export const HandleCreateLetterType = async (req, res) => {
         if (policy.error) return bad(res, policy.error);
         const approverErr = await approverScopeError(policy.value, orgId);
         if (approverErr) return bad(res, approverErr);
+        let autoTriggerWarning = '';
+        if (policy.value.autoTriggerEvent) {
+            const issue = autoTriggerEventIssue(policy.value.autoTriggerEvent, body.subjectType, promptFields.value);
+            if (issue.error) return bad(res, issue.error);
+            autoTriggerWarning = issue.warning || '';
+        }
 
         const activeFlag = body.active === undefined ? true : parseBool(body.active);
         if (activeFlag === undefined) return bad(res, 'active must be true or false');
@@ -667,6 +700,7 @@ export const HandleCreateLetterType = async (req, res) => {
             success: true,
             message: 'Letter type created successfully',
             data: created,
+            warning: autoTriggerWarning || undefined,
         });
     } catch (error) {
         if (error?.code === 11000) {
@@ -697,6 +731,7 @@ export const HandleUpdateLetterType = async (req, res) => {
 
         const body = req.body || {};
         const update = {};
+        let autoTriggerWarning = '';
 
         if (body.label !== undefined) {
             // `String(null).trim()` is "null" — truthy — so `{label: null}` used to sail
@@ -770,6 +805,15 @@ export const HandleUpdateLetterType = async (req, res) => {
             // subsidiary's letters.
             const approverErr = await approverScopeError(p.value, doc.organizationID);
             if (approverErr) return bad(res, approverErr);
+            if (p.value.autoTriggerEvent !== undefined && p.value.autoTriggerEvent) {
+                // Effective subjectType/promptFields — whatever THIS same PATCH is setting them
+                // to, else the row's existing stored values.
+                const effectiveSubjectType = body.subjectType !== undefined ? body.subjectType : doc.subjectType;
+                const effectivePromptFields = update.promptFields !== undefined ? update.promptFields : (doc.promptFields || []);
+                const issue = autoTriggerEventIssue(p.value.autoTriggerEvent, effectiveSubjectType, effectivePromptFields);
+                if (issue.error) return bad(res, issue.error);
+                if (issue.warning) autoTriggerWarning = issue.warning;
+            }
             for (const [k, v] of Object.entries(stripInternal(p.value))) update[`policy.${k}`] = v;
         }
 
@@ -816,6 +860,7 @@ export const HandleUpdateLetterType = async (req, res) => {
             success: true,
             message: 'Letter type updated successfully',
             data: updated,
+            warning: autoTriggerWarning || undefined,
         });
     } catch (error) {
         if (error?.code === 11000) {

@@ -34,7 +34,7 @@ router.get('/employee', VerifyEmployeeToken, HandleGetEmployeeSchedule);
 // exactly this shape. Without it, a permitted employee was 403'd on every colleague while a
 // plain employee could only ever be served by the handler's own self-check.
 router.get('/employee/:employeeID', VerifyEmployeeToken,
-    authorize("SHIFT_MANAGE", { allowSelf: true, selfParams: ['employeeID'] }),
+    authorize("SHIFT_MANAGE", { allowSelf: true, selfParams: ['employeeID'], allowHRLegacyFallback: false }),
     HandleGetEmployeeSchedule);
 
 // Get month schedule

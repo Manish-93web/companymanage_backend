@@ -29,6 +29,20 @@ const resolveOrgID = (req, fallback) => {
     return req.ORGID || null
 }
 
+// Every single-record/mutation handler in this file used to do a hard exact-org-match
+// (`targetOrgID === req.ORGID`) while HandleListLeavePlans correctly rolls up descendant
+// orgs — a real gate-mismatch bug: a Group/parent-org HR legitimately sees a child org's
+// plan in the list, then gets a confusing 403 the moment they try to open/edit/act on it.
+// This helper makes every handler below consistent with the list's own hierarchy-aware scope.
+const isOrgInScope = async (req, targetOrgID) => {
+    if (req.Role === "Admin") return true
+    if (!targetOrgID) return false
+    const target = targetOrgID.toString()
+    if (target === req.ORGID?.toString()) return true
+    const descendants = await fetchDescendantOrganizationIds(req.ORGID)
+    return descendants.includes(target)
+}
+
 // ─────────────────────────────────────────── Plan CRUD ───
 
 export const HandleCreateLeavePlan = async (req, res) => {
@@ -110,7 +124,7 @@ export const HandleGetLeavePlan = async (req, res) => {
             .populate("createdBy", "firstname lastname email role")
             .populate("updatedBy", "firstname lastname email role")
         if (!plan) return res.status(404).json({ success: false, message: "Leave plan not found" })
-        if (req.Role !== "Admin" && plan.organizationID?.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, plan.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
         return res.status(200).json({ success: true, data: plan, type: "GetLeavePlan" })
@@ -125,7 +139,7 @@ export const HandleUpdateLeavePlan = async (req, res) => {
         const { name, description, leaveTypes, isDefault, isActive } = req.body
         const plan = await LeavePlan.findById(planID)
         if (!plan) return res.status(404).json({ success: false, message: "Leave plan not found" })
-        if (req.Role !== "Admin" && plan.organizationID?.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, plan.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -168,7 +182,7 @@ export const HandleDeleteLeavePlan = async (req, res) => {
         const { planID } = req.params
         const plan = await LeavePlan.findById(planID)
         if (!plan) return res.status(404).json({ success: false, message: "Leave plan not found" })
-        if (req.Role !== "Admin" && plan.organizationID?.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, plan.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -203,7 +217,7 @@ export const HandleCreateAssignmentRule = async (req, res) => {
 
         const orgID = resolveOrgID(req, bodyOrgID || plan.organizationID)
         if (!orgID) return res.status(400).json({ success: false, message: "Organization ID is required" })
-        if (req.Role !== "Admin" && plan.organizationID.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, plan.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -255,7 +269,7 @@ export const HandleUpdateAssignmentRule = async (req, res) => {
         const { ruleID } = req.params
         const rule = await LeavePlanAssignmentRule.findById(ruleID)
         if (!rule) return res.status(404).json({ success: false, message: "Assignment rule not found" })
-        if (req.Role !== "Admin" && rule.organizationID.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, rule.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -291,7 +305,7 @@ export const HandleDeleteAssignmentRule = async (req, res) => {
         const { ruleID } = req.params
         const rule = await LeavePlanAssignmentRule.findById(ruleID)
         if (!rule) return res.status(404).json({ success: false, message: "Assignment rule not found" })
-        if (req.Role !== "Admin" && rule.organizationID.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, rule.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
         const before = rule.toObject()
@@ -312,7 +326,7 @@ export const HandlePreviewAssignments = async (req, res) => {
     try {
         const orgID = resolveOrgID(req)
         if (!orgID) return res.status(400).json({ success: false, message: "Organization ID is required" })
-        if (req.Role !== "Admin" && orgID.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, orgID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -375,7 +389,7 @@ export const HandleApplyAssignments = async (req, res) => {
         }
         const orgID = resolveOrgID(req, bodyOrgID)
         if (!orgID) return res.status(400).json({ success: false, message: "Organization ID is required" })
-        if (req.Role !== "Admin" && orgID.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, orgID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -416,7 +430,7 @@ export const HandleAssignPlanToEmployee = async (req, res) => {
 
         const emp = await Employee.findById(employeeID)
         if (!emp) return res.status(404).json({ success: false, message: "Employee not found" })
-        if (req.Role !== "Admin" && emp.organizationID?.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, emp.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
 
@@ -450,7 +464,7 @@ export const HandleResolveForEmployee = async (req, res) => {
             .populate("jobGrade", "name")
             .populate("department", "name")
         if (!emp) return res.status(404).json({ success: false, message: "Employee not found" })
-        if (req.Role !== "Admin" && emp.organizationID?.toString() !== req.ORGID?.toString()) {
+        if (!await isOrgInScope(req, emp.organizationID)) {
             return res.status(403).json({ success: false, message: "Cross-organization access denied" })
         }
         await fillDeputedHostFields([emp])

@@ -1694,6 +1694,11 @@ export const HandleGetTransferPreview = async (req, res) => {
             .populate("jobGrade", "name level code")
             .lean();
         if (!employee) return res.status(404).json({ success: false, message: "Employee not found" });
+        // SECURITY — this read had no org-scope check at all (the actual transfer WRITE
+        // endpoint below is properly scoped); any HR/Admin token could pass an arbitrary
+        // employeeID and read pending-request counts, salary snapshot, and active shift for
+        // an employee outside their org.
+        if (!(await guardOrgScope(req, res, employee.organizationID))) return;
         await fillDeputedHostFields([employee]);
 
         const [
@@ -1767,6 +1772,10 @@ export const HandleGetTransferableOrgs = async (req, res) => {
 
         const employee = await Employee.findById(employeeID).select("organizationID").lean();
         if (!employee) return res.status(404).json({ success: false, message: "Employee not found" });
+        // SECURITY — same missing-scope gap as HandleGetTransferPreview above: any HR/Admin
+        // token could pass an arbitrary employeeID and read that employee's full cross-tenant
+        // org tree with no check they're actually within the caller's own scope.
+        if (!(await guardOrgScope(req, res, employee.organizationID))) return;
 
         const currentOrgId = employee.organizationID?.toString();
 
@@ -2954,14 +2963,9 @@ export const HandleOrganizationOnboarding = async (req, res) => {
 
                 resultReport.employees.created++;
 
-                // Handle Leave Balances
-                // Assuming Backend Logic: If Admin imports balance, we might need to update a 'LeaveBalance' model or similar.
-                // Currently system doesn't seem to have explicit 'LeaveBalance' model, just 'Leave' and 'LeaveType'. 
-                // Balances are typically calculated. 
-                // If user wants to set "Remaining", they might mean reducing from Total?
-                // Or maybe the 'Leave' model supports 'Opening Balance'?
-                // For now, I'll log that parsing occurred but action depends on Leave Balance Model structure which is not fully clear from this file.
-                // But I'll loop through keys just in case we add logic later.
+                // Leave balance columns in the import sheet are not applied — leave balances
+                // are computed (via LeaveType policy + LeaveAdjustment), not stored as a
+                // directly-settable field on the employee.
             } catch (err) {
                 resultReport.employees.failed++;
                 resultReport.employees.errors.push({ email: row.email, error: err.message });

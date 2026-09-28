@@ -1,4 +1,14 @@
 import mongoose from "mongoose";
+import dns from "dns";
+
+// `mongodb+srv://` needs a DNS SRV lookup before it can even open a socket. Node's
+// bundled resolver (c-ares) sometimes can't reach the OS's configured DNS server for
+// that lookup — even when the OS's own resolver (nslookup, browsers, etc.) has no
+// trouble with it — a known issue on Windows with certain VPN/network-adapter setups,
+// and the exact cause of a `querySrv ECONNREFUSED _mongodb._tcp.<cluster>` failure.
+// Pointing Node's resolver at a public DNS server sidesteps it; this only affects this
+// process's own DNS resolution, not the OS's.
+dns.setServers(["8.8.8.8", "8.8.4.4", "1.1.1.1"]);
 
 export const ConnectDB = async () => {
   try {

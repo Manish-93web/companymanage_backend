@@ -161,7 +161,7 @@ export const priceStructure = (lines, setDocsById, totalSalary = 0) => {
 
     const hasFlat = configs.some(c => c.calcType === 'Flat')
     const { basicpay, bonuses, deductions, usedSets } = calculateSalaryStructure(
-        normalized, configs, { totalSalary: Number(totalSalary) || 0, treatAllAsAbsolute: !hasFlat }
+        normalized, configs, { totalSalary: Number(totalSalary) || 0, treatAllAsAbsolute: !hasFlat, includeInactive: true }
     )
     const ctc = round2(basicpay + bonuses)
     const components = (usedSets || []).map(u => {
@@ -269,19 +269,65 @@ export const scaleStructureToCTC = (currentLines, setDocsById, oldCTC, targetCTC
     let priced
 
     if (oldTotalSalary > 0 && target > 0 && oldCTC > 0) {
-        let lo = 0, hi = Math.max(target * 4, oldTotalSalary * 4)
-        for (let i = 0; i < 60; i++) {
-            const mid = (lo + hi) / 2
+        const hiBound = Math.max(target * 4, oldTotalSalary * 4)
+        const priceAt = (mid) => {
             const trial = priceStructure(scaleLines(mid / oldTotalSalary), setDocsById, mid)
-            const g = grossOf(trial)
-            newTotalSalary = round2(mid); scaled = scaleLines(mid / oldTotalSalary); priced = trial
-            if (Math.abs(g - target) < 0.5) break
-            if (g > target) hi = mid; else lo = mid
+            return { trial, g: grossOf(trial) }
         }
+
+        // The engine rounds every priced component to the nearest WHOLE RUPEE, not the nearest
+        // cent (salaryEngine.js's own documented reasoning: "nobody is paid half a rupee") —
+        // so gross-as-a-function-of-newTotalSalary is a STEP function, not a smooth line. A
+        // whole BAND of newTotalSalary values (about 1.5 rupees wide on a typical structure)
+        // all price to the exact same target gross. A single bisection that stops the moment
+        // it lands on the target reports wherever it happened to enter that band — biased
+        // toward one edge, not the center — so instead we locate BOTH edges of the band (the
+        // smallest newTotalSalary whose gross has already reached the target, and the largest
+        // whose gross hasn't yet exceeded it) via two independent bisections, then report their
+        // midpoint. When the target gross is exactly reachable, both edges price to the target
+        // and the reported newTotalSalary is the band's true center — not an arbitrary point
+        // biased by which direction the search happened to approach from.
+        let leftLo = 0, leftHi = hiBound
+        for (let i = 0; i < 60 && leftHi - leftLo > 0.0005; i++) {
+            const mid = (leftLo + leftHi) / 2
+            if (priceAt(mid).g >= target) leftHi = mid; else leftLo = mid
+        }
+        let rightLo = 0, rightHi = hiBound
+        for (let i = 0; i < 60 && rightHi - rightLo > 0.0005; i++) {
+            const mid = (rightLo + rightHi) / 2
+            if (priceAt(mid).g <= target) rightLo = mid; else rightHi = mid
+        }
+
+        const leftEdge = priceAt(leftHi)
+        const rightEdge = priceAt(rightLo)
+        if (leftEdge.g === target && rightEdge.g === target) {
+            newTotalSalary = round2((leftHi + rightLo) / 2)
+        } else {
+            // Target gross isn't exactly reachable at any newTotalSalary (it falls between two
+            // adjacent whole-rupee steps) — report whichever edge's gross lands closer.
+            const leftDiff = Math.abs(leftEdge.g - target)
+            const rightDiff = Math.abs(rightEdge.g - target)
+            newTotalSalary = round2(leftDiff <= rightDiff ? leftHi : rightLo)
+        }
+        scaled = scaleLines(newTotalSalary / oldTotalSalary)
+        priced = priceStructure(scaled, setDocsById, newTotalSalary)
     }
 
     // No Total Salary to solve against (a purely Flat/Components structure): the participating
     // ratio is exact on its own, which is what the audit's no-exclusions case confirms.
+    //
+    // KNOWN EDGE CASE, not fixed here: if `target` is below `fixedTotal` (the org has asked
+    // for a cut deeper than what its own excludeFromHike ceilings leave room for), `ratio`
+    // goes negative — and `scaleLines` only scales driver lines when `ratio > 0`, so a
+    // negative ratio silently no-ops instead of shrinking them toward the achievable floor
+    // (unlike the bisection branch above, which degrades gracefully toward ~fixedTotal in the
+    // equivalent scenario). Not fixed in this pass: the only correct fix touches `scaleLines`'s
+    // shared `ratio > 0` guard, which the bisection branch above also depends on and has just
+    // been re-verified correct against `scripts/verifySalaryRevision.js` — changing that
+    // boundary without a dedicated test for this specific scenario risks disturbing an
+    // already-verified fix for a real but narrow, low-frequency case (a pay CUT larger than
+    // the org's own configured exclusions, on a structure with no Total-Salary component at
+    // all). Flagged for a future dedicated pass with its own test coverage.
     if (!priced) {
         const ratio = participatingOld > 0 ? round2(target - fixedTotal) / participatingOld : 0
         scaled = scaleLines(ratio)
