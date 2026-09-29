@@ -84,6 +84,19 @@ const HumanResourcesSchema = new Schema({
         ref: "Employee",
         default: null
     },
+    // Self-service device-verification record for mobile login (see utils/deviceBinding.js).
+    // Gating a routine HR phone swap behind Admin approval (like Employee/Manager's
+    // GenerateRequest queue) is an unneeded operational burden, so a matching deviceId here
+    // (set once the OTP emailed to this account's own address is verified) is what lets a
+    // later mobile login skip the OTP challenge. Absent entirely for every account that has
+    // never logged in from mobile.
+    device: {
+        deviceId: { type: String },
+        model: { type: String },
+        name: { type: String },
+        osVersion: { type: String },
+        verifiedAt: { type: Date },
+    },
     createdByType: {
         type: String,
         enum: ["Admin", "HumanResources"],

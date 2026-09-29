@@ -9,6 +9,7 @@ import { GenerateJwtTokenAndSetCookiesHR } from "../utils/generatejwttokenandset
 import { GenerateJwtTokenAndSetCookiesEmployee } from "../utils/generatejwttokenandsetcookies.js"
 import { logAction } from "../utils/logger.js"
 import { resolveAttendancePolicy, isAppPunchAllowed, resolveAttendanceGeoContext } from "../utils/attendancePolicy.js"
+import { checkOrIssueDeviceOtp, verifyDeviceOtp } from "../utils/deviceBinding.js"
 
 // Role priority for determining primaryRole when multiple matches found
 const ROLE_PRIORITY = { Admin: 4, HR: 3, Manager: 2, Employee: 1 }
@@ -57,9 +58,6 @@ export const HandleUnifiedLogin = async (req, res) => {
         const foundRoles = []
         const responseTokens = {}
         const responseData = {}
-        // Credentials that matched Admin/HR but were withheld because this is a mobile
-        // client. Used to tell "wrong password" apart from "right password, wrong surface".
-        const blockedPrivilegedRoles = []
         // Set when the HR / Employee lookups below find a DIRECT password match, so the
         // cross-link step after them (§ near foundRoles.length checks) knows which side,
         // if either, still needs its linked counterpart resolved.
@@ -169,33 +167,45 @@ export const HandleUnifiedLogin = async (req, res) => {
             }
         }
 
+        // Mints an Admin session (token + cookie + response data) — shared by a direct
+        // password match below and by the post-OTP-verification path in
+        // HandleVerifyDeviceOtp further down.
+        const attachAdminSession = async (admin) => {
+            const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
+            admin.lastlogin = new Date()
+            admin.save().catch(() => {})
+
+            foundRoles.push("Admin")
+            responseTokens.AdminToken = token
+            responseData.AdminData = {
+                firstname: admin.firstname,
+                lastname: admin.lastname,
+                email: admin.email,
+                role: "Admin"
+            }
+
+            logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
+                `Unified login — Admin matched: ${admin.email}`,
+                { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
+            )
+        }
+
         // ─── 1. Search Admin collection (email only) ──────────────────────────
         try {
             const admin = await Admin.findOne({ email: loginIdentifier })
             if (admin) {
                 const isMatch = await bcrypt.compare(password, admin.password)
-                if (isMatch && isMobileClient) {
-                    // Mobile app has no Admin surface yet — withhold the token. If this
-                    // person also has an Employee profile they still get in below.
-                    blockedPrivilegedRoles.push("Admin")
-                } else if (isMatch) {
-                    const token = GenerateJwtTokenAndSetCookiesAdmin(res, admin._id, admin.role, loginTenantCode)
-                    admin.lastlogin = new Date()
-                    admin.save().catch(() => {})
-
-                    foundRoles.push("Admin")
-                    responseTokens.AdminToken = token
-                    responseData.AdminData = {
-                        firstname: admin.firstname,
-                        lastname: admin.lastname,
-                        email: admin.email,
-                        role: "Admin"
+                if (isMatch) {
+                    // Admin has no superior to approve a mismatched/unregistered mobile
+                    // device the way Employee/Manager's GenerateRequest queue does — a
+                    // self-service OTP emailed to the account's own address verifies it
+                    // instead (see utils/deviceBinding.js). Returns null once this exact
+                    // device is already on file, in which case login proceeds normally.
+                    if (isMobileClient) {
+                        const challenge = await checkOrIssueDeviceOtp({ userType: "Admin", userDoc: admin, device, email: admin.email })
+                        if (challenge) return res.status(challenge.status).json(challenge.body)
                     }
-
-                    logAction(req, "LOGIN", "Authentication", admin._id, "Admin", {}, {},
-                        `Unified login — Admin matched: ${admin.email}`,
-                        { performedBy: admin._id, performedByName: `${admin.firstname} ${admin.lastname}`.trim(), role: "Admin", outcome: "success" }
-                    )
+                    await attachAdminSession(admin)
                 }
             }
         } catch (_) { /* Admin search failed silently — continue */ }
@@ -217,11 +227,14 @@ export const HandleUnifiedLogin = async (req, res) => {
 
             if (hr) {
                 const isMatch = await bcrypt.compare(password, hr.password)
-                if (isMatch && isMobileClient) {
-                    // Same as Admin — no HR surface on mobile yet. An HR who also has an
-                    // Employee profile falls through to the Employee branch below.
-                    blockedPrivilegedRoles.push("HR")
-                } else if (isMatch) {
+                if (isMatch) {
+                    // Same self-service OTP gate as Admin above — no human approver above
+                    // HR either, so a mismatched/unregistered mobile device is verified via
+                    // an emailed OTP rather than the GenerateRequest approval queue.
+                    if (isMobileClient) {
+                        const challenge = await checkOrIssueDeviceOtp({ userType: "HumanResources", userDoc: hr, device, email: hr.email })
+                        if (challenge) return res.status(challenge.status).json(challenge.body)
+                    }
                     matchedHR = hr
                     await attachHRSession(hr)
 
@@ -331,9 +344,12 @@ export const HandleUnifiedLogin = async (req, res) => {
         // checks, so logging in with only one linked account's credentials never
         // surfaced the other — even though HumanResources.linkedEmployeeID /
         // Employee.linkedHRID exist precisely to record that an HR/Owner and an
-        // Employee/Manager record are the same person. Skip on mobile — it has no
-        // HR/Admin surface at all (see the withholding above), so a Manager whose
-        // linked HR account exists must still only ever get Manager/Employee here.
+        // Employee/Manager record are the same person. Still skipped on mobile — even
+        // though mobile now has its own HR/Admin surface (see checkOrIssueDeviceOtp
+        // above), multi-role switching between two linked sessions from one login is a
+        // separate feature the mobile app's navigator doesn't build for; a Manager whose
+        // linked HR account exists still only ever gets Manager/Employee here, same as
+        // logging in with the Employee credentials directly.
         if (!isMobileClient) {
             try {
                 if (matchedHR && matchedHR.linkedEmployeeID && !matchedEmployee) {
@@ -356,19 +372,6 @@ export const HandleUnifiedLogin = async (req, res) => {
                     }
                 }
             } catch (_) { /* cross-link resolution failed — the primary match above still succeeds */ }
-        }
-
-        // ─── Mobile: credentials were valid but only for a privileged role ────
-        // The password was right — this is an authorization refusal, not an auth
-        // failure, so it must never be reported as "Invalid credentials".
-        if (foundRoles.length === 0 && blockedPrivilegedRoles.length > 0) {
-            return res.status(403).json({
-                success: false,
-                type: "UnifiedLogin",
-                isMobileRestricted: true,
-                blockedRoles: blockedPrivilegedRoles,
-                message: `You are the ${blockedPrivilegedRoles.join("/")}. Please login via Web.`
-            })
         }
 
         // ─── No match found in any collection ─────────────────────────────────
@@ -418,6 +421,89 @@ export const HandleUnifiedLogin = async (req, res) => {
             error: error.message,
             type: "UnifiedLogin"
         })
+    }
+}
+
+// ─── POST /api/auth/verify-device-otp ──────────────────────────────────────────
+// Completes the Admin/HR self-service device-verification challenge that
+// HandleUnifiedLogin issues via checkOrIssueDeviceOtp (see utils/deviceBinding.js).
+// Mints the same token/response shape a normal login would once the OTP is confirmed.
+export const HandleVerifyDeviceOtp = async (req, res) => {
+    const { identifier, otp, device } = req.body
+
+    if (!identifier || !otp || !device?.deviceId) {
+        return res.status(400).json({ success: false, message: "identifier, otp, and device are required" })
+    }
+
+    const loginIdentifier = identifier.trim()
+    const loginTenantCode = (req.headers['x-tenant-code'] || '').toString().toUpperCase().trim() || null
+
+    try {
+        // Same collection precedence as HandleUnifiedLogin — Admin, then HumanResources
+        // (this endpoint only ever serves those two; Employee/Manager use the
+        // GenerateRequest approval queue instead, never this OTP path).
+        let userType = null
+        let userDoc = await Admin.findOne({ email: loginIdentifier })
+        if (userDoc) {
+            userType = "Admin"
+        } else {
+            userDoc = await HumanResources.findOne({
+                $or: [{ email: loginIdentifier }, { contactnumber: loginIdentifier }],
+                status: { $ne: "Inactive" }
+            }).populate({ path: "organizationID", populate: { path: "orgType" } })
+            if (userDoc) userType = "HumanResources"
+        }
+
+        if (!userDoc) {
+            return res.status(400).json({ success: false, message: "No pending verification for this account. Please log in again." })
+        }
+
+        const result = await verifyDeviceOtp({ userType, userDoc, otp, device })
+        if (!result.ok) return res.status(result.status).json(result.body)
+
+        if (userType === "Admin") {
+            const token = GenerateJwtTokenAndSetCookiesAdmin(res, userDoc._id, userDoc.role, loginTenantCode)
+            userDoc.lastlogin = new Date()
+            userDoc.save().catch(() => {})
+
+            logAction(req, "LOGIN", "Authentication", userDoc._id, "Admin", {}, {},
+                `Unified login — Admin device verified: ${userDoc.email}`,
+                { performedBy: userDoc._id, performedByName: `${userDoc.firstname} ${userDoc.lastname}`.trim(), role: "Admin", outcome: "success" }
+            )
+
+            return res.status(200).json({
+                success: true,
+                type: "UnifiedLogin",
+                primaryRole: "Admin",
+                availableRoles: ["Admin", "HR", "Manager", "Employee"],
+                tenantCode: loginTenantCode,
+                AdminToken: token,
+                AdminData: { firstname: userDoc.firstname, lastname: userDoc.lastname, email: userDoc.email, role: "Admin" }
+            })
+        }
+
+        // HumanResources
+        const hasChildren = await OrganizationHierarchy.exists({ parentOrganizationID: userDoc.organizationID._id })
+        const token = GenerateJwtTokenAndSetCookiesHR(res, userDoc._id, userDoc.role, userDoc.organizationID._id, loginTenantCode)
+        userDoc.lastlogin = new Date()
+        userDoc.save().catch(() => {})
+
+        logAction(req, "LOGIN", "Authentication", userDoc._id, "HumanResources", {}, {},
+            `Unified login — HR device verified: ${userDoc.email}`,
+            { organizationID: userDoc.organizationID?._id, performedBy: userDoc._id, performedByName: `${userDoc.firstname} ${userDoc.lastname}`.trim(), role: `HR-${userDoc.role}`, outcome: "success" }
+        )
+
+        return res.status(200).json({
+            success: true,
+            type: "UnifiedLogin",
+            primaryRole: "HR",
+            availableRoles: ["HR"],
+            tenantCode: loginTenantCode,
+            HRtoken: token,
+            HRData: { ...userDoc.toObject(), hasChildren: !!hasChildren, type: "HRLogin" }
+        })
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Could not verify device. Please try again.", error: error.message })
     }
 }
 

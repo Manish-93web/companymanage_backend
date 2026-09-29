@@ -1,6 +1,6 @@
 import express from "express"
 import rateLimit, { ipKeyGenerator } from "express-rate-limit"
-import { HandleUnifiedLogin, HandleImpersonate, GetImpersonationCandidates } from "../controllers/UnifiedAuth.controller.js"
+import { HandleUnifiedLogin, HandleVerifyDeviceOtp, HandleImpersonate, GetImpersonationCandidates } from "../controllers/UnifiedAuth.controller.js"
 import { VerifyAdminToken } from "../middlewares/Auth.middleware.js"
 
 const UnifiedAuthRouter = express.Router()
@@ -17,6 +17,10 @@ const loginLimiter = rateLimit({
 
 // POST /api/auth/login  — single entry point for all roles
 UnifiedAuthRouter.post("/login", loginLimiter, HandleUnifiedLogin)
+
+// POST /api/auth/verify-device-otp — completes the Admin/HR mobile self-service
+// device-verification challenge login() issues (see utils/deviceBinding.js)
+UnifiedAuthRouter.post("/verify-device-otp", loginLimiter, HandleVerifyDeviceOtp)
 
 // Admin-only: fetch users available for impersonation by role
 UnifiedAuthRouter.get("/impersonate/candidates", VerifyAdminToken, GetImpersonationCandidates)
