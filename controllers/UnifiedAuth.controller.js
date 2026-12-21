@@ -52,6 +52,8 @@ export const HandleUnifiedLogin = async (req, res) => {
         }
 
         const loginIdentifier = identifier.trim()
+        const escapedIdentifier = loginIdentifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        const emailRegex = new RegExp(`^${escapedIdentifier}$`, "i")
         // Dedicated-DB tenant this login is running against (from X-Tenant-Code). Baked into
         // the minted token so every later request is validated against the same header.
         const loginTenantCode = (req.headers['x-tenant-code'] || '').toString().toUpperCase().trim() || null
@@ -192,7 +194,7 @@ export const HandleUnifiedLogin = async (req, res) => {
 
         // ─── 1. Search Admin collection (email only) ──────────────────────────
         try {
-            const admin = await Admin.findOne({ email: loginIdentifier })
+            const admin = await Admin.findOne({ email: emailRegex })
             if (admin) {
                 const isMatch = await bcrypt.compare(password, admin.password)
                 if (isMatch) {
@@ -208,7 +210,9 @@ export const HandleUnifiedLogin = async (req, res) => {
                     await attachAdminSession(admin)
                 }
             }
-        } catch (_) { /* Admin search failed silently — continue */ }
+        } catch (err) {
+            console.error("[UnifiedLogin] Admin lookup/session failed:", err?.message || err)
+        }
 
         // ─── 2. Search HumanResources collection (email or contactnumber) ─────
         try {
@@ -219,7 +223,7 @@ export const HandleUnifiedLogin = async (req, res) => {
             // still matches "field absent" and only blocks someone explicitly deactivated.
             const hr = await HumanResources.findOne({
                 $or: [
-                    { email: loginIdentifier },
+                    { email: emailRegex },
                     { contactnumber: loginIdentifier }
                 ],
                 status: { $ne: "Inactive" }
@@ -244,16 +248,18 @@ export const HandleUnifiedLogin = async (req, res) => {
                     )
                 }
             }
-        } catch (_) { /* HR search failed silently — continue */ }
+        } catch (err) {
+            console.error("[UnifiedLogin] HR lookup/session failed:", err?.message || err)
+        }
 
         // ─── 3. Search Employee collection (email or contactnumber, Active) ───
         try {
             const queryConditions = []
             if (loginIdentifier.includes("@")) {
-                queryConditions.push({ email: loginIdentifier })
+                queryConditions.push({ email: emailRegex })
             } else {
                 queryConditions.push({ contactnumber: loginIdentifier })
-                queryConditions.push({ email: loginIdentifier })
+                queryConditions.push({ email: emailRegex })
             }
 
             const employee = await Employee.findOne({
@@ -337,7 +343,9 @@ export const HandleUnifiedLogin = async (req, res) => {
                     )
                 }
             }
-        } catch (_) { /* Employee search failed silently — continue */ }
+        } catch (err) {
+            console.error("[UnifiedLogin] Employee lookup/session failed:", err?.message || err)
+        }
 
         // ─── Cross-link: same person, two separate login records ──────────────
         // The three lookups above are fully independent per-collection password

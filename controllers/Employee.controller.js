@@ -582,7 +582,12 @@ export const HandleCreateEmployeeForAdmin = async (req, res) => {
 
         // (Per-org active-email check removed — the global active check above already covers same-org actives.)
 
-        const hashedPassword = await bcrypt.hash(password, 10)
+        const trimmedPassword = String(password).trim()
+        if (trimmedPassword.length < 6) {
+            return res.status(400).json({ success: false, message: "Password must be at least 6 characters long" })
+        }
+
+        const hashedPassword = await bcrypt.hash(trimmedPassword, 10)
         const verificationcode = GenerateVerificationToken(6)
 
         // Manual empCode is optional — leave blank to auto-generate from the org's format.
@@ -656,7 +661,7 @@ export const HandleCreateEmployeeForAdmin = async (req, res) => {
             {
                 firstname,
                 lastname,
-                email: email || undefined,
+                email: (email && String(email).trim() !== "") ? String(email).trim().toLowerCase() : undefined,
                 contactnumber,
                 organizationID: organization._id,
                 joiningDate: (joiningDate && (typeof joiningDate === 'string' ? joiningDate.trim() !== "" : true)) ? new Date(joiningDate) : null,

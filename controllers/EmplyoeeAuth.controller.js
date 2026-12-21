@@ -61,7 +61,7 @@ export const HandleEmplyoeeSignup = async (req, res) => {
                         {
                             firstname,
                             lastname,
-                            email: (email && email.trim() !== "") ? email.trim() : undefined,
+                            email: (email && email.trim() !== "") ? email.trim().toLowerCase() : undefined,
                             contactnumber,
                             organizationID: organization._id,
                             joiningDate: (joiningDate && (typeof joiningDate === 'string' ? joiningDate.trim() !== "" : true)) ? new Date(joiningDate) : null,
