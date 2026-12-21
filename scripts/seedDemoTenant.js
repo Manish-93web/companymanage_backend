@@ -68,6 +68,10 @@ const upsert = async (Model, query, defaults) => {
 }
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -218,7 +222,9 @@ const seedEmployees = async (orgId, roster, leaveTypes, passwordHash) => {
     const created = {}
     const ordered = [...roster].sort((a, b) => (b.isManager ? 1 : 0) - (a.isManager ? 1 : 0))
     for (const r of ordered) {
-        const existing = await Employee.findOne({ organizationID: orgId, empCode: r.empCode })
+        // Match by email too — an employee may already exist under another empCode format
+        // (e.g. 'DEMO/0001'); creating it again would hit the unique email index.
+        const existing = await Employee.findOne({ organizationID: orgId, $or: [{ empCode: r.empCode }, { email: r.email }] })
         if (existing) { created[r.empCode] = existing; continue }
         const doc = buildEmployeeDoc(
             {
@@ -379,8 +385,21 @@ const seedMastersAndOwner = async () => {
     await seedDefaultRoles()
     const { seedLookups } = await import('../utils/seedLookups.js')
     await seedLookups()
-    const { bootstrapDedicatedOwner } = await import('../utils/tenantOwnerBootstrap.js')
-    await bootstrapDedicatedOwner(OWNER_EMAIL)
+    if (process.env.DEMO_ORG_ID) {
+        // Shared DB: bootstrapDedicatedOwner scopes the Owner role to the DB's isRootOrg,
+        // which here is a DIFFERENT (real) org. Scope it to the demo org only instead.
+        const owner = await HumanResources.findOne({ email: OWNER_EMAIL })
+        const { PermissionAssignment } = await import('../models/PermissionAssignment.model.js')
+        const existing = owner && await PermissionAssignment.findOne({ user: owner._id, userModel: 'HumanResources' })
+        if (owner && !(existing?.roles?.length)) {
+            const { assignOwnerRole } = await import('../utils/ownerAssignment.js')
+            await assignOwnerRole({ userId: owner._id, userModel: 'HumanResources', orgIds: [process.env.DEMO_ORG_ID] })
+            log(`Owner role assigned to ${OWNER_EMAIL}, scoped to the demo org only.`)
+        }
+    } else {
+        const { bootstrapDedicatedOwner } = await import('../utils/tenantOwnerBootstrap.js')
+        await bootstrapDedicatedOwner(OWNER_EMAIL)
+    }
 }
 
 const run = async () => {

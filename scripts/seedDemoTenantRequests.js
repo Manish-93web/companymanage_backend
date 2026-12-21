@@ -37,6 +37,10 @@ const daysAgo = (n) => utcMidnight(new Date(Date.now() - n * 86400000))
 const monthYearOf = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -71,6 +75,9 @@ const seedWfhOd = async (orgId, emps, hr) => {
         { code: 'DEMO0003', type: 'WFH', offset: 2, status: 'Pending' },
         { code: 'DEMO0004', type: 'OD', offset: 3, status: 'Approved', clientLocation: 'Client HQ, Andheri' },
         { code: 'DEMO0007', type: 'WFH', offset: 5, status: 'Rejected' },
+        { code: 'DEMO0002', type: 'WFH', offset: 6, status: 'Approved' },
+        { code: 'DEMO0002', type: 'WFH', offset: 1, status: 'Pending' },
+        { code: 'DEMO0001', type: 'OD', offset: 9, status: 'Approved', clientLocation: 'Client HQ, Andheri' },
     ]
     for (const d of defs) {
         const emp = emps[d.code]
@@ -110,6 +117,8 @@ const seedReimbursements = async (orgId, emps, hr, categories) => {
         { code: 'DEMO0003', category: 'Internet', title: 'March broadband bill', amount: 1200, status: 'Manager Approved', approvedAmount: 1200 },
         { code: 'DEMO0006', category: 'Food', title: 'Team lunch with prospect', amount: 1800, status: 'Settled', approvedAmount: 1800 },
         { code: 'DEMO0008', category: 'Travel', title: 'Cab fare — airport pickup', amount: 900, status: 'Rejected' },
+        { code: 'DEMO0002', category: 'Internet', title: 'November broadband bill', amount: 999, status: 'Settled', approvedAmount: 999 },
+        { code: 'DEMO0001', category: 'Food', title: 'Team offsite dinner', amount: 4200, status: 'Submitted' },
     ]
     for (const d of defs) {
         const emp = emps[d.code]
@@ -146,6 +155,8 @@ const seedRegularizations = async (orgId, emps, hr) => {
         { code: 'DEMO0004', offset: 4, type: 'Missing Check-out', status: 'Pending' },
         { code: 'DEMO0005', offset: 6, type: 'Missing Check-in', status: 'Approved' },
         { code: 'DEMO0009', offset: 8, type: 'Wrong Time', status: 'Rejected' },
+        { code: 'DEMO0002', offset: 10, type: 'Missing Check-out', status: 'Approved' },
+        { code: 'DEMO0001', offset: 12, type: 'Missing Check-in', status: 'Pending' },
     ]
     for (const d of defs) {
         const emp = emps[d.code]
@@ -189,6 +200,7 @@ const seedCompOffRequests = async (orgId, emps, hr) => {
     const defs = [
         { code: 'DEMO0002', offset: 14, dayType: 'Weekly-Off', status: 'Pending' },
         { code: 'DEMO0006', offset: 21, dayType: 'Holiday', status: 'Approved' },
+        { code: 'DEMO0001', offset: 28, dayType: 'Weekly-Off', status: 'Approved' },
     ]
     for (const d of defs) {
         const emp = emps[d.code]
@@ -233,6 +245,8 @@ const seedLoans = async (orgId, emps, hr) => {
         { code: 'DEMO0006', loanAmount: 40000, tenureMonths: 10, status: 'Approved' },
         { code: 'DEMO0008', loanAmount: 30000, tenureMonths: 6, status: 'Disbursed', paidInstallments: 2 },
         { code: 'DEMO0009', loanAmount: 20000, tenureMonths: 4, status: 'Rejected' },
+        { code: 'DEMO0002', loanAmount: 50000, tenureMonths: 10, status: 'Disbursed', paidInstallments: 3 },
+        { code: 'DEMO0001', loanAmount: 80000, tenureMonths: 12, status: 'Pending' },
     ]
     for (const d of defs) {
         const emp = emps[d.code]
@@ -253,7 +267,7 @@ const run = async () => {
     log(`Target organization: "${org.name}" (${org._id})`)
 
     const employees = await Employee.find({ organizationID: org._id, empCode: { $regex: `^${EMP_PREFIX}` } })
-    const emps = Object.fromEntries(employees.map((e) => [e.empCode, e]))
+    const emps = Object.fromEntries(employees.map((e) => [e.empCode.replace('/', ''), e]))  // existing rows may be 'DEMO/0001'
     const hr = await HumanResources.findOne({ email: 'hr@demo.hrms.local' })
     if (!employees.length) { log('ERROR: No demo employees found. Run scripts/seedDemoTenant.js first.'); await mongoose.connection.close(); process.exit(1) }
 

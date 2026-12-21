@@ -1,7 +1,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 //  Demo Tenant Seeder — run all 6 in order — scripts/seedDemoTenantAll.js
 // ─────────────────────────────────────────────────────────────────────────────
-//  Convenience wrapper: runs seedDemoTenant.js followed by the 5 extended seed
+//  Convenience wrapper: runs seedDemoTenant.js followed by the extended seed
 //  scripts, in the dependency order they require, stopping immediately if any
 //  one of them fails (so you always know exactly how far it got).
 //
@@ -21,6 +21,7 @@ const SCRIPTS = [
     'seedDemoTenantRecruitmentShift.js',
     'seedDemoTenantAppraisalLetters.js',
     'seedDemoTenantLifecyclePolicyPayroll.js',
+    'seedDemoTenantGaps.js',
 ]
 
 const runOne = (scriptName) => new Promise((resolve, reject) => {
@@ -34,7 +35,7 @@ const run = async () => {
         console.log(`\n[seedDemoTenantAll] ── Running ${script} ──`)
         await runOne(script)
     }
-    console.log('\n[seedDemoTenantAll] All 6 demo seed scripts completed successfully.')
+    console.log('\n[seedDemoTenantAll] All demo seed scripts completed successfully.')
 }
 
 run().catch((err) => {

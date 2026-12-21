@@ -60,6 +60,10 @@ const currentFY = () => {
 }
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -247,7 +251,7 @@ const seedArrears = async (orgId, employeesByCode) => {
 }
 
 // ── IncentiveType + Incentive ──────────────────────────────────────────────────
-const seedIncentives = async (orgId, employeesByCode) => {
+const seedIncentives = async (orgId, employeesByCode, hr) => {
     const typeDefs = [
         { name: 'Performance Bonus', direction: 'credit', frequency: 'Monthly' },
         { name: 'Referral Bonus', direction: 'credit', frequency: 'Monthly' },
@@ -272,7 +276,7 @@ const seedIncentives = async (orgId, employeesByCode) => {
         await Incentive.create({
             employee: emp._id, organizationID: orgId, month: now.getUTCMonth() + 1, year: now.getUTCFullYear(),
             amount: p.amount, incentiveTypeName: type.name, remarks: `${p.type} for this month.`,
-            createdById: null, createdByType: 'HR',
+            createdById: hr._id, createdByType: 'HR',  // required by the schema
         })
     }
 }
@@ -367,7 +371,7 @@ const run = async () => {
     log(`Target organization: "${org.name}" (${org._id})`)
 
     const employees = await Employee.find({ organizationID: org._id, empCode: { $regex: `^${EMP_PREFIX}` } })
-    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode, e]))
+    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode.replace('/', ''), e]))  // existing rows may be 'DEMO/0001'
     const hr = await HumanResources.findOne({ email: 'hr@demo.hrms.local' })
     const salarySets = Object.fromEntries((await SalarySet.find({ organizationID: org._id })).map((s) => [s.name, s]))
     if (!employees.length) { log('ERROR: No demo employees found. Run scripts/seedDemoTenant.js first.'); await mongoose.connection.close(); process.exit(1) }
@@ -380,7 +384,7 @@ const run = async () => {
     await seedNotices(org._id, hr);                                   log('Notices ready.')
     await seedSalaryRevisions(org._id, employeesByCode, salarySets, hr); log('Salary revisions ready.')
     await seedArrears(org._id, employeesByCode);                      log('Arrears ready.')
-    await seedIncentives(org._id, employeesByCode);                   log('Incentives ready.')
+    await seedIncentives(org._id, employeesByCode, hr);                  log('Incentives ready.')
     await seedSalaryCalculations(org._id, employees);                 log('Salary calculations ready.')
     await seedTaxDeclarations(org._id, employeesByCode, hr);          log('Tax declarations ready.')
     await seedTaxConfig();                                            log('Tax config ready.')

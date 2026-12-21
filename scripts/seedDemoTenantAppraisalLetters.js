@@ -48,6 +48,10 @@ const daysAgo = (n) => utcMidnight(new Date(Date.now() - n * 86400000))
 const daysFromNow = (n) => utcMidnight(new Date(Date.now() + n * 86400000))
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -203,6 +207,7 @@ const seedIssuedLetters = async (orgId, employees, letterType, template, brandPr
     const plan = [
         { code: 'DEMO0002', status: 'issued', ref: 'DEMO/OL/2025-26/0001' },
         { code: 'DEMO0006', status: 'materialized', ref: 'DEMO/OL/2025-26/0002' },
+        { code: 'DEMO0001', status: 'issued', ref: 'DEMO/OL/2025-26/0003' },
     ]
     for (const p of plan) {
         const emp = employees[p.code]
@@ -226,6 +231,8 @@ const seedEmployeeDocuments = async (orgId, employeesByCode, hr) => {
         { code: 'DEMO0002', docType: 'Aadhaar', number: '2222-3333-4444', verified: true },
         { code: 'DEMO0002', docType: 'PAN', number: 'ABCDE1234F', verified: true },
         { code: 'DEMO0003', docType: 'Aadhaar', number: '5555-6666-7777', verified: false },
+        { code: 'DEMO0001', docType: 'Aadhaar', number: '1111-2222-3333', verified: true },
+        { code: 'DEMO0001', docType: 'PAN', number: 'AARVS1234K', verified: false },
     ]
     for (const p of plan) {
         const emp = employeesByCode[p.code]
@@ -265,7 +272,7 @@ const run = async () => {
     log(`Target organization: "${org.name}" (${org._id})`)
 
     const employees = await Employee.find({ organizationID: org._id, empCode: { $regex: `^${EMP_PREFIX}` } })
-    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode, e]))
+    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode.replace('/', ''), e]))  // existing rows may be 'DEMO/0001'
     const manager = employeesByCode['DEMO0001']
     const hr = await HumanResources.findOne({ email: 'hr@demo.hrms.local' })
     if (!employees.length) { log('ERROR: No demo employees found. Run scripts/seedDemoTenant.js first.'); await mongoose.connection.close(); process.exit(1) }

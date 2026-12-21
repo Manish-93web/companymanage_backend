@@ -38,6 +38,10 @@ const utcMidnight = (d) => { const x = new Date(d); x.setUTCHours(0, 0, 0, 0); r
 const daysFromNow = (n) => utcMidnight(new Date(Date.now() + n * 86400000))
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -235,7 +239,7 @@ const run = async () => {
     const depts = Object.fromEntries((await Department.find({ organizationID: org._id }).lean()).map((d) => [d.name, d]))
     const desigs = Object.fromEntries((await Designation.find({ organizationID: org._id }).lean()).map((d) => [d.name, d]))
     const employees = await Employee.find({ organizationID: org._id, empCode: { $regex: `^${EMP_PREFIX}` } })
-    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode, e]))
+    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode.replace('/', ''), e]))  // existing rows may be 'DEMO/0001'
     const manager = employeesByCode['DEMO0001']
     const hr = await HumanResources.findOne({ email: 'hr@demo.hrms.local' })
     if (!employees.length) { log('ERROR: No demo employees found. Run scripts/seedDemoTenant.js first.'); await mongoose.connection.close(); process.exit(1) }

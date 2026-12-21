@@ -50,6 +50,10 @@ const utcMidnight = (d) => { const x = new Date(d); x.setUTCHours(0, 0, 0, 0); r
 const firstOfMonth = (y, m) => new Date(Date.UTC(y, m - 1, 1))
 
 const resolveDemoOrg = async () => {
+    // DEMO_ORG_ID pins the target org explicitly — needed when the demo org lives in a
+    // SHARED database next to real orgs, where the isRootOrg fallback below would
+    // pick the wrong (real) organization.
+    if (process.env.DEMO_ORG_ID) return Organization.findById(process.env.DEMO_ORG_ID)
     let org = await Organization.findOne({ tenantCode: TENANT_CODE })
     if (!org) org = await Organization.findOne({ isRootOrg: true })
     if (!org) {
@@ -248,10 +252,13 @@ const seedLeaveEncashment = async (orgId, employeesByCode, leaveTypes) => {
     if (!annual || !emp) return
     const exists = await LeaveEncashment.findOne({ employee: emp._id, leaveType: annual._id })
     if (exists) return
+    // encashedBy is required by the schema — attribute it to the demo HR staff login.
+    const hr = await HumanResources.findOne({ email: 'hr@demo.hrms.local' })
+    if (!hr) return
     await LeaveEncashment.create({
         employee: emp._id, leaveType: annual._id, organizationID: orgId,
         daysEncashed: 2, perDaySalary: 1200, totalAmount: 2400,
-        encashedBy: null, encashedByType: 'HumanResources', reason: 'Year-End', notes: 'Year-end encashment demo record.',
+        encashedBy: hr._id, encashedByType: 'HumanResources', reason: 'Year-End', notes: 'Year-end encashment demo record.',
     })
 }
 
@@ -273,7 +280,7 @@ const run = async () => {
     const depts = await Department.find({ organizationID: org._id }).lean()
     const deptMap = Object.fromEntries(depts.map((d) => [d.name, d]))
     const employees = await Employee.find({ organizationID: org._id, empCode: { $regex: `^${EMP_PREFIX}` } })
-    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode, e]))
+    const employeesByCode = Object.fromEntries(employees.map((e) => [e.empCode.replace('/', ''), e]))  // existing rows may be 'DEMO/0001'
     const leaveTypes = await LeaveType.find({ organizationID: org._id })
     if (!employees.length || !leaveTypes.length) {
         log('ERROR: Base demo data (employees/leave types) not found. Run scripts/seedDemoTenant.js first.')
