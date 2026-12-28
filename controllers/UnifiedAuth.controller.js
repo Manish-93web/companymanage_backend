@@ -9,7 +9,7 @@ import { GenerateJwtTokenAndSetCookiesHR } from "../utils/generatejwttokenandset
 import { GenerateJwtTokenAndSetCookiesEmployee } from "../utils/generatejwttokenandsetcookies.js"
 import { logAction } from "../utils/logger.js"
 import { resolveAttendancePolicy, isAppPunchAllowed, resolveAttendanceGeoContext } from "../utils/attendancePolicy.js"
-import { checkOrIssueDeviceOtp, verifyDeviceOtp } from "../utils/deviceBinding.js"
+import { checkOrIssueDeviceOtp, verifyDeviceOtp, checkDeviceApproval, findHREmployeeProfile } from "../utils/deviceBinding.js"
 
 // Role priority for determining primaryRole when multiple matches found
 const ROLE_PRIORITY = { Admin: 4, HR: 3, Manager: 2, Employee: 1 }
@@ -232,11 +232,19 @@ export const HandleUnifiedLogin = async (req, res) => {
             if (hr) {
                 const isMatch = await bcrypt.compare(password, hr.password)
                 if (isMatch) {
-                    // Same self-service OTP gate as Admin above — no human approver above
-                    // HR either, so a mismatched/unregistered mobile device is verified via
-                    // an emailed OTP rather than the GenerateRequest approval queue.
+                    // Mobile device gate for HR. An HR with an Employee profile (linked, or
+                    // the same email/phone in their org) goes through the same Device
+                    // Request approval queue as every employee: the request is raised on
+                    // that profile and an Admin/Owner/other HR approves it on the Device
+                    // Requests page (an HR cannot approve their own — see
+                    // isOwnEmployeeProfile in HandleUpdateRequestByHR). An HR with no
+                    // Employee profile has nothing for that queue to attach to, so they
+                    // keep the self-service emailed OTP.
                     if (isMobileClient) {
-                        const challenge = await checkOrIssueDeviceOtp({ userType: "HumanResources", userDoc: hr, device, email: hr.email })
+                        const profile = await findHREmployeeProfile(hr)
+                        const challenge = profile
+                            ? await checkDeviceApproval({ employee: profile, device })
+                            : await checkOrIssueDeviceOtp({ userType: "HumanResources", userDoc: hr, device, email: hr.email })
                         if (challenge) return res.status(challenge.status).json(challenge.body)
                     }
                     matchedHR = hr

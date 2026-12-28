@@ -7,8 +7,11 @@ import { fetchDescendantOrganizationIds } from "../utils/hierarchy.js"
 import { resolveScopedOrgIds } from "../utils/orgScopeGuard.js"
 import { logAction } from "../utils/logger.js"
 import { resolveManagedEmployeeIDs } from "../utils/managerTeamScope.js"
+import { isOwnEmployeeProfile } from "../utils/deviceBinding.js"
 
 const isDeviceRequest = (requesttitle) => DEVICE_REQUEST_TITLES.includes(requesttitle)
+
+const OWN_DEVICE_APPROVAL_MESSAGE = "You can't approve the device request for your own account. Ask an Admin or another HR to approve it."
 
 // Parse a Device Change Request's `requestconent` into a device object.
 // Example input: "DeviceId: 123, Model: iPhone, Name: John's iPhone, OS: iOS 17, FcmToken: abc..., FcmPlatform: ios, AppVersion: 1.0.5"
@@ -319,6 +322,16 @@ export const HandleUpdateRequestByHR = async (req, res) => {
             updateData.remark = "" // Clear remark for Approved/Pending
         }
 
+        // An HR's own mobile device is approved through this queue too (see UnifiedAuth's HR
+        // branch) — they must not be able to approve it themselves.
+        if (finalStatus === "Approved" && req.Role !== "Admin" && req.Role !== "Manager" && req.HRid) {
+            const target = await GenerateRequest.findOne(query).select("employee requesttitle").lean()
+            if (target && isDeviceRequest(target.requesttitle) &&
+                await isOwnEmployeeProfile({ hrId: req.HRid, employeeId: target.employee })) {
+                return res.status(403).json({ success: false, message: OWN_DEVICE_APPROVAL_MESSAGE })
+            }
+        }
+
         const request = await GenerateRequest.findOneAndUpdate(query, updateData, { new: true })
 
         if (!request) {
@@ -433,6 +446,16 @@ export const HandleBulkUpdateDeviceRequests = async (req, res) => {
                 const scopeQuery = { _id: requestID }
                 if (req.Role === "Manager") scopeQuery.employee = { $in: managerPrimarySubIds }
                 else if (req.Role !== "Admin") scopeQuery.organizationID = { $in: allowedOrgIDs }
+
+                // Same self-approval guard as HandleUpdateRequestByHR.
+                if (status === "Approved" && req.Role !== "Admin" && req.Role !== "Manager" && req.HRid) {
+                    const target = await GenerateRequest.findOne(scopeQuery).select("employee requesttitle").lean()
+                    if (target && isDeviceRequest(target.requesttitle) &&
+                        await isOwnEmployeeProfile({ hrId: req.HRid, employeeId: target.employee })) {
+                        errors.push({ id: requestID, message: OWN_DEVICE_APPROVAL_MESSAGE })
+                        continue
+                    }
+                }
 
                 const request = await GenerateRequest.findOneAndUpdate(scopeQuery, updateData, { new: true })
 

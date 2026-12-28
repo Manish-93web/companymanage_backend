@@ -16,12 +16,14 @@ const MAX_OTP_ATTEMPTS = 5
  */
 export const checkDeviceApproval = async ({ employee, device }) => {
     const { deviceId, deviceModel, deviceName, osVersion } = device
-    const { GenerateRequest } = await import('../models/GenerateRequest.model.js')
+    const { GenerateRequest, DEVICE_REQUEST_TITLES } = await import('../models/GenerateRequest.model.js')
 
     if (employee.device && employee.device.deviceId) {
         if (employee.device.deviceId !== deviceId) {
+            // Both titles, matching the inline Employee branch in UnifiedAuth — a pending
+            // "Device Approval" must count as pending too, not just "Device Change Request".
             const pendingRequest = await GenerateRequest.findOne({
-                requesttitle: "Device Change Request",
+                requesttitle: { $in: DEVICE_REQUEST_TITLES },
                 employee: employee._id,
                 status: "Pending"
             })
@@ -41,9 +43,10 @@ export const checkDeviceApproval = async ({ employee, device }) => {
         return null // matches — proceed
     }
 
-    // No device registered — auto-create approval request (existing flow)
+    // No device registered — auto-create approval request (existing flow). Checked against
+    // BOTH device-request titles so a retry never stacks a second pending row.
     const existingRequest = await GenerateRequest.findOne({
-        requesttitle: "Device Approval",
+        requesttitle: { $in: DEVICE_REQUEST_TITLES },
         employee: employee._id,
         status: "Pending"
     })
@@ -65,6 +68,55 @@ export const checkDeviceApproval = async ({ employee, device }) => {
             message: "Device not registered. Approval request sent to Admin/Manager/HR. Please wait for approval."
         }
     }
+}
+
+/**
+ * The Employee profile that belongs to an HR account, used so an HR's mobile device goes
+ * through the same Device Request approval queue as everyone else's.
+ *
+ * Resolution order:
+ *   1. HR.linkedEmployeeID (explicit link), if that employee is Active;
+ *   2. an Active Employee in the HR's own organization with the same email or the same
+ *      contact number — HR staff are routinely onboarded with both records but never linked.
+ * @returns {Promise<object|null>} the Employee document, or null if the HR has no profile.
+ */
+export const findHREmployeeProfile = async (hr) => {
+    if (!hr) return null
+    const { Employee } = await import('../models/Employee.model.js')
+
+    if (hr.linkedEmployeeID) {
+        const linked = await Employee.findOne({ _id: hr.linkedEmployeeID, status: "Active" })
+        if (linked) return linked
+    }
+
+    const orgId = hr.organizationID?._id || hr.organizationID
+    const or = []
+    if (hr.email) {
+        const escaped = String(hr.email).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        or.push({ email: new RegExp(`^${escaped}$`, "i") })
+    }
+    if (hr.contactnumber) or.push({ contactnumber: String(hr.contactnumber).trim() })
+    if (!orgId || or.length === 0) return null
+
+    return Employee.findOne({ organizationID: orgId, status: "Active", $or: or })
+}
+
+/**
+ * True when `employeeId` is the HR account `hrId`'s own Employee profile (see
+ * findHREmployeeProfile, plus Employee.linkedHRID). Used to stop an HR approving the
+ * Device Request for their own phone — that would make the approval queue self-service.
+ */
+export const isOwnEmployeeProfile = async ({ hrId, employeeId }) => {
+    if (!hrId || !employeeId) return false
+    const { HumanResources } = await import('../models/HR.model.js')
+    const { Employee } = await import('../models/Employee.model.js')
+
+    const employee = await Employee.findById(employeeId).select("linkedHRID").lean()
+    if (employee?.linkedHRID && String(employee.linkedHRID) === String(hrId)) return true
+
+    const hr = await HumanResources.findById(hrId).select("email contactnumber organizationID linkedEmployeeID")
+    const profile = await findHREmployeeProfile(hr)
+    return !!profile && String(profile._id) === String(employeeId)
 }
 
 /**
