@@ -14,6 +14,6 @@ export const transorter = nodemailer.createTransport({
 });
 
 export const sender = {
-    email: process.env.SENDER_EMAIL || "no-reply@sainttechnologies.com", // Adjust default sender as needed
-    name: process.env.SENDER_NAME || "SAINT TECHNOLOGIES",
+    email: process.env.SENDER_EMAIL || "support@digitalbrandai.com", // Adjust default sender as needed
+    name: process.env.SENDER_NAME || "DigitalBrandAI HRMS",
 };

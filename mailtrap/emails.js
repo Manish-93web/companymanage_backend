@@ -215,7 +215,7 @@ export const SendWelcomeEmail = async (email, firstname, lastname, role, orgID =
     try {
         console.log(`Attempting to send Welcome email to ${email}`);
         const name = `${firstname} ${lastname}`;
-        const companyInfoName = "Salon India Technologies Pvt Ltd"; 
+        const companyInfoName = "DigitalBrandAI HRMS";
 
         let htmlContent = WELCOME_EMAIL_TEMPLATE
             .replace(/{name}/g, name)

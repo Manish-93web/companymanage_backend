@@ -116,7 +116,7 @@ const DIGEST_BODY_V2 = "Hi {{1}},\n\nAttendance summary for {{2}}, as at {{3}}.\
 // The product footer, in one place. A footer is static text in an approved template —
 // changing this string means re-submitting every template that uses it for Meta approval,
 // so it must never be assembled per-caller.
-const KUEXA_FOOTER = "Powered By HRMS Kuexa";
+const PRODUCT_FOOTER = "Powered by DigitalBrandAI";
 
 // Meta rejects a template component that BEGINS or ENDS with a variable
 // ("Variables can't be at the start or end of the template"). Every header below therefore
@@ -171,7 +171,7 @@ export const WA_TEMPLATES = {
     leaveApproved: {
         name: env("WA_TPL_LEAVE_APPROVED", "saint_hrms_leave_approved"),
         languageCode: env("WA_TPL_LANG", "en"),
-        body: "Hi {{1}},\n\nYour leave request for {{2}} ({{3}}) has been approved by {{4}}.\n\nEnjoy your time off!\n\n— SAINT HRMS",
+        body: "Hi {{1}},\n\nYour leave request for {{2}} ({{3}}) has been approved by {{4}}.\n\nEnjoy your time off!\n\n— DigitalBrandAI HRMS",
         build: (ctx = {}) => ({
             bodyParams: [ctx.name, ctx.leaveType, ctx.dateRange, ctx.approver],
         }),
@@ -182,7 +182,7 @@ export const WA_TEMPLATES = {
     leaveManagerApproved: {
         name: env("WA_TPL_LEAVE_MANAGER_APPROVED", "saint_hrms_leave_manager_approved"),
         languageCode: env("WA_TPL_LANG", "en"),
-        body: "Hi {{1}},\n\nYour leave request for {{2}} ({{3}}) has been approved by your manager {{4}} and is now pending HR confirmation.\n\n— SAINT HRMS",
+        body: "Hi {{1}},\n\nYour leave request for {{2}} ({{3}}) has been approved by your manager {{4}} and is now pending HR confirmation.\n\n— DigitalBrandAI HRMS",
         build: (ctx = {}) => ({
             bodyParams: [ctx.name, ctx.leaveType, ctx.dateRange, ctx.manager],
         }),
@@ -192,7 +192,7 @@ export const WA_TEMPLATES = {
     leaveRejected: {
         name: env("WA_TPL_LEAVE_REJECTED", "saint_hrms_leave_rejected"),
         languageCode: env("WA_TPL_LANG", "en"),
-        body: "Hi {{1}},\n\nUnfortunately, your leave request for {{2}} ({{3}}) was rejected by {{4}}.\n\nReason: {{5}}\n\nPlease contact your manager for clarification.\n\n— SAINT HRMS",
+        body: "Hi {{1}},\n\nUnfortunately, your leave request for {{2}} ({{3}}) was rejected by {{4}}.\n\nReason: {{5}}\n\nPlease contact your manager for clarification.\n\n— DigitalBrandAI HRMS",
         build: (ctx = {}) => ({
             bodyParams: [ctx.name, ctx.leaveType, ctx.dateRange, ctx.approver, ctx.reason || "Not specified"],
         }),
@@ -202,7 +202,7 @@ export const WA_TEMPLATES = {
     salarySlipPublished: {
         name: env("WA_TPL_SALARY_SLIP", "saint_hrms_salary_slip_published"),
         languageCode: env("WA_TPL_LANG", "en"),
-        body: "Hi {{1}},\n\nYour salary slip for {{2}} has been published. Net amount: ₹{{3}}.\n\n— SAINT HRMS",
+        body: "Hi {{1}},\n\nYour salary slip for {{2}} has been published. Net amount: ₹{{3}}.\n\n— DigitalBrandAI HRMS",
         build: (ctx = {}) => ({
             bodyParams: [ctx.name, ctx.monthYear, ctx.netAmount],
         }),
@@ -223,7 +223,7 @@ export const WA_TEMPLATES = {
         languageCode: env("WA_TPL_LANG", "en"),
         header: "{{1}} Attendance Update",
         body: DIGEST_IS_V2 ? DIGEST_BODY_V2 : DIGEST_BODY_V1,
-        footer: "Powered by SAINT HRMS",
+        footer: PRODUCT_FOOTER,
         // TWO approved shapes exist, and the shape MUST match whichever template name is in use or
         // Meta rejects the send on parameter count:
         //   v1 `saint_hrms_attendance_digest_daily` — 8 body vars, carries a "Shift: X (starts Y)"
@@ -290,7 +290,7 @@ export const WA_TEMPLATES = {
         languageCode: env("WA_TPL_LANG", "en"),
         header: PROBATION_HEADER,
         body: "Hi {{1}},\n\nCongratulations! You have successfully completed your probation period and are now confirmed as a permanent employee, with effect from {{2}}.\n\nConfirmed by: {{3}}\n\nWe look forward to your continued contribution.",
-        footer: KUEXA_FOOTER,
+        footer: PRODUCT_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(PROBATION_HEADER, ctx.companyName)],
             bodyParams: [ctx.name, ctx.effectiveDate, ctx.confirmedBy],
@@ -308,7 +308,7 @@ export const WA_TEMPLATES = {
         // The closing line is not filler: without it the body would END on {{5}} and Meta
         // rejects the template at submission ("Variables can't be at the start or end").
         body: "Hi {{1}},\n\n{{2}} ({{3}}) has completed their probation period and has been confirmed as a permanent employee.\n\nConfirmed by: {{4}}\nConfirmed on: {{5}}\n\nNo action is required from your side.",
-        footer: KUEXA_FOOTER,
+        footer: PRODUCT_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(PROBATION_HEADER, ctx.companyName)],
             bodyParams: [ctx.recipientName || "Team", ctx.empName, ctx.empCode || "-", ctx.confirmedBy, ctx.confirmedOn],
@@ -323,7 +323,7 @@ export const WA_TEMPLATES = {
         languageCode: env("WA_TPL_LANG", "en"),
         header: ATTENDANCE_HEADER,
         body: "Hi {{1}},\n\nOur records show {{2}} attendance day(s) that still need to be regularized — these are days marked absent, or where a check-in or check-out is missing.\n\nDates: {{3}}\n\nPlease raise an attendance regularization request from the HRMS app so your attendance is corrected before payroll is processed.",
-        footer: KUEXA_FOOTER,
+        footer: PRODUCT_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(ATTENDANCE_HEADER, ctx.companyName)],
             // Reuse the same list formatter the digest uses: it strips newlines, caps the
@@ -354,7 +354,7 @@ export const WA_TEMPLATES = {
         // Closing sentence is load-bearing: Meta rejects a template whose body ends on a
         // variable ("Variables can't be at the start or end of the template").
         body: "Hi {{1}},\n\nA new {{2}} notice has been published for you:\n\n*{{3}}*\n\nPublished on: {{4}}\n\nPlease open the HRMS app to read it in full.",
-        footer: KUEXA_FOOTER,
+        footer: PRODUCT_FOOTER,
         build: (ctx = {}) => ({
             headerParams: [fitHeaderCompany(NOTICE_HEADER, ctx.companyName)],
             bodyParams: [
@@ -372,7 +372,7 @@ export const WA_TEMPLATES = {
     resignationSubmitted: {
         name: env("WA_TPL_RESIGNATION", "saint_hrms_resignation_submitted"),
         languageCode: env("WA_TPL_LANG", "en"),
-        body: "Hi {{1}},\n\nA resignation has been submitted by {{2}} ({{3}}) on {{4}}.\nLast Working Day requested: {{5}}.\n\nPlease process the exit checklist.\n\n— SAINT HRMS",
+        body: "Hi {{1}},\n\nA resignation has been submitted by {{2}} ({{3}}) on {{4}}.\nLast Working Day requested: {{5}}.\n\nPlease process the exit checklist.\n\n— DigitalBrandAI HRMS",
         build: (ctx = {}) => ({
             bodyParams: [ctx.hrName || "Team", ctx.empName, ctx.empCode || "-", ctx.submittedDate, ctx.lastWorkingDay],
         }),

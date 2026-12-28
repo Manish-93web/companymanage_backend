@@ -500,7 +500,7 @@ class NotificationService {
         // 3. Ultimate fallback — DigitalBrandAI HRMS default app icon (env-configurable).
         // PNG preferred over JPEG for transparency support (no white box around logo
         // in notification preview).
-        const defaultIcon = process.env.DEFAULT_PUSH_IMAGE_URL || "/uploads/saint-hrms-logo.png";
+        const defaultIcon = process.env.DEFAULT_PUSH_IMAGE_URL || "/uploads/digitalbrandai-logo.png";
         return this._toAbsoluteUrl(defaultIcon);
     }
 
