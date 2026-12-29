@@ -3705,6 +3705,80 @@ export const HandleGetAttendance = async (req, res) => {
     }
 };
 
+// "HH:MM" → minutes after midnight (null when unparseable).
+const hhmmToMinutes = (v) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(v || "").trim());
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+};
+
+// Today's office hours for the dashboard timers (Office Hours / Working Till Now / Time Left).
+// Same precedence HandleGetCurrentShift uses: a dated ShiftSchedule override, then the active
+// EmployeeShift assignment; with neither, the org's WorkingHours (standardWorkingHours or its
+// dayStart→dayEnd span), and 9h only as the last resort. Shift length is the start→end span
+// (10:00–18:00 = 8h; overnight shifts wrap past midnight).
+const resolveTodayShiftInfo = async (employee, today) => {
+    let shift = null;
+    let source = null;
+    try {
+        const nextDay = new Date(today.getTime() + 24 * 60 * 60 * 1000);
+        const override = await ShiftSchedule.findOne({
+            employeeID: employee._id,
+            date: { $gte: today, $lt: nextDay },
+            status: { $ne: "Cancelled" }
+        }).populate("shiftID").lean();
+        if (override?.type === "WeeklyOff") {
+            return { source: "WeeklyOff", isWeeklyOff: true, shiftName: null, startTime: null, endTime: null, workMinutes: 0 };
+        }
+        if (override?.type === "Shift" && override.shiftID) {
+            shift = override.shiftID;
+            source = "ScheduleOverride";
+        } else {
+            const assignment = await EmployeeShift.getCurrentAssignment(employee._id, today);
+            if (assignment?.shiftID) {
+                shift = assignment.shiftID;
+                source = "Shift";
+            }
+        }
+    } catch (_) { /* fall through to org default */ }
+
+    const span = (start, end) => {
+        const s = hhmmToMinutes(start), e = hhmmToMinutes(end);
+        if (s === null || e === null) return null;
+        const d = (e - s + 24 * 60) % (24 * 60);
+        return d > 0 ? d : null;
+    };
+
+    if (shift) {
+        const minutes = span(shift.startTime, shift.endTime) ?? (shift.workingHours > 0 ? Math.round(shift.workingHours * 60) : null);
+        if (minutes) {
+            return {
+                source, isWeeklyOff: false,
+                shiftName: shift.shiftName || null,
+                startTime: shift.startTime || null,
+                endTime: shift.endTime || null,
+                breakMinutes: shift.breakDuration || 0,
+                workMinutes: minutes
+            };
+        }
+    }
+
+    try {
+        const wh = await WorkingHours.findOne({ organizationID: employee.organizationID, isActive: true })
+            .select("standardWorkingHours dayStartTime dayEndTime").lean();
+        const minutes = (wh?.standardWorkingHours > 0 ? Math.round(wh.standardWorkingHours * 60) : null)
+            ?? span(wh?.dayStartTime, wh?.dayEndTime);
+        if (minutes) {
+            return {
+                source: "Organization", isWeeklyOff: false, shiftName: null,
+                startTime: wh.dayStartTime || null, endTime: wh.dayEndTime || null,
+                breakMinutes: 0, workMinutes: minutes
+            };
+        }
+    } catch (_) { /* fall through */ }
+
+    return { source: "Default", isWeeklyOff: false, shiftName: null, startTime: null, endTime: null, breakMinutes: 0, workMinutes: 9 * 60 };
+};
+
 // Get today's attendance for current employee
 export const HandleGetTodayAttendance = async (req, res) => {
     try {
@@ -3729,6 +3803,8 @@ export const HandleGetTodayAttendance = async (req, res) => {
         }
 
         const today = normalizeDate(new Date());
+        // Drives the dashboards' Office Hours / Time Left timers — returned on every branch.
+        const shift = await resolveTodayShiftInfo(employee, today);
         const tomorrow = new Date(today);
         tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -3759,6 +3835,7 @@ export const HandleGetTodayAttendance = async (req, res) => {
                 return res.status(200).json({
                     success: true,
                     message: "Today is an approved leave",
+                    shift,
                     data: {
                         _id: "leave_" + leave._id,
                         date: today,
@@ -3775,6 +3852,7 @@ export const HandleGetTodayAttendance = async (req, res) => {
             return res.status(200).json({
                 success: true,
                 message: "No attendance record for today",
+                shift,
                 data: null
             });
         }
@@ -3786,6 +3864,7 @@ export const HandleGetTodayAttendance = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: "Today's attendance retrieved successfully",
+            shift,
             data: {
                 ...attendance.toObject(),
                 totalWorkingHours: totalHours,
