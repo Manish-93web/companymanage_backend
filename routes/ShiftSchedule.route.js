@@ -1,6 +1,6 @@
 import express from 'express';
 import { HandleCreateSchedule, HandleBulkCreateSchedules, HandleGetScheduleByDate, HandleGetEmployeeSchedule, HandleGetMonthSchedule, HandleUpdateSchedule, HandleDeleteSchedule, HandleGetShiftCoverage, HandleGenerateSchedule } from '../controllers/ShiftSchedule.controller.js';
-import { VerifyHRorAdminToken, VerifyEmployeeToken } from '../middlewares/Auth.middleware.js';
+import { VerifyHRorAdminToken, VerifyEmployeeToken, VerifyEmployeeOrHRSelfToken } from '../middlewares/Auth.middleware.js';
 // authorizeOrRole keeps every legacy role working AND admits any RBAC role holding the
 // key — a permitted EMPLOYEE has req.Role = their EMrole ("Employee"/custom), which never
 // matches the fixed HR-* strings. See docs/ORG_SCOPE.md §7 rule 5.
@@ -23,7 +23,7 @@ router.post('/generate', VerifyHRorAdminToken, authorizeOrRole("SHIFT_MANAGE", "
 router.get('/date', VerifyHRorAdminToken, authorizeOrRole("SHIFT_MANAGE", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager", "Employee", "HR"), HandleGetScheduleByDate);
 
 // Get employee schedule (New - Token based)
-router.get('/employee', VerifyEmployeeToken, HandleGetEmployeeSchedule);
+router.get('/employee', VerifyEmployeeOrHRSelfToken, HandleGetEmployeeSchedule);
 
 // Get employee schedule (Old - ID based).
 //

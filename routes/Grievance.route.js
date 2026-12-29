@@ -2,7 +2,7 @@ import express from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import {
     VerifyHRorAdminToken,
-    VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
 } from '../middlewares/Auth.middleware.js'
 import { authorize } from '../middlewares/authorizePermission.js'
@@ -56,13 +56,13 @@ const anonymousAccessLimiter = rateLimit({
 })
 
 // ─── Employee (self-service) ───────────────────────────────────────────────────
-router.post('/raise', VerifyEmployeeToken, requireOrgFeature('grievanceModuleEnabled'), HandleRaiseGrievance)
-router.get('/my', VerifyEmployeeToken, HandleMyGrievances)
-router.get('/my/:id', VerifyEmployeeToken, HandleMyGrievanceDetail)
-router.post('/my/:id/comment', VerifyEmployeeToken, HandleMyGrievanceComment)
-router.patch('/my/:id/withdraw', VerifyEmployeeToken, HandleWithdrawGrievance)
-router.post('/my/:id/feedback', VerifyEmployeeToken, HandleGrievanceFeedback)
-router.patch('/my/:id/edit', VerifyEmployeeToken, HandleEditGrievance)
+router.post('/raise', VerifyEmployeeOrHRSelfToken, requireOrgFeature('grievanceModuleEnabled'), HandleRaiseGrievance)
+router.get('/my', VerifyEmployeeOrHRSelfToken, HandleMyGrievances)
+router.get('/my/:id', VerifyEmployeeOrHRSelfToken, HandleMyGrievanceDetail)
+router.post('/my/:id/comment', VerifyEmployeeOrHRSelfToken, HandleMyGrievanceComment)
+router.patch('/my/:id/withdraw', VerifyEmployeeOrHRSelfToken, HandleWithdrawGrievance)
+router.post('/my/:id/feedback', VerifyEmployeeOrHRSelfToken, HandleGrievanceFeedback)
+router.patch('/my/:id/edit', VerifyEmployeeOrHRSelfToken, HandleEditGrievance)
 
 // ─── Anonymous self-service (§4.3) — deliberately NO auth middleware; the access code itself
 // is the credential. Registered here, before /config and the handler-facing routes below, so

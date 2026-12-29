@@ -1,7 +1,7 @@
 import express from 'express'
 import {
     VerifyHRorAdminToken,
-    VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
 } from '../middlewares/Auth.middleware.js'
 import { authorize } from '../middlewares/authorizePermission.js'
@@ -32,8 +32,8 @@ const assetView = authorize('ASSET_VIEW', { allowHRLegacyFallback: false })
 const assetManage = authorize('ASSET_MANAGE', { allowHRLegacyFallback: false })
 
 // ─── Employee (self-service) ───────────────────────────────────────────────────
-router.get('/my', VerifyEmployeeToken, HandleMyAssets)
-router.post('/my/:assignmentID/acknowledge', VerifyEmployeeToken, HandleAcknowledgeAssignment)
+router.get('/my', VerifyEmployeeOrHRSelfToken, HandleMyAssets)
+router.post('/my/:assignmentID/acknowledge', VerifyEmployeeOrHRSelfToken, HandleAcknowledgeAssignment)
 
 // ─── Config — read: any authenticated caller; write: ASSET_MANAGE ─────────────
 router.get('/config/categories', VerifyAnyAuthenticatedUser, HandleGetAssetCategories)

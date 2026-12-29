@@ -2,6 +2,7 @@ import express from 'express'
 import {
     VerifyHRorAdminToken,
     VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
     RoleAuthorization
 } from '../middlewares/Auth.middleware.js'
@@ -37,8 +38,8 @@ const selfTeamOrManage = authorizeOrRole('APPRAISAL_MANAGE', 'Manager', 'Employe
 // ─── Employee (self-service) ──────────────────────────────────────────────────
 // GET /api/v1/goal/my                    → own goals
 // GET /api/v1/goal/for-cycle/:cycleId    → own goals scored under one appraisal cycle
-router.get('/my',                   VerifyEmployeeToken, HandleGetMyGoals)
-router.get('/for-cycle/:cycleId',   VerifyEmployeeToken, HandleGetMyGoalsForCycle)
+router.get('/my',                   VerifyEmployeeOrHRSelfToken, HandleGetMyGoals)
+router.get('/for-cycle/:cycleId',   VerifyEmployeeOrHRSelfToken, HandleGetMyGoalsForCycle)
 
 // ─── Manager ──────────────────────────────────────────────────────────────────
 // GET /api/v1/goal/my-team               → resolved team's goals

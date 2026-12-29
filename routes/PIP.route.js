@@ -2,6 +2,7 @@ import express from 'express'
 import {
     VerifyHRorAdminToken,
     VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
     RoleAuthorization
 } from '../middlewares/Auth.middleware.js'
@@ -40,8 +41,8 @@ const teamOrManage = authorizeOrRole('APPRAISAL_MANAGE', 'Manager')
 // Gated on VerifyEmployeeToken ALONE: acknowledging your own plan cannot require a
 // Performance-module permission you will never be granted. Both handlers hard-scope to
 // req.EMid.
-router.get('/my',          VerifyEmployeeToken, HandleGetMyPIPs)
-router.post('/acknowledge', VerifyEmployeeToken, HandleAcknowledgePIP)
+router.get('/my',          VerifyEmployeeOrHRSelfToken, HandleGetMyPIPs)
+router.post('/acknowledge', VerifyEmployeeOrHRSelfToken, HandleAcknowledgePIP)
 
 // ─── Manager ──────────────────────────────────────────────────────────────────
 router.get('/my-team',     VerifyEmployeeToken, RoleAuthorization('Manager'), HandleGetTeamPIPs)

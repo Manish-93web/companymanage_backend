@@ -29,7 +29,7 @@ import {
     HandleTDSRegister,
     HandleGetMyForm12BA,
 } from "../controllers/IncomeTaxReport.controller.js";
-import { VerifyHRorAdminToken, VerifyEmployeeToken } from "../middlewares/Auth.middleware.js";
+import { VerifyHRorAdminToken, VerifyEmployeeOrHRSelfToken } from "../middlewares/Auth.middleware.js";
 import { authorize } from "../middlewares/authorizePermission.js";
 import { form16Upload, form16ZipUpload } from "../middlewares/upload.middleware.js";
 import { withTenantAcrossUpload } from "../middlewares/tenantUpload.middleware.js";
@@ -63,15 +63,15 @@ router.get("/year-on-year/:employeeId",           VerifyHRorAdminToken, allowedR
 router.get("/form-12ba/:employeeId",              VerifyHRorAdminToken, allowedRoles, HandleForm12BA);
 
 // ── Employee self-service tax portal (/me routes — BEFORE /:employeeId wildcard) ──
-router.get("/me/profile",            VerifyEmployeeToken, HandleGetMyTaxProfile);
-router.get("/me/tds-summary",        VerifyEmployeeToken, HandleGetMyTDSSummary);
-router.get("/me/annual-computation", VerifyEmployeeToken, HandleGetMyAnnualComputation);
-router.get("/me/regime-comparison",  VerifyEmployeeToken, HandleGetMyRegimeComparison);
-router.get("/me/hra-exemption",      VerifyEmployeeToken, HandleGetMyHRAExemption);
-router.get("/me/form-12ba",          VerifyEmployeeToken, HandleGetMyForm12BA);
+router.get("/me/profile",            VerifyEmployeeOrHRSelfToken, HandleGetMyTaxProfile);
+router.get("/me/tds-summary",        VerifyEmployeeOrHRSelfToken, HandleGetMyTDSSummary);
+router.get("/me/annual-computation", VerifyEmployeeOrHRSelfToken, HandleGetMyAnnualComputation);
+router.get("/me/regime-comparison",  VerifyEmployeeOrHRSelfToken, HandleGetMyRegimeComparison);
+router.get("/me/hra-exemption",      VerifyEmployeeOrHRSelfToken, HandleGetMyHRAExemption);
+router.get("/me/form-12ba",          VerifyEmployeeOrHRSelfToken, HandleGetMyForm12BA);
 
 // ── Form 16 (Employee self-service — must be BEFORE /:employeeId wildcard) ────
-router.get("/form16/my/:fy",         VerifyEmployeeToken, HandleGetMyForm16);
+router.get("/form16/my/:fy",         VerifyEmployeeOrHRSelfToken, HandleGetMyForm16);
 
 // ── Form 16 (HR / Admin) ──────────────────────────────────────────────────────
 router.get("/form16",                                        VerifyHRorAdminToken, form16View, HandleGetForm16Records);

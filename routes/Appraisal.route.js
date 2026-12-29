@@ -2,6 +2,7 @@ import express from 'express'
 import {
     VerifyHRorAdminToken,
     VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
     RoleAuthorization
 } from '../middlewares/Auth.middleware.js'
@@ -56,8 +57,8 @@ const anyEmployee   = VerifyEmployeeToken
 // ─── Employee routes ──────────────────────────────────────────────────────────
 // GET  /api/v1/appraisal/my                    → Employee views own appraisals
 // POST /api/v1/appraisal/submit-self            → Employee submits self-assessment
-router.get('/my',              anyEmployee, HandleGetMyAppraisal)
-router.post('/submit-self',    anyEmployee, HandleSubmitSelfAssessment)
+router.get('/my',              VerifyEmployeeOrHRSelfToken, HandleGetMyAppraisal)
+router.post('/submit-self',    VerifyEmployeeOrHRSelfToken, HandleSubmitSelfAssessment)
 
 // ─── Manager routes ───────────────────────────────────────────────────────────
 // GET  /api/v1/appraisal/my-team               → Manager views team appraisals

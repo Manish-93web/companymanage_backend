@@ -22,7 +22,7 @@ import {
     HandleAttachMyLetterPdf,
     HandleMaterializeMyLetter,
 } from '../controllers/IssuedLetter.controller.js';
-import { VerifyHRorAdminToken, VerifyAnyAuthenticatedUser, VerifyEmployeeToken } from '../middlewares/Auth.middleware.js';
+import { VerifyHRorAdminToken, VerifyAnyAuthenticatedUser, VerifyEmployeeOrHRSelfToken } from '../middlewares/Auth.middleware.js';
 import { authorizeOrRole } from '../middlewares/authorizePermission.js';
 import { letterPdfUpload } from '../middlewares/upload.middleware.js';
 import { requireOrgFeature } from '../middlewares/requireOrgFeature.js';
@@ -43,18 +43,18 @@ const approveAuth = [VerifyHRorAdminToken, authorizeOrRole('LETTER_APPROVE', 'HR
 // handlers is scoped to `subject.employeeID === req.EMid` in the QUERY, so the token is
 // the whole authorization — there is no id a caller can pass to reach someone else's
 // letter. Registered BEFORE '/:letterID' so "my" is never read as a letter id.
-router.get('/my', VerifyEmployeeToken, HandleGetMyLetters);
-router.get('/my/:letterID', VerifyEmployeeToken, HandleGetMyLetter);
+router.get('/my', VerifyEmployeeOrHRSelfToken, HandleGetMyLetters);
+router.get('/my/:letterID', VerifyEmployeeOrHRSelfToken, HandleGetMyLetter);
 // The employee e-signature. The candidate equivalent lives on the OTP-gated careers
 // route (Careers.controller.js HandleRespondOffer) — same acknowledgement record, a
 // different proof of identity.
-router.post('/my/:letterID/acknowledge', VerifyEmployeeToken, HandleAcknowledgeMyLetter);
+router.post('/my/:letterID/acknowledge', VerifyEmployeeOrHRSelfToken, HandleAcknowledgeMyLetter);
 // Materialize-on-first-open has to work for the subject too, or an employee's own letter
 // would sit unrasterized until an HR happened to open it.
-router.post('/my/:letterID/attach', VerifyEmployeeToken, letterPdfUpload.single('file'), HandleAttachMyLetterPdf);
+router.post('/my/:letterID/attach', VerifyEmployeeOrHRSelfToken, letterPdfUpload.single('file'), HandleAttachMyLetterPdf);
 // PREFERRED over /attach: the server renders it, so an employee opening an older letter is
 // never the one whose browser has to rasterize a multi-page legal document.
-router.post('/my/:letterID/materialize', VerifyEmployeeToken, HandleMaterializeMyLetter);
+router.post('/my/:letterID/materialize', VerifyEmployeeOrHRSelfToken, HandleMaterializeMyLetter);
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
 router.get('/all', ...readAuth, HandleAllIssuedLetters);

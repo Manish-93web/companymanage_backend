@@ -117,14 +117,14 @@ export const VerifyEmployeeOrHRSelfToken = async (req, res, next) => {
             return res.status(404).json({
                 success: false,
                 code: "NO_EMPLOYEE_PROFILE",
-                message: "Your HR account has no employee profile, so attendance can't be recorded. Ask an Admin to create or link your employee profile."
+                message: "Your HR account has no employee profile, so self-service features (attendance, letters, assets, …) aren't available. Ask an Admin to create or link your employee profile."
             })
         }
 
         const selfID = String(profile._id)
         // Self-service only — an HR token must never use these routes to read someone else.
         if (req.query?.employeeID && String(req.query.employeeID) !== selfID) {
-            return res.status(403).json({ success: false, message: "You can only view your own attendance here." })
+            return res.status(403).json({ success: false, message: "You can only view your own records here." })
         }
 
         req.EMid = selfID

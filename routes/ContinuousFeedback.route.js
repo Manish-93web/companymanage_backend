@@ -2,6 +2,7 @@ import express from 'express'
 import {
     VerifyHRorAdminToken,
     VerifyEmployeeToken,
+    VerifyEmployeeOrHRSelfToken,
     VerifyAnyAuthenticatedUser,
     RoleAuthorization
 } from '../middlewares/Auth.middleware.js'
@@ -32,7 +33,7 @@ const selfTeamOrManage = authorizeOrRole('APPRAISAL_MANAGE', 'Manager', 'Employe
 
 // ─── Employee ─────────────────────────────────────────────────────────────────
 // GET /api/v1/continuous-feedback/my     → Shared notes about me (+ anything I wrote)
-router.get('/my',        VerifyEmployeeToken, HandleGetMyFeedback)
+router.get('/my',        VerifyEmployeeOrHRSelfToken, HandleGetMyFeedback)
 
 // ─── Manager ──────────────────────────────────────────────────────────────────
 // GET /api/v1/continuous-feedback/my-team → Shared notes about my resolved team
