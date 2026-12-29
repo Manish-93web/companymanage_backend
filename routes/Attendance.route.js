@@ -21,19 +21,21 @@ import {
     HandleBulkOverrideAttendanceStatus
 } from '../controllers/Attendance.controller.js'
 import { HandlePreviewRealtimeAttendance, HandleCommitRealtimeAttendance } from '../controllers/AttendanceRealtimeImport.controller.js'
-import { VerifyEmployeeToken, VerifyHRToken, VerifyEmployeeOrHRToken, VerifyHRorAdminToken } from '../middlewares/Auth.middleware.js'
+import { VerifyHRToken, VerifyEmployeeOrHRToken, VerifyHRorAdminToken, VerifyEmployeeOrHRSelfToken } from '../middlewares/Auth.middleware.js'
 import { authorizeOrRole, authorize } from '../middlewares/authorizePermission.js'
 import { upload } from '../middlewares/upload.middleware.js'
 
 const router = express.Router()
 
-// Employee routes - Check in/out and get own attendance (must come before /:attendanceID)
-router.post("/check-in", VerifyEmployeeToken, HandleCheckIn)
-router.post("/check-out", VerifyEmployeeToken, HandleCheckOut)
+// Self-service routes - Check in/out and get own attendance (must come before /:attendanceID).
+// Accept an Employee token, or an HR token resolved to that HR's own Employee profile, so HR
+// staff check in/out exactly like everyone else (see VerifyEmployeeOrHRSelfToken).
+router.post("/check-in", VerifyEmployeeOrHRSelfToken, HandleCheckIn)
+router.post("/check-out", VerifyEmployeeOrHRSelfToken, HandleCheckOut)
 // Resolved selfie policy for the logged-in employee (mobile/web pre-flight)
-router.get("/selfie-policy", VerifyEmployeeToken, HandleGetSelfiePolicy)
-router.get("/today", VerifyEmployeeToken, HandleGetTodayAttendance)
-router.get("/my-attendance", VerifyEmployeeToken, HandleGetAttendanceByEmployee)
+router.get("/selfie-policy", VerifyEmployeeOrHRSelfToken, HandleGetSelfiePolicy)
+router.get("/today", VerifyEmployeeOrHRSelfToken, HandleGetTodayAttendance)
+router.get("/my-attendance", VerifyEmployeeOrHRSelfToken, HandleGetAttendanceByEmployee)
 
 // HR/Admin routes - Get all attendance with filters (must come before /:attendanceID)
 router.get("/all", VerifyHRorAdminToken, authorizeOrRole("ATTENDANCE_VIEW", "HR-HR", "HR-Admin", "HR-Manager", "Admin", "Manager"), HandleGetAllAttendance)

@@ -78,6 +78,69 @@ export const VerifyEmployeeToken = async (req, res, next) => {
     }
 }
 
+// Self-service attendance (check-in/out, today, my-attendance, selfie-policy) for BOTH an
+// Employee session and an HR session. Attendance always belongs to an Employee record, so an
+// HR token is resolved to that HR's OWN Employee profile (findHREmployeeProfile — the linked
+// one, or the Active employee in their org with the same email/phone) and the request then
+// runs exactly as that employee's self-service call: same geofence, selfie, shift and punch-
+// channel rules, and req.HRid is deliberately NOT set, so the handlers treat it as a self
+// punch rather than an HR manual entry for someone else.
+export const VerifyEmployeeOrHRSelfToken = async (req, res, next) => {
+    const authHeader = req.headers.authorization
+    const token = authHeader && authHeader.startsWith('Bearer ')
+        ? authHeader.substring(7)
+        : (req.cookies.EMtoken || req.cookies.HRtoken)
+
+    let decoded = null
+    try {
+        decoded = token ? jwt.verify(token, process.env.JWT_SECRET) : null
+    } catch {
+        decoded = null
+    }
+
+    // Anything that is not a valid HR token keeps the exact Employee-token behaviour
+    // (including its error responses).
+    if (!decoded?.HRid || decoded.EMid) return VerifyEmployeeToken(req, res, next)
+
+    try {
+        const { HumanResources } = await import('../models/HR.model.js')
+        const { findHREmployeeProfile } = await import('../utils/deviceBinding.js')
+
+        const hr = await HumanResources.findById(decoded.HRid)
+            .select('email contactnumber organizationID linkedEmployeeID status')
+        if (!hr || hr.status === 'Inactive') {
+            return res.status(401).json({ success: false, message: "Session expired. Please log in again.", gologin: true })
+        }
+
+        const profile = await findHREmployeeProfile(hr)
+        if (!profile) {
+            return res.status(404).json({
+                success: false,
+                code: "NO_EMPLOYEE_PROFILE",
+                message: "Your HR account has no employee profile, so attendance can't be recorded. Ask an Admin to create or link your employee profile."
+            })
+        }
+
+        const selfID = String(profile._id)
+        // Self-service only — an HR token must never use these routes to read someone else.
+        if (req.query?.employeeID && String(req.query.employeeID) !== selfID) {
+            return res.status(403).json({ success: false, message: "You can only view your own attendance here." })
+        }
+
+        req.EMid = selfID
+        req.EMrole = "Employee"
+        req.Role = "Employee"
+        req.userId = selfID
+        req.userType = "Employee"
+        req.ORGID = String(profile.organizationID?._id || profile.organizationID)
+        req.hrSelfServiceHRid = decoded.HRid
+        await attachScope(req, profile._id, 'Employee')
+        next()
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Internal Server Error", error: error.message })
+    }
+}
+
 export const VerifyHRToken = async (req, res, next) => {
     // Check for token in Authorization header first, then cookies (for backward compatibility)
     const authHeader = req.headers.authorization

@@ -79,12 +79,43 @@ export const HandleUnifiedLogin = async (req, res) => {
                 parentOrganizationID: hr.organizationID._id
             })
 
+            // HR staff check in/out through their own Employee profile (the attendance
+            // self-service routes accept the HR token — VerifyEmployeeOrHRSelfToken). Send that
+            // profile's geofence anchor + punch policy so clients can run the same pre-checks
+            // an employee login gets via EMData. Absent when the HR has no Employee profile.
+            let selfAttendance = null
+            try {
+                const profile = await findHREmployeeProfile(hr)
+                if (profile) {
+                    const { attendanceMode, punchMode } = await resolveAttendancePolicy(profile)
+                    const geo = await resolveAttendanceGeoContext(profile)
+                    selfAttendance = {
+                        employeeID: profile._id,
+                        location: geo.location,
+                        attendanceConfig: geo.attendanceConfig,
+                        attendanceOrganizationID: geo.organizationID,
+                        attendanceOrganizationName: geo.organizationName,
+                        isDeputed: geo.isDeputed,
+                        attendanceMode,
+                        punchMode,
+                        canPunchFromApp: isAppPunchAllowed(punchMode)
+                    }
+                }
+            } catch (err) {
+                console.error("[UnifiedLogin] HR self-attendance context failed:", err?.message || err)
+            }
+
             foundRoles.push("HR")
             responseTokens.HRtoken = token
             responseData.HRData = {
                 ...hr.toObject(),
                 hasChildren: !!hasChildren,
-                type: "HRLogin"
+                type: "HRLogin",
+                canSelfCheckIn: !!selfAttendance,
+                selfAttendance,
+                // Top-level copies of the geofence anchor: LoginScreen in the mobile app
+                // already falls back to HRData.location / HRData.attendanceConfig.
+                ...(selfAttendance ? { location: selfAttendance.location, attendanceConfig: selfAttendance.attendanceConfig } : {})
             }
         }
 
